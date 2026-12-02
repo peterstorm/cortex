@@ -30,7 +30,7 @@ Claude Code reads `.claude/cortex-memory.local.md` as context, giving it "memory
 
 ### Session Start
 
-A `SessionStart` hook loads a cached "surface" — a compact markdown summary of the most relevant memories. The cache is keyed by `sha256(branch:cwd)` and valid for 24 hours. If stale or missing, it regenerates from the database — but only for projects that already have a project database, or a stray one waiting to be merged (the hook never creates databases in untouched projects). In Pi, this cache refresh is detached so startup and `/new` do not wait on the engine CLI; an existing surface remains readable until the atomic refresh completes. Additionally, a `UserPromptSubmit` hook (`show-surface.sh`) prints the surface file on every prompt, first reloading it for the checked-out branch if a `git switch` since it was written left it naming another one (Pi's extension does the same before each agent start, through the same engine function, `commands/show-surface.ts`), and a second `UserPromptSubmit` hook (`prompt-recall.sh`) runs recall against your prompt — semantic-first (cosine floor 0.50, within a 0.15 band of the best hit, memories already in the surface excluded before ranking), supplemented by strict keyword AND matches. Broad keyword OR search only runs as the degraded path when the embedder is unavailable, and every degradation is logged with its cause, by the engine itself so Pi runs are covered too, to `${CORTEX_LOG_DIR:-~/.local/state/cortex}/prompt-recall.log` — an empty log means every prompt took the semantic path.
+A `SessionStart` hook loads a cached "surface" — a compact markdown summary of the most relevant memories. The cache is keyed by `sha256(branch:cwd)` and valid for 24 hours. If stale or missing, it regenerates from the database — but only for projects that already have a project database, or a stray one waiting to be merged (the hook never creates databases in untouched projects). In Pi, this cache refresh is detached so startup and `/new` do not wait on the engine CLI; an existing surface remains readable until the atomic refresh completes. Additionally, a `UserPromptSubmit` hook (`show-surface.sh`) prints the surface file on every prompt, first reloading it for the checked-out branch if a `git switch` since it was written left it naming another one (Pi's extension does the same before each agent start, through the same engine function, `commands/show-surface.ts`), and a second `UserPromptSubmit` hook (`prompt-recall.sh`) runs recall against your prompt — semantic-first (cosine floor 0.48, within a 0.15 band of the best hit, memories already in the surface excluded before ranking), supplemented by strict keyword AND matches whose own embedding does not score them under 0.35. Broad keyword OR search only runs as the degraded path when the embedder is unavailable, and every degradation is logged with its cause, by the engine itself so Pi runs are covered too, to `${CORTEX_LOG_DIR:-~/.local/state/cortex}/prompt-recall.log` — an empty log means every prompt took the semantic path.
 
 ### During a Session
 
@@ -389,8 +389,8 @@ The potion numbers come from 9,260 real memories, with pairs hand-graded per ban
 
 ### Semantic (default, always available)
 
-1. Embed query locally: `[query] [project:name] <user query>`
-2. Cosine similarity against stored embeddings in both databases (archived and superseded memories are excluded)
+1. Embed the query locally, as typed (no metadata prefix: one shared with every memory lifted all scores by the same amount)
+2. Cosine similarity against stored embeddings in both databases (archived and superseded memories are excluded); hits under 0.35 are dropped
 3. Merge results (project-scoped first); with `--branch`, the filter is applied before the result limit so branch matches aren't cut off
 4. Enrich with depth-2 graph traversal
 5. Update access count (boosts ranking, delays archival)

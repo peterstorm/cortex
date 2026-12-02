@@ -390,12 +390,7 @@ Every absolute cosine cutoff comes from the active model's calibration (see [Per
 
 `buildEmbeddingText` takes `name` from the memory's scope: `global` for a global-scoped memory, the project's name otherwise. The text is therefore a function of the memory alone, and every embedding path stores the same vector for it.
 
-For queries:
-```
-[query] [project:name] user query text
-```
-
-Prefix alignment ensures type-aware and project-aware similarity.
+Queries (`/recall` and prompt recall, through `buildQueryEmbeddingText`) are embedded as typed, trimmed, with no prefix. They used to carry `[query] [project:name]` to mirror the memory prefix. The model is static: it averages its token vectors, so tokens every memory of the project shares added the same similarity to all of them whatever the query said. On the cortex and loom databases the prefix alone, with no query, scored 0.648 against a real memory, and 39 of 42 hand-graded irrelevant prompts cleared the injection floor. The cutoffs that read this space (`MIN_COSINE_SCORE` 0.35, prompt recall's `SEMANTIC_COSINE_FLOOR` 0.48) were measured on bare queries; their doc comments carry the numbers.
 
 ### Backfill
 
