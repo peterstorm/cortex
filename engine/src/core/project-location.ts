@@ -24,6 +24,7 @@
  */
 
 import { basename, dirname } from 'node:path';
+import { getSurfaceOutputPath } from '../config.js';
 
 /** One entry of `git worktree list --porcelain`. The first entry is the main worktree. */
 export type Worktree = Readonly<{ path: string; bare: boolean }>;
@@ -48,8 +49,17 @@ export type ProjectLocation = Readonly<{
    *   its own. A session in a subdirectory shares its checkout's surface.
    * - **standalone** — the standalone root: a bot's workspace inside a
    *   repository is another project, with a surface of its own.
+   *
+   * The surface is ranked for this directory's branch and cached under it,
+   * and it is gitignored here.
    */
   surfaceDir: string;
+  /**
+   * The surface file itself, derived from surfaceDir once, here, so that no
+   * caller pairs a directory with the file name and none can pair the wrong
+   * directory (a raw `cwd`) with it.
+   */
+  surfacePath: string;
   /** Where the project's memory lives: `<root>/.memory/`. */
   root: string;
   /** The project's name: the root directory's name. */
@@ -164,6 +174,7 @@ export function locateProject(
   ): ProjectLocation => ({
     cwd,
     surfaceDir,
+    surfacePath: getSurfaceOutputPath(surfaceDir),
     root,
     name: basename(root) || 'unknown',
     scope,

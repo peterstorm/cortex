@@ -512,7 +512,7 @@ The report has one table per split over the cases both runs scored, with the cha
 |---|---|---|
 | `CORTEX_ONNX_LD_PATH` | Directory holding a 64-bit `libstdc++.so.6` for onnxruntime. Hooks probe the nix store when unset; needed on NixOS, a no-op elsewhere | No |
 | `CORTEX_GLOBAL_DB` | Path of the global database shared by every harness (default `${XDG_DATA_HOME:-~/.local/share}/cortex/global.db`) | No |
-| `CORTEX_LOG_DIR` | Directory of the prompt-recall warning log, `prompt-recall.log`, under Claude Code and Pi (default `${XDG_STATE_HOME:-~/.local/state}/cortex`) | No |
+| `CORTEX_LOG_DIR` | Directory of the prompt-recall warning log, `prompt-recall.log` (prompt recall and the surface hooks), under Claude Code and Pi (default `${XDG_STATE_HOME:-~/.local/state}/cortex`) | No |
 | `CORTEX_LLM_API_URL` | Base URL (or `/chat/completions` URL) for an explicit OpenAI-compatible LLM endpoint | No |
 | `CORTEX_LLM_API_KEY` | API key for the explicit OpenAI-compatible LLM endpoint | Required with `CORTEX_LLM_API_URL` |
 | `CORTEX_LLM_BINARY` | Force the headless LLM binary (`claude` or `pi`) | No (auto-detected) |

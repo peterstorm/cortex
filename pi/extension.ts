@@ -45,9 +45,10 @@ function getCortexLlmEnvironment(model: PiModelSelection | undefined): NodeJS.Pr
  * @param cli - The engine boundary. Defaults to the real subprocess adapter;
  *   tests pass a plain-object fake, which is why this file needs no mocking
  *   framework and cannot be broken by one.
- * @param recallLog - Where a failed prompt-recall run is recorded: the same
- *   prompt-recall log the engine appends its own warnings to, so a broken
- *   recall under Pi leaves the same trace it does under Claude Code.
+ * @param recallLog - Where a failed prompt-recall run, and a warning from
+ *   finding the surface, are recorded: the same prompt-recall log the engine
+ *   and Claude Code's hooks append theirs to, so a failure under Pi leaves the
+ *   same trace it does under Claude Code.
  */
 export default function (
   pi: ExtensionAPI,
@@ -63,7 +64,8 @@ export default function (
   // in the session and resends it every turn, so the surface is injected only
   // when it differs from this. Forgotten whenever the conversation may have
   // lost it: a new or resumed session, a compaction, a move in the tree that
-  // can leave the injected message off the active branch.
+  // can leave the injected message off the active branch. Assigned only from
+  // surfaceInjection's `held` and by forgetInjectedSurface.
   let lastInjected: string | null = null;
   const forgetInjectedSurface = () => {
     lastInjected = null;
@@ -80,16 +82,21 @@ export default function (
     // 2. The memory surface (the checkout's), reloaded first if a `git switch`
     // since it was written left it naming another branch: the same check and
     // reload as Claude Code's hooks, from the same engine function. Injected
-    // only when the conversation does not already hold this text.
+    // only when the conversation does not already hold this text. A warning
+    // from locating the project (git could not answer) goes to the recall
+    // log: Pi keeps none of this extension's stderr.
     const parts: string[] = [];
-    const shown = showSurface(cwd, (dir) => {
-      cli.run(["load-surface", dir], { cwd: dir, timeout: SURFACE_RELOAD_TIMEOUT_MS });
+    const shown = showSurface(cwd, {
+      reload: (dir) => {
+        cli.run(["load-surface", dir], { cwd: dir, timeout: SURFACE_RELOAD_TIMEOUT_MS });
+      },
+      warn: (message) => recallLog(`[cortex] WARN: ${message}`),
     });
-    const injection = surfaceInjection(shown, lastInjected);
+    const { injection, held } = surfaceInjection(shown, lastInjected);
+    lastInjected = held;
     switch (injection.kind) {
       case "inject":
         parts.push(injection.text);
-        lastInjected = injection.text;
         break;
       case "unreadable":
         process.stderr.write(`[cortex] Failed to read memory surface ${injection.path}: ${injection.error}\n`);
@@ -148,12 +155,8 @@ export default function (
   });
 
   // ─── Compaction and tree moves: the surface may be gone from context ──
-  pi.on("session_compact", async () => {
-    forgetInjectedSurface();
-  });
-  pi.on("session_tree", async () => {
-    forgetInjectedSurface();
-  });
+  pi.on("session_compact", forgetInjectedSurface);
+  pi.on("session_tree", forgetInjectedSurface);
 
   pi.on("model_select", async (event) => {
     activeModel = { provider: event.model.provider, id: event.model.id };

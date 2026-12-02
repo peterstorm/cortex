@@ -157,4 +157,51 @@ describe('cli - one memory per repository', () => {
     expect(recalled.status, recalled.stderr).toBe(0);
     expect(recalled.stdout).not.toContain('Decided in the main checkout');
   }, 120_000);
+
+  it('extract from a subdirectory gitignores the surface at the checkout top, and leaves the subdirectory alone', () => {
+    // extract has no gitignore step of its own: opening the session does it,
+    // for the project root and the surface directory. A session that only
+    // ever extracts must still not leave the surface file showing in git.
+    const main = join(base, 'loom');
+    const session = join(main, 'engine', 'src');
+    mkdirSync(session, { recursive: true });
+    initRepo(main);
+    const transcript = join(base, 'session.jsonl');
+    writeFileSync(
+      transcript,
+      [
+        { type: 'user', message: { role: 'user', content: [{ type: 'text', text: 'Use bun test --isolate.' }] } },
+        { type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text: 'Noted.' }] } },
+      ]
+        .map((line) => JSON.stringify(line))
+        .join('\n') + '\n',
+    );
+    // The LLM: a `claude` on PATH that records the call and extracts nothing.
+    const bin = join(base, 'bin');
+    const llmCalls = join(base, 'llm-calls');
+    mkdirSync(bin);
+    writeFileSync(
+      join(bin, 'claude'),
+      `#!/usr/bin/env bash\ncat >/dev/null\necho called >> '${llmCalls}'\necho '{"memories":[],"entities":[]}'\n`,
+      { mode: 0o755 },
+    );
+
+    const extracted = runCli(['extract'], {
+      input: JSON.stringify({ session_id: 'extract-from-subdirectory', transcript_path: transcript, cwd: session }),
+      env: {
+        PATH: `${bin}:${process.env.PATH ?? ''}`,
+        CORTEX_LLM_BINARY: 'claude',
+        CORTEX_LLM_API_URL: undefined,
+        CORTEX_LLM_API_KEY: undefined,
+        CORTEX_LLM_MODEL: undefined,
+      },
+    });
+
+    expect(extracted.status, extracted.stderr).toBe(0);
+    expect(JSON.parse(extracted.stdout)).toMatchObject({ kind: 'succeeded' });
+    expect(readFileSync(llmCalls, 'utf8')).toContain('called');
+    expect(readFileSync(join(main, '.gitignore'), 'utf8')).toContain('.claude/cortex-memory.local.md');
+    expect(existsSync(join(session, '.gitignore'))).toBe(false);
+    expect(existsSync(join(main, 'engine', '.gitignore'))).toBe(false);
+  }, 120_000);
 });

@@ -8,6 +8,10 @@
  * The engine therefore appends its own warnings here; the hook shim
  * (hooks/scripts/prompt-recall.sh) appends only what the engine cannot — the
  * stderr of a CLI that crashed — and resolves the same path the same way.
+ *
+ * The surface hooks share it, for the same reason: show-surface-hook.ts
+ * appends its warnings here, hooks/scripts/show-surface.sh a bun that failed
+ * outright, and Pi's extension passes its recall log to showSurface.
  */
 
 import { appendFileSync, mkdirSync, renameSync, statSync } from 'node:fs';

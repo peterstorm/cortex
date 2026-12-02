@@ -5,33 +5,42 @@ import { surfaceInjection } from './surface-injection.js';
 const shown = (text: string, changed = false): ShownSurface => ({ kind: 'shown', text, changed });
 
 describe('surfaceInjection', () => {
-  it('injects the trimmed surface when the session holds none', () => {
+  it('injects the trimmed surface when the session holds none, and then holds it', () => {
     expect(surfaceInjection(shown('\n# Cortex Memory Surface\n'), null)).toEqual({
-      kind: 'inject',
-      text: '# Cortex Memory Surface',
+      injection: { kind: 'inject', text: '# Cortex Memory Surface' },
+      held: '# Cortex Memory Surface',
     });
   });
 
   it('skips the surface the session already holds, however the file is padded', () => {
-    expect(surfaceInjection(shown('# Cortex Memory Surface\n'), '# Cortex Memory Surface')).toEqual({ kind: 'skip' });
+    expect(surfaceInjection(shown('# Cortex Memory Surface\n'), '# Cortex Memory Surface')).toEqual({
+      injection: { kind: 'skip' },
+      held: '# Cortex Memory Surface',
+    });
   });
 
   it('injects a surface whose text differs from the one injected, changed by a reload or not', () => {
-    expect(surfaceInjection(shown('new surface', true), 'old surface')).toEqual({ kind: 'inject', text: 'new surface' });
-    expect(surfaceInjection(shown('regenerated', false), 'old surface')).toEqual({ kind: 'inject', text: 'regenerated' });
+    expect(surfaceInjection(shown('new surface', true), 'old surface')).toEqual({
+      injection: { kind: 'inject', text: 'new surface' },
+      held: 'new surface',
+    });
+    expect(surfaceInjection(shown('regenerated', false), 'old surface')).toEqual({
+      injection: { kind: 'inject', text: 'regenerated' },
+      held: 'regenerated',
+    });
   });
 
-  it('skips an empty surface and a missing one', () => {
-    expect(surfaceInjection(shown('  \n'), null)).toEqual({ kind: 'skip' });
-    expect(surfaceInjection({ kind: 'absent' }, null)).toEqual({ kind: 'skip' });
-    expect(surfaceInjection({ kind: 'absent' }, 'held')).toEqual({ kind: 'skip' });
+  it('skips an empty surface and a missing one, and the session keeps what it held', () => {
+    expect(surfaceInjection(shown('  \n'), null)).toEqual({ injection: { kind: 'skip' }, held: null });
+    expect(surfaceInjection(shown('  \n'), 'held')).toEqual({ injection: { kind: 'skip' }, held: 'held' });
+    expect(surfaceInjection({ kind: 'absent' }, null)).toEqual({ injection: { kind: 'skip' }, held: null });
+    expect(surfaceInjection({ kind: 'absent' }, 'held')).toEqual({ injection: { kind: 'skip' }, held: 'held' });
   });
 
-  it('hands an unreadable surface back to be reported', () => {
+  it('hands an unreadable surface back to be reported, and the session keeps what it held', () => {
     expect(surfaceInjection({ kind: 'unreadable', path: '/p', error: 'EISDIR' }, 'held')).toEqual({
-      kind: 'unreadable',
-      path: '/p',
-      error: 'EISDIR',
+      injection: { kind: 'unreadable', path: '/p', error: 'EISDIR' },
+      held: 'held',
     });
   });
 
@@ -40,9 +49,8 @@ describe('surfaceInjection', () => {
     ['  padded  \n', null],
     ['changed', 'before'],
     ['same', 'same'],
-  ])('once %j is injected, deciding again on it skips', (text, held) => {
+  ])('once %j is injected, deciding again on what is then held skips', (text, held) => {
     const first = surfaceInjection(shown(text), held);
-    const nowHeld = first.kind === 'inject' ? first.text : held;
-    expect(surfaceInjection(shown(text), nowHeld)).toEqual({ kind: 'skip' });
+    expect(surfaceInjection(shown(text), first.held)).toEqual({ injection: { kind: 'skip' }, held: first.held });
   });
 });

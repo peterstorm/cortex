@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import * as fc from 'fast-check';
+import { relative } from 'node:path';
 import {
   checkoutOf,
   directoriesUpTo,
@@ -80,6 +81,7 @@ describe('locateProject', () => {
     expect(locateProject('/tmp/scratch', { kind: 'not-a-repository' }, none)).toEqual({
       cwd: '/tmp/scratch',
       surfaceDir: '/tmp/scratch',
+      surfacePath: '/tmp/scratch/.claude/cortex-memory.local.md',
       root: '/tmp/scratch',
       name: 'scratch',
       scope: 'directory',
@@ -202,6 +204,7 @@ describe('locateProject: where the surface lives', () => {
 
           expect(isAncestorOrSelf(location.surfaceDir, start)).toBe(true);
           expect(isAncestorOrSelf(checkout, location.surfaceDir)).toBe(true);
+          expect(relative(location.surfaceDir, location.surfacePath)).toBe('.claude/cortex-memory.local.md');
           if (location.scope === 'standalone') expect(location.surfaceDir).toBe(location.root);
           else expect(location.surfaceDir).toBe(checkout);
         },

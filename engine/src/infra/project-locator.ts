@@ -9,7 +9,9 @@
  * Node, where `bun:sqlite` does not exist. Nothing here may import a module
  * that imports `bun:sqlite`.
  *
- * Imperative shell — every function here but classifyProbeFailure does I/O.
+ * Imperative shell. The I/O functions are probeRepository,
+ * resolveProjectLocation and hasProjectMemory; classifyProbeFailure and the
+ * helpers that describe a failure or filter git's environment are pure.
  */
 
 import { execFileSync } from 'node:child_process';

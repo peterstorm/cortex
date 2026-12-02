@@ -12,8 +12,8 @@ import { assertNever } from './assert-never.js';
  * may have lost it (the extension forgets what it injected on session_start,
  * session_compact and session_tree).
  */
-type SurfaceInjection =
-  /** Inject `text`, and remember it as what the session holds. */
+export type SurfaceInjection =
+  /** Inject `text`. */
   | Readonly<{ kind: 'inject'; text: string }>
   /** Nothing to inject: no surface, an empty one, or the one already injected. */
   | Readonly<{ kind: 'skip' }>
@@ -21,18 +21,27 @@ type SurfaceInjection =
   | Readonly<{ kind: 'unreadable'; path: string; error: string }>;
 
 /**
- * Decide what to inject, given the surface now and the text last injected in
- * this conversation (null: none, or forgotten). Pure.
+ * A decision, and the surface text the conversation holds once the caller
+ * acts on it: the text injected, else what it held before. The caller stores
+ * `held` as it is, so what it remembers cannot drift from what it injected.
  */
-export function surfaceInjection(shown: ShownSurface, lastInjected: string | null): SurfaceInjection {
+export type SurfaceInjectionStep = Readonly<{ injection: SurfaceInjection; held: string | null }>;
+
+/**
+ * Decide what to inject, given the surface now and the text the conversation
+ * holds (null: none, or forgotten). Pure.
+ */
+export function surfaceInjection(shown: ShownSurface, held: string | null): SurfaceInjectionStep {
   switch (shown.kind) {
     case 'absent':
-      return { kind: 'skip' };
+      return { injection: { kind: 'skip' }, held };
     case 'unreadable':
-      return { kind: 'unreadable', path: shown.path, error: shown.error };
+      return { injection: { kind: 'unreadable', path: shown.path, error: shown.error }, held };
     case 'shown': {
       const text = shown.text.trim();
-      return text === '' || text === lastInjected ? { kind: 'skip' } : { kind: 'inject', text };
+      return text === '' || text === held
+        ? { injection: { kind: 'skip' }, held }
+        : { injection: { kind: 'inject', text }, held: text };
     }
     default:
       return assertNever(shown);

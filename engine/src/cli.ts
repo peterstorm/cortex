@@ -42,7 +42,6 @@ import type { HookInput } from './core/types.js';
 import {
   getProjectDbPath,
   getSurfaceCacheDir,
-  getSurfaceOutputPath,
   getLockDir,
   getTelemetryPath,
   DEFAULT_SEARCH_LIMIT,
@@ -249,9 +248,9 @@ export function extractionToCommandResult(result: ExtractionResult): CommandResu
 
 /** Execute extraction for already-parsed session metadata. */
 async function handleExtractInput(input: HookInput): Promise<CommandResult> {
-  // No gitignore step of its own: opening the session gitignores the project
-  // root and the surface directory (prepareProjectDbDir). The raw cwd may be a
-  // subdirectory, whose .gitignore cortex has no business editing.
+  // Gitignoring is done when the session opens (prepareProjectDbDir), for the
+  // project root and the surface directory, never for the raw cwd, which may
+  // be a subdirectory whose .gitignore cortex has no business editing.
   // Both DBs: extraction classifies candidate scope (FR-008), and
   // global-scoped candidates must land in the global DB to be visible
   // from other projects. Its own catch, not withProjectSession's: a crashed
@@ -304,17 +303,17 @@ async function handleGenerate(args: string[]): Promise<CommandResult> {
 }
 
 /**
- * Generate the session's surface into its surface directory. That directory
- * is also what the cache is keyed on and whose branch the surface ranks for;
- * the cache and the lock live with the project's memory.
+ * Generate the session's surface into its surface file. The surface
+ * directory is also what the cache is keyed on and whose branch the surface
+ * ranks for; the cache and the lock live with the project's memory.
  */
 function generateSessionSurface({ project, projectDb, globalDb }: ProjectSession): GenerateResult {
   return runGenerate({
     projectDb,
     globalDb,
-    cwd: project.surfaceDir,
+    surfaceDir: project.surfaceDir,
     root: project.root,
-    surfacePath: getSurfaceOutputPath(project.surfaceDir),
+    surfacePath: project.surfacePath,
     cachePath: getSurfaceCacheDir(project.root),
     lockDir: getLockDir(project.root),
   });
@@ -997,7 +996,7 @@ async function handleLoadSurface(args: string[]): Promise<CommandResult> {
         // marker-splicing path as generation — a bare writeFileSync here
         // bypassed the surface lock and clobbered user content.
         writeSurface(
-          getSurfaceOutputPath(project.surfaceDir),
+          project.surfacePath,
           wrapInMarkers(result.surface),
           getLockDir(project.root),
         );
@@ -1137,7 +1136,7 @@ async function handlePromptRecall(): Promise<CommandResult> {
 
     // Read the surface the session is shown, for dedup: the checkout's, not
     // one beside a subdirectory the session happens to run in.
-    const surfacePath = getSurfaceOutputPath(project.surfaceDir);
+    const { surfacePath } = project;
     let surfaceContent = '';
     try {
       if (existsSync(surfacePath)) {

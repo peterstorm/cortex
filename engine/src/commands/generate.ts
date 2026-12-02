@@ -12,7 +12,7 @@ import * as path from 'node:path';
 import { admitAll, type MemoryAdmission } from '../core/admission.js';
 import type { RankedMemory } from '../core/surface.js';
 import type { EntityProfile } from '../core/entities.js';
-import { SURFACE_STALE_HOURS, SURFACE_OVERHEAD_TOKENS, getStatusPath } from '../config.js';
+import { SURFACE_STALE_HOURS, SURFACE_OVERHEAD_TOKENS, getStatusPath, getSurfaceOutputPath } from '../config.js';
 import { getActiveMemories, getAllEdges, getAllEntities, getCurrentFacts } from '../infra/db.js';
 import { computeAllCentrality } from '../core/graph.js';
 import { selectForSurface } from '../core/ranking.js';
@@ -23,8 +23,12 @@ import { getCurrentBranch } from '../infra/git-context.js';
 export interface GenerateOptions {
   readonly projectDb: Database;
   readonly globalDb: Database;
-  /** Where the session runs: the branch, the surface file and the cache key. */
-  readonly cwd: string;
+  /**
+   * The session's surface directory (ProjectLocation.surfaceDir), not its raw
+   * cwd: the branch the surface is ranked for, the cache key, and where the
+   * surface file goes unless `surfacePath` names it.
+   */
+  readonly surfaceDir: string;
   /**
    * Where the project's `.memory/` lives: cache, locks and status. Required,
    * so a caller cannot fall back to the session directory by omission and
@@ -64,12 +68,12 @@ export function runGenerate(options: GenerateOptions): GenerateResult {
 
   // Default paths
   const { root } = options;
-  const surfacePath = options.surfacePath ?? path.join(options.cwd, '.claude', 'cortex-memory.local.md');
+  const surfacePath = options.surfacePath ?? getSurfaceOutputPath(options.surfaceDir);
   const cachePath = options.cachePath ?? path.join(root, '.memory', 'surface-cache');
   const lockDir = options.lockDir ?? path.join(root, '.memory', 'locks');
 
   // I/O: Get current branch
-  const branch = getCurrentBranch(options.cwd);
+  const branch = getCurrentBranch(options.surfaceDir);
 
   const surface = composeSurface(options.projectDb, options.globalDb, branch);
 
@@ -82,7 +86,7 @@ export function runGenerate(options: GenerateOptions): GenerateResult {
   // I/O: Write cache (fingerprinted against both DBs so archives/merges
   // that don't go through invalidateSurfaceCache still miss the cache)
   const fingerprint = computeDbFingerprint(options.projectDb, options.globalDb);
-  writeCache(cachePath, branch, options.cwd, surface.content, fingerprint);
+  writeCache(cachePath, branch, options.surfaceDir, surface.content, fingerprint);
 
   // I/O: Write telemetry
   const durationMs = Date.now() - startTime;
@@ -208,35 +212,54 @@ function normalizeCwd(cwd: string): string {
   }
 }
 
+/** One cache file. `cwd` is the surface directory it was written for; the name is the file format's. */
+type CacheEntry = Readonly<{
+  surface: string;
+  branch: string;
+  cwd: string;
+  generated_at: string;
+  db_fingerprint: string | undefined;
+}>;
+
+/** A cache file's JSON as a cache entry, or null when it is not one. Pure. */
+function parseCacheEntry(raw: unknown): CacheEntry | null {
+  if (typeof raw !== 'object' || raw === null) return null;
+  if (!('surface' in raw && 'branch' in raw && 'cwd' in raw && 'generated_at' in raw)) return null;
+  const { surface, branch, cwd, generated_at } = raw;
+  if (typeof surface !== 'string' || typeof branch !== 'string') return null;
+  if (typeof cwd !== 'string' || typeof generated_at !== 'string') return null;
+  const db_fingerprint =
+    'db_fingerprint' in raw && typeof raw.db_fingerprint === 'string' ? raw.db_fingerprint : undefined;
+  return { surface, branch, cwd, generated_at, db_fingerprint };
+}
+
 /**
  * Load cached surface if available and fresh.
- * Returns null if no cache, stale context (branch/cwd mismatch), or — when
- * `expectedFingerprint` is provided — the cached DB fingerprint doesn't match
- * the current one (memories changed since the cache was written).
+ * Returns null if no cache, stale context (branch/directory mismatch), or —
+ * when `expectedFingerprint` is provided — the cached DB fingerprint doesn't
+ * match the current one (memories changed since the cache was written).
+ *
+ * @param surfaceDir - The session's surface directory
+ *   (ProjectLocation.surfaceDir), not its raw cwd: the cache key and the branch.
  */
 export function loadCachedSurface(
-  cwd: string,
+  surfaceDir: string,
   cachePath?: string,
   expectedFingerprint?: string
 ): { surface: string; branch: string; staleness: { stale: boolean; age_hours: number } } | null {
-  const cacheDir = cachePath ?? path.join(cwd, '.memory', 'surface-cache');
-  const branch = getCurrentBranch(cwd);
-  const normCwd = normalizeCwd(cwd);
+  const cacheDir = cachePath ?? path.join(surfaceDir, '.memory', 'surface-cache');
+  const branch = getCurrentBranch(surfaceDir);
+  const normCwd = normalizeCwd(surfaceDir);
   const cacheKey = computeCacheKey(branch, normCwd);
   const cacheFile = path.join(cacheDir, `${cacheKey}.json`);
 
   try {
-    const cacheData = fs.readFileSync(cacheFile, 'utf8');
-    const parsed = JSON.parse(cacheData) as {
-      surface: string;
-      branch: string;
-      cwd: string;
-      generated_at: string;
-      db_fingerprint?: string;
-    };
+    const raw: unknown = JSON.parse(fs.readFileSync(cacheFile, 'utf8'));
+    const parsed = parseCacheEntry(raw);
+    if (parsed === null) return null;
 
-    // Validate cache matches current context (cwd normalized on both sides
-    // so symlinked cwds still hit)
+    // Validate cache matches current context (directory normalized on both
+    // sides so symlinked directories still hit)
     if (parsed.branch !== branch || normalizeCwd(parsed.cwd) !== normCwd) {
       return null;
     }
@@ -268,19 +291,19 @@ export function loadCachedSurface(
 
 /**
  * Write surface to cache.
- * Cache key: hash of (branch, cwd).
+ * Cache key: hash of (branch, surface directory).
  */
 function writeCache(
   cacheDir: string,
   branch: string,
-  cwd: string,
+  surfaceDir: string,
   surface: string,
   dbFingerprint: string
 ): void {
   // Ensure cache directory exists
   fs.mkdirSync(cacheDir, { recursive: true });
 
-  const normCwd = normalizeCwd(cwd);
+  const normCwd = normalizeCwd(surfaceDir);
   const cacheKey = computeCacheKey(branch, normCwd);
   const cacheFile = path.join(cacheDir, `${cacheKey}.json`);
 

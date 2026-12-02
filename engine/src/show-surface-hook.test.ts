@@ -8,42 +8,65 @@
 import { describe, expect, it } from 'vitest';
 import * as fc from 'fast-check';
 import type { ShownSurface } from './commands/show-surface.js';
-import { hookOutput, parseInvocation, type HookMode } from './show-surface-hook.js';
+import { hookOutput, parseInvocation, type HookMode, type HookStdin } from './show-surface-hook.js';
 
 const hookJson = (fields: Record<string, unknown>): string =>
   JSON.stringify({ session_id: 's', transcript_path: '/t.jsonl', hook_event_name: 'UserPromptSubmit', ...fields });
+const read = (text: string): HookStdin => ({ kind: 'read', text });
 
 describe('parseInvocation', () => {
   it('takes the session cwd from the hook JSON on stdin, over argv and the process directory', () => {
-    expect(parseInvocation(['prompt', '/from/argv'], hookJson({ cwd: '/from/hook', prompt: 'hi' }), '/pwd')).toEqual({
+    expect(parseInvocation(['prompt', '/from/argv'], read(hookJson({ cwd: '/from/hook', prompt: 'hi' })), '/pwd')).toEqual({
       ok: true,
       mode: 'prompt',
-      cwd: '/from/hook',
+      session: { source: 'hook', cwd: '/from/hook' },
     });
   });
 
-  it('falls back to argv, then the process directory, for a manual run with nothing on stdin', () => {
-    expect(parseInvocation(['start', '/from/argv'], '', '/pwd')).toEqual({ ok: true, mode: 'start', cwd: '/from/argv' });
-    expect(parseInvocation(['start'], '', '/pwd')).toEqual({ ok: true, mode: 'start', cwd: '/pwd' });
+  it.each(['', ' \n'])('a manual run, with nothing on stdin (%j), takes argv, then the process directory', (stdin) => {
+    expect(parseInvocation(['start', '/from/argv'], read(stdin), '/pwd')).toEqual({
+      ok: true,
+      mode: 'start',
+      session: { source: 'manual', cwd: '/from/argv' },
+    });
+    expect(parseInvocation(['start'], read(stdin), '/pwd')).toEqual({
+      ok: true,
+      mode: 'start',
+      session: { source: 'manual', cwd: '/pwd' },
+    });
   });
 
   it.each([
-    ['not json at all'],
-    ['[]'],
-    ['null'],
-    [hookJson({ cwd: '' })],
-    [hookJson({ cwd: 42 })],
-    [hookJson({ prompt: 'no cwd' })],
-  ])('ignores stdin that names no cwd: %s', (stdin) => {
-    expect(parseInvocation(['prompt', '/from/argv'], stdin, '/pwd')).toEqual({
+    ['not json at all', 'the hook input on stdin is not JSON'],
+    ['{"cwd": "/trunc', 'the hook input on stdin is not JSON'],
+    ['[]', 'the hook input on stdin names no cwd'],
+    ['null', 'the hook input on stdin names no cwd'],
+    [hookJson({ cwd: '' }), 'the hook input on stdin names no cwd'],
+    [hookJson({ cwd: 42 }), 'the hook input on stdin names no cwd'],
+    [hookJson({ prompt: 'no cwd' }), 'the hook input on stdin names no cwd'],
+  ])('falls back on stdin that names no usable cwd, and says why: %s', (stdin, problem) => {
+    expect(parseInvocation(['prompt', '/from/argv'], read(stdin), '/pwd')).toEqual({
       ok: true,
       mode: 'prompt',
-      cwd: '/from/argv',
+      session: { source: 'fallback', cwd: '/from/argv', problem },
+    });
+    expect(parseInvocation(['prompt'], read(stdin), '/pwd')).toEqual({
+      ok: true,
+      mode: 'prompt',
+      session: { source: 'fallback', cwd: '/pwd', problem },
+    });
+  });
+
+  it('falls back on stdin it could not read, and says why', () => {
+    expect(parseInvocation(['prompt', '/from/argv'], { kind: 'failed', error: 'EAGAIN' }, '/pwd')).toEqual({
+      ok: true,
+      mode: 'prompt',
+      session: { source: 'fallback', cwd: '/from/argv', problem: 'the hook input on stdin could not be read (EAGAIN)' },
     });
   });
 
   it.each([[[]], [['/some/cwd']], [['reload', '/some/cwd']]])('refuses a missing or unknown mode: %j', (args) => {
-    expect(parseInvocation(args, '', '/pwd')).toEqual({
+    expect(parseInvocation(args, read(''), '/pwd')).toEqual({
       ok: false,
       usage: 'Usage: show-surface-hook.ts start|prompt [cwd]',
     });
@@ -52,7 +75,11 @@ describe('parseInvocation', () => {
   it('any cwd the hook JSON carries round-trips, whatever it contains (property)', () => {
     fc.assert(
       fc.property(fc.string({ minLength: 1 }), fc.string(), (cwd, prompt) => {
-        expect(parseInvocation(['prompt'], hookJson({ prompt, cwd }), '/pwd')).toEqual({ ok: true, mode: 'prompt', cwd });
+        expect(parseInvocation(['prompt'], read(hookJson({ prompt, cwd })), '/pwd')).toEqual({
+          ok: true,
+          mode: 'prompt',
+          session: { source: 'hook', cwd },
+        });
       }),
     );
   });

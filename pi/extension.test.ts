@@ -329,6 +329,21 @@ describe('Cortex Pi extension diagnostics and surface contract', () => {
     expect(logged).toEqual([]);
   });
 
+  it('logs, to the same log as a failed recall, when git cannot say where the surface lives', async () => {
+    // Pi keeps no stderr of its own extension's warnings, and a session that
+    // misses its checkout's surface because git could not answer otherwise
+    // just stops seeing it.
+    const cwd = tempProject();
+    execFileSync('git', ['init', '-q'], { cwd, stdio: 'ignore' });
+    writeFileSync(join(cwd, '.git', 'config'), 'this is not a git config\n');
+    const logged: string[] = [];
+    const handlers = registerHandlers(fakeCli().runner, (message) => logged.push(message));
+
+    await handlers.get('before_agent_start')?.({ systemPrompt: 'base', prompt: '' }, { cwd });
+
+    expect(logged).toEqual([expect.stringMatching(/^\[cortex\] WARN: git could not say which repository /)]);
+  });
+
   it('loading the extension leaves the host process environment as it was', () => {
     // It used to export every variable in ~/.config/sops-nix/secrets/rendered/
     // gemini-env into pi's own process: a Gemini key for an embedder cortex no

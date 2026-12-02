@@ -14,6 +14,12 @@
 # the pi extension calls too, so both harnesses decide alike.
 # ALL errors caught, NEVER block prompt submission (exit 0 always).
 #
+# Claude Code drops a hook's stderr when it exits 0, so failures go to the
+# cortex log, ${CORTEX_LOG_DIR:-${XDG_STATE_HOME:-~/.local/state}/cortex}/prompt-recall.log,
+# which prompt-recall.sh and engine/src/infra/prompt-recall-log.ts resolve
+# the same way. The engine logs its own warnings there; this shim logs only
+# what the engine cannot: bun failing outright.
+#
 # Usage (invoked by the UserPromptSubmit hook):
 # echo '{"session_id":"...","cwd":"...","prompt":"..."}' | ./show-surface.sh
 # Falls back to ./show-surface.sh [cwd] (default $PWD) when run without stdin.
@@ -22,6 +28,9 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PLUGIN_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 HOOK_ENTRY="${PLUGIN_ROOT}/engine/src/show-surface-hook.ts"
 SURFACE_FILE=".claude/cortex-memory.local.md"
+LOG_DIR="${CORTEX_LOG_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/cortex}"
+LOG_FILE="${LOG_DIR}/prompt-recall.log"
+LOG_MAX_BYTES=1048576
 
 input=""
 [[ -t 0 ]] || input="$(cat)"
@@ -57,13 +66,53 @@ surface_on_the_way_up() {
 # or the session directory outside git), so this never skips a project that
 # has one; a stray surface on the way only costs a bun start, and the engine
 # decides everything else.
+#
+# Outside git, or without git, the session directory is the top. Git there but
+# unable to answer (a broken config, a refused repository) may be hiding a
+# checkout top above: the walk goes on to /, so that the engine runs and logs
+# why it could not find the checkout.
+# Covered row by row in engine/src/show-surface.e2e.test.ts.
 if [[ -n "$cwd" ]]; then
   here="$(cd "$cwd" 2>/dev/null && pwd -P)" || exit 0
-  top="$(git -C "$here" rev-parse --show-toplevel 2>/dev/null)" || top="$here"
+  top="$(LC_ALL=C git -C "$here" rev-parse --show-toplevel 2>&1)"
+  git_status=$?
+  if (( git_status == 127 )) || [[ "$top" == *"not a git repository"* ]]; then
+    top="$here"
+  elif (( git_status != 0 )); then
+    top="/"
+  fi
   surface_on_the_way_up "$here" "$top" || exit 0
 fi
 
-# bun missing or failing outright prints nothing: the session still holds the
-# surface from its start, and printing the file here would repeat it each turn.
-printf '%s' "$input" | bun "$HOOK_ENTRY" prompt "${1:-$PWD}" || true
+# Append each line of $1, stamped, to the cortex log (rotated past 1 MiB, one
+# previous file kept). POSIX forms only, as in prompt-recall.sh: `stat -c`
+# and `date -I` are GNU-only and would fail silently on macOS.
+append_to_log() {
+  {
+    mkdir -p "$LOG_DIR"
+    if [[ -f "$LOG_FILE" ]] && (( $(wc -c < "$LOG_FILE") > LOG_MAX_BYTES )); then
+      mv -f "$LOG_FILE" "${LOG_FILE}.1"
+    fi
+    local stamp line
+    stamp="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    while IFS= read -r line; do
+      printf '%s %s\n' "$stamp" "$line"
+    done <<< "$1" >> "$LOG_FILE"
+  } 2>/dev/null || true
+}
+
+# stdout (the surface, when a branch switch changed it) goes to Claude Code
+# untouched (fd 3); stderr is kept, passed on, and logged when bun failed
+# outright (missing, crashed): that prints nothing, and the session keeps the
+# surface it was shown at start, so printing the file here would repeat it.
+exec 3>&1
+show_status=0
+show_stderr="$(printf '%s' "$input" | bun "$HOOK_ENTRY" prompt "${1:-$PWD}" 2>&1 1>&3)" || show_status=$?
+exec 3>&-
+
+[[ -n "$show_stderr" ]] && printf '%s\n' "$show_stderr" >&2
+if (( show_status != 0 )); then
+  append_to_log "[cortex] WARN: show-surface hook exited ${show_status}; a branch switch since session start goes unshown${show_stderr:+
+${show_stderr}}"
+fi
 exit 0
