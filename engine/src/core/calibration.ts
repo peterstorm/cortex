@@ -35,7 +35,7 @@ export type DuplicateBands =
 export type DedupThresholds = Readonly<{
   /** A new memory against an existing one (extraction and remember). */
   existing: DuplicateBands;
-  /** A candidate against an already-kept candidate of the same extraction batch: skipped at or above. */
+  /** A candidate against an earlier candidate of the same extraction batch (kept, merged, skipped as a copy or held by the other database): skipped at or above. */
   intraBatch: number;
 }>;
 
@@ -50,6 +50,63 @@ export type CosineEdgeBands = Readonly<{
 }>;
 
 /**
+ * The cosine at or above which two memories state the same fact, by whether
+ * they share a memory_type.
+ *
+ * The type is part of the embedded text (`[memory_type] [project:…] summary`),
+ * so one fact filed under two types scores lower than the same fact filed
+ * twice under one type; a single bar would either miss every cross-type copy
+ * or read same-type pairs too loosely.
+ *
+ * Invariant: 0 < crossType <= sameType <= 1. Both are cosine bars, and the
+ * cross-type bar is never the harder one to clear; a pair breaking it would
+ * make cross-type copies harder to match than same-type ones, and restatement
+ * margins would be measured against the wrong bar. Built only through
+ * parseSameFactCosine (or sameFactCosine for a measured record).
+ */
+export type SameFactCosine = Readonly<{
+  /** Both memories have the same memory_type. */
+  sameType: number;
+  /** The memories have different memory_types. */
+  crossType: number;
+}> & { readonly __brand: 'SameFactCosine' };
+
+/** Why two numbers are not a SameFactCosine. */
+export type SameFactCosineError =
+  | Readonly<{ kind: 'not-a-cosine-bar'; field: 'sameType' | 'crossType'; value: number }>
+  | Readonly<{ kind: 'cross-type-above-same-type'; sameType: number; crossType: number }>;
+
+export type SameFactCosineResult =
+  | Readonly<{ ok: true; value: SameFactCosine }>
+  | Readonly<{ ok: false; error: SameFactCosineError }>;
+
+/** Parse two cosine bars into a SameFactCosine: 0 < crossType <= sameType <= 1. */
+export function parseSameFactCosine(sameType: number, crossType: number): SameFactCosineResult {
+  // Written so NaN fails: every comparison with NaN is false.
+  const isBar = (value: number): boolean => value > 0 && value <= 1;
+  if (!isBar(sameType)) return { ok: false, error: { kind: 'not-a-cosine-bar', field: 'sameType', value: sameType } };
+  if (!isBar(crossType)) return { ok: false, error: { kind: 'not-a-cosine-bar', field: 'crossType', value: crossType } };
+  if (crossType > sameType) return { ok: false, error: { kind: 'cross-type-above-same-type', sameType, crossType } };
+  return { ok: true, value: { sameType, crossType } as SameFactCosine };
+}
+
+/**
+ * A measured SameFactCosine (config.ts records, test fixtures): throws when
+ * the pair breaks the invariant, so a mis-tuned record fails as config loads
+ * instead of reading memories against the wrong bars.
+ */
+export function sameFactCosine(sameType: number, crossType: number): SameFactCosine {
+  const parsed = parseSameFactCosine(sameType, crossType);
+  if (parsed.ok) return parsed.value;
+  const { error } = parsed;
+  throw new Error(
+    error.kind === 'not-a-cosine-bar'
+      ? `SameFactCosine ${error.field} must be a cosine in (0, 1], got ${error.value}`
+      : `SameFactCosine crossType ${error.crossType} must not exceed sameType ${error.sameType}`
+  );
+}
+
+/**
  * Everything one local model's cosine was measured to support. A model with no
  * record is uncalibrated: every comparison falls back to Jaccard and the uses
  * that need cosine (dedupe, distinct recall) are off.
@@ -62,9 +119,9 @@ export type CosineCalibration = Readonly<{
   /** relates_to edge bands; null = edges are classified on Jaccard. */
   edgeBands: CosineEdgeBands | null;
   /** dedupe: an older memory at or above this cosine to a newer one restates it; null = dedupe is off. */
-  restatement: number | null;
+  restatement: SameFactCosine | null;
   /** recall: a hit at or above this cosine to a better-ranked one is the same fact; null = every hit is shown. */
-  distinctRecall: number | null;
+  distinctRecall: SameFactCosine | null;
 }>;
 
 /**

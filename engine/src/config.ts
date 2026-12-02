@@ -6,7 +6,7 @@
 
 import { join, isAbsolute } from 'node:path';
 import { homedir } from 'node:os';
-import type { CosineCalibration, DedupPolicy, DedupThresholds } from './core/calibration.js';
+import { sameFactCosine, type CosineCalibration, type DedupPolicy, type DedupThresholds } from './core/calibration.js';
 
 // ============================================================================
 // ENVIRONMENT VARIABLES
@@ -265,8 +265,9 @@ export const LOCAL_EMBEDDING_DIMENSIONS = 512;
  *
  * Extraction merges an existing-memory match from 0.75 up to 0.85 and skips it
  * as a true duplicate from 0.85; remember refuses a match from 0.75; an
- * extraction candidate at or above 0.75 against an already-kept candidate of
- * the same batch is skipped whatever its existing-memory outcome, which is what
+ * extraction candidate at or above 0.75 against an earlier candidate of the
+ * same batch that was kept, merged, skipped as a copy or held by the other
+ * database is skipped whatever its existing-memory outcome, which is what
  * stops near-identical content landing twice inside one session (see
  * deduplicateCandidates). These numbers were first tuned on BGE cosine (where
  * same-domain memories about different aspects score 0.6-0.75) and have been
@@ -342,6 +343,39 @@ const BGE_SMALL_EN_V1_5: CosineCalibration = {
  *   graded rate falls (0.70-0.80 needed a shared rare tag), so it stops here.
  * - no edge bands: the relates_to bands were never measured on this model, so
  *   edges keep the Jaccard bands.
+ *
+ * ACROSS memory_types — measured 2026-12-02 on copies of the cortex (524
+ * active non-code memories with a current-model vector) and loom (3,057)
+ * project databases; the global copy held 117 such memories and no pair at
+ * or above 0.70. The type is part of the embedded text, so the same fact
+ * filed under two types scores lower than under one:
+ *
+ * - One summary embedded under its own type and under each other type (200
+ *   cortex memories x 6 types): min 0.845, p10 0.904, p50 0.949, p90 0.970.
+ *   A restatement pays that ~0.05 on top of its rewording.
+ * - Every cross-type pair at or above 0.80 was hand-graded (127 pairs, a
+ *   census, not a sample), and 40 drawn at random from the 185 at 0.75-0.80:
+ *
+ *     cosine       same fact
+ *     >= 0.90      11/11
+ *     0.88-0.90    12/12
+ *     0.86-0.88    15/15
+ *     0.84-0.86    19/21  misses: one session's event against the general
+ *                         rule; a design against a later clarification of it
+ *     0.80-0.84    65/68  misses: two related rules on one subject, a broader
+ *                         plan against one of its steps
+ *     0.75-0.80    33/40  misses: instance vs rule, two rules on one subject
+ *
+ *   Cross-type copies are common where they exist: one session's extraction
+ *   filed "Pi session ingestion is detached so shutdown does not block" as
+ *   progress, decision, architecture and pattern.
+ *
+ * What follows from it:
+ * - restatement (dedupe) supersedes across types from 0.86: 38/38 graded
+ *   pairs above it were one fact; 0.84-0.86 already held two that were not.
+ * - distinct recall hides across types from 0.80, the same-type bar: 65/68 at
+ *   0.80-0.84, better than the 13/15 the same-type bar was set on. Below it
+ *   the rate falls to 33/40, so it stops here.
  */
 const POTION_RETRIEVAL_32M: CosineCalibration = {
   dedup: {
@@ -350,8 +384,8 @@ const POTION_RETRIEVAL_32M: CosineCalibration = {
   },
   consolidationCandidate: 0.85,
   edgeBands: null,
-  restatement: 0.9,
-  distinctRecall: 0.8,
+  restatement: sameFactCosine(0.9, 0.86),
+  distinctRecall: sameFactCosine(0.8, 0.8),
 };
 
 /**
@@ -523,32 +557,63 @@ export const MAX_EDGES_PER_MEMORY = 3;
 export const VACUUM_RETENTION_DAYS = 90;
 
 /**
- * Max FTS5 candidates to pre-filter before cosine ranking in semantic recall.
- * Limits the O(n) cosine scan to a manageable subset.
- */
-export const SEMANTIC_PRE_FILTER_LIMIT = 100;
-
-/**
  * Minimum cosine similarity score for semantic search results.
  * Results below this threshold are noise and filtered out before ranking.
  *
- * Calibrated against LOCAL_EMBED_MODEL over the real 599-memory loom corpus,
- * comparing on-topic queries against deliberately off-topic ones:
+ * Measured 2026-12-02 on the bare query (buildQueryEmbeddingText in
+ * core/extraction.ts; SEMANTIC_COSINE_FLOOR below has why it is bare),
+ * against copies of the cortex and loom databases plus the global one, with
+ * 12 on-topic queries and 10 off-topic ones run in both:
  *
- *   query       top1          top5          p50
- *   on-topic    0.577-0.749   0.544-0.604   ~0.32
- *   off-topic   0.446-0.514   0.377-0.448   ~0.23
+ *   query       top1          top5
+ *   on-topic    0.316-0.736   0.263-0.589
+ *   off-topic   0.054-0.440   0.048-0.332
  *
- * 0.45 sits above every off-topic top5 and below every on-topic top5, so an
- * unrelated query returns a short list rather than a full page of noise. The
- * previous 0.25 was inherited from Gemini's space and sits below even the
- * off-topic median here — it filtered nothing at all.
+ * 0.35 sits above every off-topic top5, so an unrelated query returns at most
+ * a hit or two rather than a page of noise. The previous 0.45 was measured
+ * with the `[query] [project:name]` prefix, which lifted every score by a
+ * constant (an off-topic top5 reached 0.523 under it).
  *
- * Honest limit: the bands overlap at the very top (an off-topic top1 reaches
- * 0.51), so no floor makes an unrelated query return empty without also
+ * Honest limit: the bands overlap (an off-topic top1 reaches 0.44, a weak
+ * on-topic top1 0.32), so no floor empties an unrelated query without also
  * dropping weak on-topic hits. This bounds the noise; it does not remove it.
  */
-export const MIN_COSINE_SCORE = 0.45;
+export const MIN_COSINE_SCORE = 0.35;
+
+/**
+ * Cosine floor for prompt injection (prompt recall), stricter than
+ * MIN_COSINE_SCORE: a hit injected on every turn costs context, a /recall hit
+ * was asked for.
+ *
+ * Measured 2026-12-02 on the bare prompt over 145 prompts a user really typed
+ * in the cortex and loom repositories, each ranked against a copy of its own
+ * project database plus the global one (641 and 3,291 memories). The best hit
+ * of 68 prompts was hand-graded:
+ *
+ *   floor   relevant kept   irrelevant injected
+ *   0.45    23 / 26         11 / 42
+ *   0.48    21 / 26          7 / 42
+ *   0.50    19 / 26          7 / 42
+ *
+ * 0.48 keeps two more relevant hits than 0.50 for no more noise; below it
+ * the noise climbs faster than the hits. Conversational turns ("yes go
+ * ahead", "you do it") score 0.20-0.44. Most of what still gets through is a
+ * stale status memory ("PR #170 status: CI green…") matching a request to
+ * merge: a memory-quality problem, not a floor one.
+ *
+ * Why the query is bare (buildQueryEmbeddingText): queries used to carry
+ * `[query] [project:name]` (FR-039), mirroring the prefix stored memories are
+ * embedded with (buildEmbeddingText). The model is static and averages its
+ * token vectors, so the shared prefix tokens added the same similarity to every
+ * memory of the project whatever the query said. On the same databases the
+ * prefix alone, with no query, scored 0.648 against a real memory; "summarize
+ * what you changed" scored 0.586 and was injected with three unrelated
+ * memories. The previous 0.50 floor was set on 34 memories with that prefix,
+ * and 39 of the 42 irrelevant prompts cleared it. With the bare query the
+ * graded prompts separate (AUC 0.897, against 0.738 with the prefix and 0.872
+ * keeping only `[query]`).
+ */
+export const SEMANTIC_COSINE_FLOOR = 0.48;
 
 /**
  * Weight for keyword overlap boost in fused ranking.

@@ -4,6 +4,8 @@ import {
   compareForDedup,
   dedupVerdict,
   duplicateFloor,
+  parseSameFactCosine,
+  sameFactCosine,
   type DedupPolicy,
   type DuplicateBands,
 } from './calibration.js';
@@ -104,5 +106,50 @@ describe('compareForDedup', () => {
         expect(withVectors.thresholds).toBe(JACCARD_DEDUP);
       })
     );
+  });
+});
+
+describe('parseSameFactCosine', () => {
+  it('accepts 0 < crossType <= sameType <= 1, equal bars and a bar of 1 included', () => {
+    expect(parseSameFactCosine(0.9, 0.86)).toEqual({ ok: true, value: { sameType: 0.9, crossType: 0.86 } });
+    expect(parseSameFactCosine(0.8, 0.8)).toEqual({ ok: true, value: { sameType: 0.8, crossType: 0.8 } });
+    expect(parseSameFactCosine(1, 1).ok).toBe(true);
+  });
+
+  it('rejects a cross-type bar above the same-type bar', () => {
+    expect(parseSameFactCosine(0.86, 0.9)).toEqual({
+      ok: false,
+      error: { kind: 'cross-type-above-same-type', sameType: 0.86, crossType: 0.9 },
+    });
+  });
+
+  it('rejects a bar that is not a cosine in (0, 1], naming the field', () => {
+    expect(parseSameFactCosine(1.2, 0.8)).toEqual({ ok: false, error: { kind: 'not-a-cosine-bar', field: 'sameType', value: 1.2 } });
+    expect(parseSameFactCosine(0.9, 0)).toEqual({ ok: false, error: { kind: 'not-a-cosine-bar', field: 'crossType', value: 0 } });
+    expect(parseSameFactCosine(0.9, -0.5)).toMatchObject({ ok: false, error: { kind: 'not-a-cosine-bar', field: 'crossType' } });
+    expect(parseSameFactCosine(Number.NaN, 0.8)).toMatchObject({ ok: false, error: { kind: 'not-a-cosine-bar', field: 'sameType' } });
+  });
+
+  it('property: parses exactly the pairs with 0 < crossType <= sameType <= 1, keeping both bars', () => {
+    const bar = fc.oneof(fc.double({ min: -2, max: 2, noNaN: false }), fc.constantFrom(0, 1, 0.8));
+    fc.assert(
+      fc.property(bar, bar, (sameType, crossType) => {
+        const parsed = parseSameFactCosine(sameType, crossType);
+        const valid = crossType > 0 && crossType <= sameType && sameType <= 1;
+        expect(parsed.ok).toBe(valid);
+        if (parsed.ok) expect(parsed.value).toEqual({ sameType, crossType });
+      })
+    );
+  });
+});
+
+describe('sameFactCosine (measured records)', () => {
+  it('builds a valid pair', () => {
+    expect(sameFactCosine(0.9, 0.86)).toEqual({ sameType: 0.9, crossType: 0.86 });
+  });
+
+  it('throws on a pair that breaks the invariant, so a mis-tuned record fails as config loads', () => {
+    expect(() => sameFactCosine(0.86, 0.9)).toThrow('crossType 0.9 must not exceed sameType 0.86');
+    expect(() => sameFactCosine(1.2, 0.8)).toThrow('sameType must be a cosine in (0, 1], got 1.2');
   });
 });

@@ -13,7 +13,8 @@ import {
   formatDedupeOutcome,
   type DedupeTarget,
 } from './dedupe.js';
-import { createMemory, type Memory } from '../core/types.js';
+import { createMemory, type Memory, type MemoryType } from '../core/types.js';
+import { sameFactCosine } from '../core/calibration.js';
 import {
   openDatabase,
   insertMemory,
@@ -26,7 +27,7 @@ import {
 } from '../infra/db.js';
 import { LOCAL_EMBED_MODEL } from '../config.js';
 
-const THRESHOLD = 0.9;
+const BARS = sameFactCosine(0.9, 0.86);
 
 /** Unit vector at `degrees` in one plane, so cos(at(a), at(b)) = cos(a - b). */
 const at = (degrees: number): Float32Array => {
@@ -34,14 +35,14 @@ const at = (degrees: number): Float32Array => {
   return new Float32Array([Math.cos(r), Math.sin(r), 0, 0]);
 };
 
-type SeedOptions = Readonly<{ tags?: readonly string[]; priority?: number; content?: string }>;
+type SeedOptions = Readonly<{ tags?: readonly string[]; priority?: number; content?: string; type?: MemoryType }>;
 
 const seed = (db: Database, id: string, degrees: number, day: number, options: SeedOptions = {}): Memory => {
   const memory = createMemory({
     id,
     content: options.content ?? `${id} content`,
     summary: `${id} summary`,
-    memory_type: 'decision',
+    memory_type: options.type ?? 'decision',
     scope: 'project',
     confidence: 0.9,
     priority: options.priority ?? 5,
@@ -88,7 +89,7 @@ describe('executeDedupe', () => {
   it('dry-run plans the pair and writes nothing', () => {
     seed(project, 'old', 0, 0);
     seed(project, 'new', 3, 1);
-    const outcome = executeDedupe(targets, THRESHOLD, true);
+    const outcome = executeDedupe(targets, BARS,true);
 
     expect(outcome.kind).toBe('planned');
     const text = formatDedupeOutcome(outcome);
@@ -115,7 +116,7 @@ describe('executeDedupe', () => {
       source_memory_id: 'old', confidence: 0.8, valid_from: now, valid_to: null, created_at: now,
     });
 
-    const outcome = executeDedupe(targets, THRESHOLD, false);
+    const outcome = executeDedupe(targets, BARS,false);
 
     expect(formatDedupeOutcome(outcome)).toBe('Dedupe superseded 1 restatement(s) (project 1, global 0)');
     expect(dedupeChangedMemories(outcome)).toBe(true);
@@ -145,7 +146,7 @@ describe('executeDedupe', () => {
       relation_type: 'supersedes', strength: 0.6, bidirectional: false, status: 'suggested',
     });
 
-    const outcome = executeDedupe(targets, THRESHOLD, false);
+    const outcome = executeDedupe(targets, BARS,false);
 
     expect(formatDedupeOutcome(outcome)).toBe('Dedupe superseded 2 restatement(s) (project 2, global 0)');
     expect(getMemory(project, 'old')?.status).toBe('superseded');
@@ -161,9 +162,9 @@ describe('executeDedupe', () => {
     seed(project, 'a', 0, 0);
     seed(project, 'b', 2, 1);
     seed(project, 'c', 4, 2);
-    expect(formatDedupeOutcome(executeDedupe(targets, THRESHOLD, false))).toContain('superseded 2 restatement(s)');
+    expect(formatDedupeOutcome(executeDedupe(targets, BARS,false))).toContain('superseded 2 restatement(s)');
 
-    const again = executeDedupe(targets, THRESHOLD, false);
+    const again = executeDedupe(targets, BARS,false);
     expect(formatDedupeOutcome(again)).toBe('Dedupe superseded 0 restatement(s) (project 0, global 0)');
     expect(dedupeChangedMemories(again)).toBe(false);
   });
@@ -172,7 +173,7 @@ describe('executeDedupe', () => {
     seed(project, 'p-old', 0, 0);
     seed(project, 'p-new', 1, 1);
     seed(global, 'g-only', 0, 2); // restates p-old, but lives in the other DB
-    const outcome = executeDedupe(targets, THRESHOLD, false);
+    const outcome = executeDedupe(targets, BARS,false);
 
     expect(formatDedupeOutcome(outcome)).toBe('Dedupe superseded 1 restatement(s) (project 1, global 0)');
     expect(getMemory(global, 'g-only')?.status).toBe('active');
@@ -184,7 +185,7 @@ describe('executeDedupe', () => {
     seed(project, 'older', 2, 1, { tags: ['release', 'ops'], priority: 8 });
     seed(project, 'newest', 1, 2, { tags: ['deploy'], priority: 4 });
 
-    const outcome = executeDedupe(targets, THRESHOLD, false);
+    const outcome = executeDedupe(targets, BARS,false);
 
     expect(formatDedupeOutcome(outcome)).toBe('Dedupe superseded 2 restatement(s) (project 2, global 0)');
     const kept = getMemory(project, 'newest');
@@ -197,27 +198,59 @@ describe('executeDedupe', () => {
     seed(project, 'old', 0, 0, { tags: ['ops'], priority: 2 });
     const kept = seed(project, 'new', 3, 1, { tags: ['ops'], priority: 5 });
 
-    executeDedupe(targets, THRESHOLD, false);
+    executeDedupe(targets, BARS,false);
 
     expect(getMemory(project, 'old')?.status).toBe('superseded');
     expect(getMemory(project, 'new')).toEqual(expect.objectContaining({ tags: ['ops'], priority: 5, updated_at: kept.updated_at }));
   });
 
-  it('never supersedes a merge product, which keeps the content its merges appended', () => {
+  it('supersedes an older merge product, and the kept memory takes over the content its merges appended', () => {
     seed(project, 'merged', 0, 0, { content: 'merged content\n---\ndetail only the merge holds' });
-    seed(project, 'restated', 2, 1);
+    const kept = seed(project, 'restated', 2, 1);
 
-    const outcome = executeDedupe(targets, THRESHOLD, false);
+    const outcome = executeDedupe(targets, BARS,false);
 
-    expect(dedupeChangedMemories(outcome)).toBe(false);
-    expect(getMemory(project, 'merged')?.status).toBe('active');
-    expect(getMemory(project, 'restated')?.status).toBe('active');
+    expect(dedupeChangedMemories(outcome)).toBe(true);
+    expect(getMemory(project, 'merged')?.status).toBe('superseded');
+    expect(getMemory(project, 'restated')).toEqual(expect.objectContaining({
+      status: 'active',
+      content: 'restated content\n---\ndetail only the merge holds',
+      // The summary is untouched, so the vector of its embedding text still holds.
+      summary: 'restated summary',
+      local_embedding: kept.local_embedding,
+    }));
+  });
+
+  it('collapses two merge products restating one fact into the newer, which holds the merges of both', () => {
+    seed(project, 'merged-old', 0, 0, { content: 'old content\n---\nold detail\n---\nshared detail' });
+    seed(project, 'merged-new', 1, 1, { content: 'new content\n---\nshared detail' });
+
+    executeDedupe(targets, BARS,false);
+
+    expect(getMemory(project, 'merged-old')?.status).toBe('superseded');
+    expect(getMemory(project, 'merged-new')?.content).toBe('new content\n---\nshared detail\n---\nold detail');
+  });
+
+  it('supersedes an older restatement filed under another memory_type from the cross-type bar', () => {
+    // 25° apart: cos 0.906, past the 0.86 cross-type bar.
+    seed(project, 'gotcha-old', 0, 0, { type: 'gotcha' });
+    seed(project, 'decision-new', 25, 1);
+    // 33° apart: cos 0.839, short of it — two facts on one subject stay.
+    seed(project, 'pattern-old', 60, 0, { type: 'pattern' });
+    seed(project, 'decision-other', 93, 1);
+
+    executeDedupe(targets, BARS,false);
+
+    expect(getMemory(project, 'gotcha-old')?.status).toBe('superseded');
+    expect(getMemory(project, 'decision-new')?.status).toBe('active');
+    expect(getMemory(project, 'pattern-old')?.status).toBe('active');
+    expect(getMemory(project, 'decision-other')?.status).toBe('active');
   });
 
   it('leaves dissimilar memories alone', () => {
     seed(project, 'x', 0, 0);
     seed(project, 'y', 45, 1);
-    const outcome = executeDedupe(targets, THRESHOLD, false);
+    const outcome = executeDedupe(targets, BARS,false);
     expect(dedupeChangedMemories(outcome)).toBe(false);
     expect(getMemory(project, 'x')?.status).toBe('active');
   });

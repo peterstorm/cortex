@@ -143,7 +143,6 @@ export function openSnapshotContext(options: {
   readonly snapshotDir: string;
   /** The databases the snapshot was copied from, as the run's manifest records them. */
   readonly sources: SnapshotSources;
-  readonly projectName: string;
   readonly branch: string;
   readonly asOf: Date;
   readonly admit: MemoryAdmission;
@@ -167,7 +166,6 @@ export function openSnapshotContext(options: {
     const recalled = await recallForPrompt(dbs.projectDb, dbs.globalDb, {
       prompt: question,
       surfaceContent: surface,
-      projectName: options.projectName,
       admit: options.admit,
     });
     return {

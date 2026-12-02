@@ -1,6 +1,10 @@
 /**
- * Restatements: two memories of one type whose current-model embeddings are so
- * close that they state the same fact.
+ * Restatements: two memories whose current-model embeddings are so close that
+ * they state the same fact.
+ *
+ * "So close" depends on whether the two share a memory_type: the type is part
+ * of the embedded text, so one fact filed under two types scores lower than
+ * one fact filed twice under one type (SameFactCosine).
  *
  * Pure. Both functions read `Memory.local_embedding`, which the read boundary
  * (infra/db.ts rowToMemory) only ever fills with a vector from the CURRENT
@@ -8,27 +12,33 @@
  */
 
 import type { Memory } from './types.js';
+import type { SameFactCosine } from './calibration.js';
 import { cosineSimilarity } from './similarity.js';
 import { MERGED_CONTENT_SEPARATOR } from './extraction.js';
 
+/** The bar a pair of memories must reach to state one fact. */
+function barFor(a: Pick<Memory, 'memory_type'>, b: Pick<Memory, 'memory_type'>, bars: SameFactCosine): number {
+  return a.memory_type === b.memory_type ? bars.sameType : bars.crossType;
+}
+
 /**
- * Cosine of two memories of the same type, or null when they cannot be
- * compared: different types, a missing vector, or vectors of different widths.
+ * Whether two memories state the same fact: false when either has no
+ * current-model vector or the vectors differ in width.
  */
-function sameTypeCosine(a: Memory, b: Memory): number | null {
-  if (a.memory_type !== b.memory_type) return null;
-  if (a.local_embedding === null || b.local_embedding === null) return null;
-  if (a.local_embedding.length !== b.local_embedding.length) return null;
-  return cosineSimilarity(a.local_embedding, b.local_embedding);
+function restates(a: Memory, b: Memory, bars: SameFactCosine): boolean {
+  if (a.local_embedding === null || b.local_embedding === null) return false;
+  if (a.local_embedding.length !== b.local_embedding.length) return false;
+  return cosineSimilarity(a.local_embedding, b.local_embedding) >= barFor(a, b, bars);
 }
 
 /**
  * Keep the first of every group of items stating the same fact, in rank order.
  *
- * An item is dropped when an already-kept item has the same memory_type and a
- * cosine at or above `threshold`; the comparison is against kept items only,
- * so a dropped item never causes another drop. Items without a current-model
- * embedding are always kept. `threshold` null means the active model is not
+ * An item is dropped when an already-kept item restates it: a cosine at or
+ * above `bars.sameType` for two memories of one type, `bars.crossType` for
+ * two of different types. The comparison is against kept items only, so a
+ * dropped item never causes another drop. Items without a current-model
+ * embedding are always kept. `bars` null means the active model is not
  * calibrated for it, and every item is kept.
  *
  * Callers apply it BEFORE cutting a ranked list to its limit, so a slot a
@@ -37,17 +47,13 @@ function sameTypeCosine(a: Memory, b: Memory): number | null {
 export function distinctFacts<T>(
   ranked: readonly T[],
   memoryOf: (item: T) => Memory,
-  threshold: number | null
+  bars: SameFactCosine | null
 ): readonly T[] {
-  if (threshold === null) return ranked;
+  if (bars === null) return ranked;
   const kept: T[] = [];
   for (const item of ranked) {
     const memory = memoryOf(item);
-    const restates = kept.some((other) => {
-      const cosine = sameTypeCosine(memory, memoryOf(other));
-      return cosine !== null && cosine >= threshold;
-    });
-    if (!restates) kept.push(item);
+    if (!kept.some((other) => restates(memory, memoryOf(other), bars))) kept.push(item);
   }
   return kept;
 }
@@ -58,7 +64,7 @@ export type Restatement = Readonly<{
   kept: string;
   /** The older memory, which is superseded by `kept`. */
   superseded: string;
-  /** Cosine of the two current-model embeddings, at or above the threshold. */
+  /** Cosine of the two current-model embeddings, at or above the bar for their types. */
   similarity: number;
 }>;
 
@@ -82,21 +88,46 @@ function dot(a: Float32Array, b: Float32Array): number {
   return sum;
 }
 
-type Leader = Readonly<{ id: string; vector: Float32Array }>;
+type Leader = Readonly<{ memory: Memory; vector: Float32Array }>;
+
+/**
+ * The leader a candidate restates: of the leaders whose bar for the pair's
+ * types it reaches, the one it clears that bar by the most, with their cosine.
+ * Null when it reaches none, or when it is pinned (a pinned memory is never
+ * superseded). The first leader wins a tie.
+ */
+function bestLeader(
+  candidate: Leader,
+  leaders: readonly Leader[],
+  bars: SameFactCosine
+): Readonly<{ leader: Leader; similarity: number }> | null {
+  if (candidate.memory.pinned) return null;
+  return leaders.reduce<Readonly<{ leader: Leader; similarity: number; margin: number }> | null>((best, leader) => {
+    if (leader.vector.length !== candidate.vector.length) return best;
+    const similarity = dot(candidate.vector, leader.vector);
+    const margin = similarity - barFor(candidate.memory, leader.memory, bars);
+    return margin >= 0 && (best === null || margin > best.margin) ? { leader, similarity, margin } : best;
+  }, null);
+}
 
 /**
  * Plan which memories of one database restate a newer one.
  *
  * Newest-anchored leader clustering: walking from the newest memory to the
  * oldest, a memory becomes a leader unless its cosine to an already-chosen
- * leader of the same type reaches `threshold`; then it restates the most
- * similar such leader. Only leaders absorb, so nothing chains: an old memory
- * close to a superseded one but not to its leader stays.
+ * leader reaches the bar for the pair's types (`bars.sameType` or
+ * `bars.crossType`); then it restates the leader it clears that bar by the
+ * most (bestLeader). Margins, not raw cosines, pick the leader, because a
+ * cross-type cosine runs lower for the same closeness of meaning. Only leaders
+ * absorb, so nothing chains: an old memory close to a superseded one but not
+ * to its leader stays.
  *
  * Never superseded: pinned memories (pinning protects the memory itself, so a
- * pinned memory is a leader and may supersede an older unpinned copy), merge
- * products (likewise leaders, see isMergeProduct), `code` memories, and
- * memories without a current-model embedding (neither leaders nor superseded).
+ * pinned memory is a leader and may supersede an older unpinned copy), `code`
+ * memories, and memories without a current-model embedding (neither leaders
+ * nor superseded). A merge product is superseded like any other copy;
+ * applyPlan (commands/dedupe.ts) then carries what its merges appended over to
+ * the kept memory via absorb.
  *
  * @param memories - The active memories of ONE database.
  * @returns The plan, newest restatement first. Applying it and planning again
@@ -104,79 +135,63 @@ type Leader = Readonly<{ id: string; vector: Float32Array }>;
  */
 export function planRestatements(
   memories: readonly Memory[],
-  threshold: number
+  bars: SameFactCosine
 ): readonly Restatement[] {
-  const retirable = (memory: Memory): boolean => !memory.pinned && !isMergeProduct(memory);
   const comparable = memories
     .flatMap((memory) =>
       memory.memory_type !== 'code' && memory.local_embedding !== null
-        ? [{ memory, embedding: memory.local_embedding }]
+        ? [{ memory, vector: unit(memory.local_embedding) }]
         : []
     )
     .sort((a, b) => newestFirst(a.memory, b.memory));
 
-  const leadersByType = new Map<string, Leader[]>();
+  const leaders: Leader[] = [];
   const plan: Restatement[] = [];
 
-  for (const { memory, embedding } of comparable) {
-    const vector = unit(embedding);
-    const leaders = leadersByType.get(memory.memory_type) ?? [];
-
-    let best: Readonly<{ leader: Leader; similarity: number }> | null = null;
-    if (retirable(memory)) {
-      for (const leader of leaders) {
-        if (leader.vector.length !== vector.length) continue;
-        const similarity = dot(vector, leader.vector);
-        if (similarity >= threshold && (best === null || similarity > best.similarity)) {
-          best = { leader, similarity };
-        }
-      }
-    }
-
-    if (best === null) {
-      leaders.push({ id: memory.id, vector });
-      leadersByType.set(memory.memory_type, leaders);
-    } else {
-      plan.push({ kept: best.leader.id, superseded: memory.id, similarity: best.similarity });
-    }
+  for (const candidate of comparable) {
+    const best = bestLeader(candidate, leaders, bars);
+    if (best === null) leaders.push(candidate);
+    else plan.push({ kept: best.leader.memory.id, superseded: candidate.memory.id, similarity: best.similarity });
   }
 
   return plan;
 }
 
-/**
- * Whether an extraction merge appended content to this memory.
- *
- * Restatement is judged on the summary vector, and a merge appends content
- * without touching the summary. A newer memory restating the summary may lack
- * everything the merges added, so retiring the merged one would drop that
- * content from the active set. It may still lead: a copy it absorbs loses
- * nothing it holds.
- */
-export function isMergeProduct(memory: Pick<Memory, 'content'>): boolean {
-  return memory.content.includes(MERGED_CONTENT_SEPARATOR);
-}
-
 /** What the kept memory takes over from a copy it supersedes. */
-export type Absorbed = Readonly<{ tags: readonly string[]; priority: number }>;
+export type Absorbed = Readonly<{ tags: readonly string[]; priority: number; content: string }>;
 
 /**
- * The kept memory's tags and priority after it supersedes `superseded`: its
- * own tags first, then the copy's tags it lacked, in order and without
- * repeats; the higher of the two priorities.
+ * The kept memory's tags, priority and content after it supersedes
+ * `superseded`: its own tags first, then the copy's tags it lacked, in order
+ * and without repeats; the higher of the two priorities; its own content,
+ * then every segment an extraction merge appended to the copy (the segments
+ * after the copy's first MERGED_CONTENT_SEPARATOR) that the kept content
+ * does not already hold, in order and without repeats.
  *
  * Superseding retires the copy, and with it whatever it carried that the kept
  * memory does not. A tag is how `remember --replaces=<tag>` finds the current
  * version of a fact, so a copy's tag lost here would leave the next
- * replacement superseding nothing while the old version stayed active.
+ * replacement superseding nothing while the old version stayed active. A merge
+ * appended content its summary (and so its vector) does not show, so the
+ * restatement judged on the summary says nothing about it: it moves over.
+ * The copy's own original content is not carried: that is what the kept
+ * memory restates. The kept summary is untouched, so its embedding stays valid.
+ *
  * Idempotent: absorbing the same copy twice changes nothing the second time.
  */
 export function absorb(
-  kept: Pick<Memory, 'tags' | 'priority'>,
-  superseded: Pick<Memory, 'tags' | 'priority'>
+  kept: Pick<Memory, 'tags' | 'priority' | 'content'>,
+  superseded: Pick<Memory, 'tags' | 'priority' | 'content'>
 ): Absorbed {
+  const mergedSegments = superseded.content.split(MERGED_CONTENT_SEPARATOR).slice(1);
   return {
-    tags: [...kept.tags, ...superseded.tags.filter((tag, i, all) => !kept.tags.includes(tag) && all.indexOf(tag) === i)],
+    tags: appendMissing(kept.tags, superseded.tags),
     priority: Math.max(kept.priority, superseded.priority),
+    content: appendMissing(kept.content.split(MERGED_CONTENT_SEPARATOR), mergedSegments).join(MERGED_CONTENT_SEPARATOR),
   };
+}
+
+/** `own`, then each item of `other` it lacks, in order and without repeats. */
+function appendMissing(own: readonly string[], other: readonly string[]): readonly string[] {
+  return [...own, ...other.filter((item, i) => !own.includes(item) && other.indexOf(item) === i)];
 }

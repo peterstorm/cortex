@@ -5,8 +5,10 @@
  * load the active memories, plan (pure), then apply the whole plan in ONE
  * transaction — each older memory is superseded by the newer one it restates
  * (supersedeMemory: edges and fact sources re-pointed, `supersedes` edge
- * kept → older) and the kept memory takes over its tags and priority. No LLM
- * and no model load: it reads the stored current-model vectors.
+ * kept → older) and the kept memory takes over its tags, priority and merged
+ * content (absorb). No LLM and no model load: it reads the stored
+ * current-model vectors, and the kept memory's vector stays valid because its
+ * summary, the only text embedded, is never changed.
  *
  * Idempotent: once applied, the survivors contain no restatement, so a second
  * run plans nothing (the planner's own guarantee, see planRestatements).
@@ -14,6 +16,7 @@
 
 import type { Database } from 'bun:sqlite';
 import type { Memory } from '../core/types.js';
+import type { SameFactCosine } from '../core/calibration.js';
 import { absorb, planRestatements, type Restatement } from '../core/restatement.js';
 import { getActiveMemories, getMemory, supersedeMemory, updateMemory } from '../infra/db.js';
 import { LOCAL_EMBED_MODEL } from '../config.js';
@@ -63,9 +66,9 @@ function describePlan(plan: readonly Restatement[], memories: readonly Memory[])
  * write) is left out, so a concurrent run cannot supersede a memory twice or
  * make a retired memory a replacement.
  *
- * The kept memory absorbs each copy's tags and priority (absorb). Both are
- * read fresh per pair, so a leader that absorbs several copies in one plan
- * accumulates all of them.
+ * The kept memory absorbs each copy's tags, priority and merged content
+ * (absorb). Each is read fresh per pair, so a leader that absorbs several
+ * copies in one plan accumulates all of them.
  */
 function applyPlan(db: Database, pairs: readonly DedupePair[]): readonly DedupePair[] {
   return db.transaction((): readonly DedupePair[] => {
@@ -76,9 +79,12 @@ function applyPlan(db: Database, pairs: readonly DedupePair[]): readonly DedupeP
       if (kept?.status !== 'active' || copy?.status !== 'active') continue;
       supersedeMemory(db, copy.id, kept.id);
       const absorbed = absorb(kept, copy);
-      if (absorbed.priority !== kept.priority || absorbed.tags.length !== kept.tags.length) {
-        updateMemory(db, kept.id, absorbed);
-      }
+      // absorb only ever appends, so equal lengths mean nothing was taken over.
+      const changed =
+        absorbed.priority !== kept.priority ||
+        absorbed.tags.length !== kept.tags.length ||
+        absorbed.content.length !== kept.content.length;
+      if (changed) updateMemory(db, kept.id, absorbed);
       applied.push(pair);
     }
     return applied;
@@ -89,20 +95,20 @@ function applyPlan(db: Database, pairs: readonly DedupePair[]): readonly DedupeP
  * Plan, and unless `dryRun` apply, the restatement cleanup of each database.
  *
  * @param targets - The databases to dedupe (project and global).
- * @param threshold - The active model's restatement cosine, or null when it
- *   has none (then nothing is compared).
+ * @param bars - The active model's restatement bars (same-type and
+ *   cross-type cosines), or null when it has none (then nothing is compared).
  * @param dryRun - Report the plan without writing.
  */
 export function executeDedupe(
   targets: readonly DedupeTarget[],
-  threshold: number | null,
+  bars: SameFactCosine | null,
   dryRun: boolean
 ): DedupeOutcome {
-  if (threshold === null) return { kind: 'disabled', model: LOCAL_EMBED_MODEL };
+  if (bars === null) return { kind: 'disabled', model: LOCAL_EMBED_MODEL };
 
   const databases = targets.map(({ label, db }) => {
     const memories = getActiveMemories(db);
-    const pairs = describePlan(planRestatements(memories, threshold), memories);
+    const pairs = describePlan(planRestatements(memories, bars), memories);
     return { label, pairs: dryRun ? pairs : applyPlan(db, pairs) };
   });
   return dryRun ? { kind: 'planned', databases } : { kind: 'applied', databases };

@@ -703,6 +703,43 @@ describe('Remember Command', () => {
       expect(getMemory(projectDb, result.memory_id)).not.toBeNull();
     });
 
+    it('a failed other-database embed costs only the cross-database cosine: the own vector still catches the paraphrase', async () => {
+      insertExistingWithEmbedding(new Float32Array([0.8, 0.1, 0.05, 0.05]));
+      // The memory is project-scoped: its other-database text is the global one.
+      const embedFn = async (text: string): Promise<Float32Array> => {
+        if (text.includes('[project:global]')) throw new Error('embed failed');
+        return new Float32Array([0.79, 0.11, 0.05, 0.05]);
+      };
+
+      const result = await executeRemember(
+        [paraphrasedContent], sessionId, projectDb, globalDb, { embedFn, projectName: 'test-project' }
+      );
+
+      expect(result.success).toBe(false);
+      if (result.success) return;
+      expect(result.error).toContain('near-duplicate');
+    });
+
+    it('a failed other-database embed leaves the cross-database check on Jaccard: a cosine-only copy there is stored', async () => {
+      // The global database holds the paraphrase on cosine only; with no
+      // global-prefix vector the check scores Jaccard, which does not flag it.
+      insertMemory(globalDb, createMemory({
+        id: 'global-cosine-copy', content: existingContent, summary: existingContent, memory_type: 'context',
+        scope: 'global', confidence: 0.9, priority: 5, source_type: 'extraction', source_session: 'older-session',
+        source_context: '{}', local_embedding: new Float32Array([0.8, 0.1, 0.05, 0.05]),
+      }));
+      const embedFn = async (text: string): Promise<Float32Array> => {
+        if (text.includes('[project:global]')) throw new Error('embed failed');
+        return new Float32Array([0.05, 0.05, 0.1, 0.8]);
+      };
+
+      const result = await executeRemember(
+        [paraphrasedContent], sessionId, projectDb, globalDb, { embedFn, projectName: 'test-project' }
+      );
+
+      expect(result.success).toBe(true);
+    });
+
     it('refuses a global memory restated from another project: the embed text does not carry the calling project', async () => {
       // Deterministic fake embedder: identical text -> identical vector,
       // different text -> an unrelated one. The flush mirrors cli.ts, which
@@ -731,6 +768,73 @@ describe('Remember Command', () => {
       expect(second.success).toBe(false);
       if (second.success) return;
       expect(second.error).toContain('near-duplicate');
+    });
+
+    describe('a fact the other database already holds is refused (skip-only)', () => {
+      const hashEmbed = async (text: string): Promise<Float32Array> => {
+        const digest = createHash('sha256').update(text).digest();
+        return Float32Array.from(digest, (byte) => byte - 127.5);
+      };
+      const storeIn = async (db: Database, id: string, content: string, scope: 'project' | 'global') => {
+        const memory = createMemory({
+          id, content, summary: content, memory_type: 'context', scope, confidence: 0.9, priority: 5,
+          source_type: 'manual', source_session: 'older', source_context: '{}',
+        });
+        insertMemory(db, { ...memory, local_embedding: await hashEmbed(buildEmbeddingText(memory, 'test-project')) });
+      };
+      const remember = (argv: readonly string[]) =>
+        executeRemember(argv, sessionId, projectDb, globalDb, { embedFn: hashEmbed, projectName: 'test-project' });
+
+      it('refuses a project memory the global database holds, matched on its global-prefix embedding', async () => {
+        await storeIn(globalDb, 'global-fact', 'Prefer small pull requests over large ones', 'global');
+
+        const result = await remember(['Prefer small pull requests over large ones']);
+
+        expect(result).toEqual({
+          success: false,
+          error: 'already stored in the global database: "Prefer small pull requests over large ones"',
+        });
+        expect(projectDb.query('SELECT COUNT(*) AS n FROM memories').get()).toEqual({ n: 0 });
+      });
+
+      it('refuses a global memory the project database holds, matched on its project-prefix embedding', async () => {
+        await storeIn(projectDb, 'project-fact', 'The deploy script lives in scripts/deploy.sh', 'project');
+
+        const result = await remember(['The deploy script lives in scripts/deploy.sh', '--scope=global']);
+
+        expect(result).toEqual({
+          success: false,
+          error: 'already stored in the project database: "The deploy script lives in scripts/deploy.sh"',
+        });
+        expect(globalDb.query('SELECT COUNT(*) AS n FROM memories').get()).toEqual({ n: 0 });
+      });
+
+      it('stores a memory the other database holds only in the merge band: nothing merges across databases', async () => {
+        // Jaccard path (no embedder): 0.83 is past remember's 0.75 floor within
+        // one database, but below the 0.85 skip floor that applies across them.
+        const other = createMemory({
+          id: 'global-near', memory_type: 'context', scope: 'global', confidence: 0.9, priority: 5,
+          source_type: 'manual', source_session: 'older', source_context: '{}',
+          summary: 'Use functional core imperative shell pattern for commands',
+          content: 'Use functional core imperative shell pattern to separate pure logic from IO in all commands',
+        });
+        insertMemory(globalDb, other);
+
+        const result = await executeRemember(
+          ['Functional core imperative shell pattern for commands. Apply functional core imperative shell pattern to separate pure logic from IO in all services'],
+          sessionId, projectDb, globalDb
+        );
+
+        expect(result.success).toBe(true);
+      });
+
+      it('--replaces skips the check, as it skips the same-database one', async () => {
+        await storeIn(globalDb, 'global-fact', 'Prefer small pull requests over large ones', 'global');
+
+        const result = await remember(['Prefer small pull requests over large ones', '--replaces=pr-size']);
+
+        expect(result.success).toBe(true);
+      });
     });
 
     it('still detects exact duplicates via Jaccard when embedFn throws', async () => {

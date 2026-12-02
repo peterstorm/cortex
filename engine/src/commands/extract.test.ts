@@ -5,6 +5,7 @@
 
 import { describe, it, expect, beforeEach, afterAll, vi } from 'vitest';
 import { Database } from 'bun:sqlite';
+import { createHash } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as nodePath from 'node:path';
@@ -32,6 +33,7 @@ import {
 import { locateProject } from '../core/project-location.js';
 import { PROJECTION_VERSION } from '../core/transcript-projection.js';
 import type { DedupPolicy, DedupThresholds } from '../core/calibration.js';
+import type { CandidateVectors } from '../core/cross-database.js';
 import { MAX_EDGES_PER_MEMORY, cosineCalibrationFor, dedupPolicyFor } from '../config.js';
 import { LlmProviderRefusedError } from '../infra/llm-failure.js';
 
@@ -371,6 +373,22 @@ describe('deduplicateCandidates', () => {
   const BGE_POLICY = dedupPolicyFor(cosineCalibrationFor('Xenova/bge-small-en-v1.5'));
   const POTION_POLICY = dedupPolicyFor(cosineCalibrationFor('minishlab/potion-retrieval-32M'));
 
+  /** A 512-d unit vector whose cosine to vecAt(1) is `cosine`. */
+  function vecAt(cosine: number): Float32Array {
+    const v = new Float32Array(512);
+    v[0] = cosine;
+    v[1] = Math.sqrt(1 - cosine * cosine);
+    return v;
+  }
+
+  /** Each candidate's own vector, in candidate order, with no other-database vector. */
+  const ownVectors = (...own: readonly Float32Array[]): ReadonlyMap<number, CandidateVectors> =>
+    new Map(own.map((vector, i) => [i, { own: vector, asOtherDatabase: null }]));
+
+  /** Each candidate's own and other-database vectors, in candidate order. */
+  const pairedVectors = (...pairs: readonly (readonly [Float32Array, Float32Array])[]): ReadonlyMap<number, CandidateVectors> =>
+    new Map(pairs.map(([own, asOtherDatabase], i) => [i, { own, asOtherDatabase }]));
+
   function makeMemory(overrides: Partial<Memory>): Memory {
     return createMemory({
       id: 'test-id',
@@ -459,11 +477,8 @@ describe('deduplicateCandidates', () => {
     })];
 
     // Candidate embedding is identical to existing → cosine = 1.0
-    const candidateEmbeddings = new Map<number, Float32Array>();
-    candidateEmbeddings.set(0, sharedEmbedding);
-
     const { kept, skipped } = deduplicateCandidates(
-      candidates, existing, candidateEmbeddings, policyAt(0.45)
+      candidates, existing, ownVectors(sharedEmbedding), policyAt(0.45)
     );
     // Cosine of identical embeddings = 1.0, well above 0.45
     expect(skipped).toBe(1);
@@ -486,7 +501,7 @@ describe('deduplicateCandidates', () => {
     expect(kept).toHaveLength(1);
   });
 
-  it('gracefully handles empty candidateEmbeddings map', () => {
+  it('gracefully handles an empty candidate vectors map', () => {
     const candidates = [makeCandidate({
       summary: 'Test content here',
       content: 'Test content here for dedup',
@@ -524,12 +539,8 @@ describe('deduplicateCandidates', () => {
         makeCandidate({ summary: 'first kept candidate', content: 'first kept candidate' }),
         makeCandidate({ summary: 'second near duplicate', content: 'second near duplicate' }),
       ];
-      const embeddings = new Map<number, Float32Array>();
-      embeddings.set(0, vecAtAngle(Math.acos(0.5)));
-      embeddings.set(1, vecAtAngle(Math.acos(0.8)));
-
       const { kept, skipped, merges } = deduplicateCandidates(
-        candidates, existing, embeddings, BGE_POLICY
+        candidates, existing, ownVectors(vecAtAngle(Math.acos(0.5)), vecAtAngle(Math.acos(0.8))), BGE_POLICY
       );
 
       expect(kept).toHaveLength(1);
@@ -549,11 +560,8 @@ describe('deduplicateCandidates', () => {
       const candidates = [
         makeCandidate({ summary: 'merge range candidate', content: 'merge range candidate' }),
       ];
-      const embeddings = new Map<number, Float32Array>();
-      embeddings.set(0, vecAtAngle(Math.acos(0.8)));
-
       const { kept, skipped, merges } = deduplicateCandidates(
-        candidates, existing, embeddings, BGE_POLICY
+        candidates, existing, ownVectors(vecAtAngle(Math.acos(0.8))), BGE_POLICY
       );
 
       expect(kept).toHaveLength(0);
@@ -563,13 +571,150 @@ describe('deduplicateCandidates', () => {
     });
   });
 
+  describe('intra-batch dedup covers every candidate the batch already accounted for', () => {
+    // Jaccard path (no vectors): policyAt(0.75, 0.85, 0.75).
+    const existing = () => [makeMemory({
+      id: 'existing-x',
+      summary: 'Use functional core imperative shell pattern for commands',
+      content: 'Use functional core imperative shell pattern to separate pure logic from IO in all commands',
+    })];
+    // Jaccard vs existing-x 0.83: the merge band.
+    const mergedIntoX = makeCandidate({
+      summary: 'Functional core imperative shell pattern for commands',
+      content: 'Apply functional core imperative shell pattern to separate pure logic from IO in all services',
+    });
+
+    it('skips a second candidate restating one that merged into an existing memory (Jaccard path)', () => {
+      // Jaccard 0.70 to existing-x (on its own it would be kept as new) but
+      // 0.84 to mergedIntoX, past the 0.75 intra-batch bar.
+      const restatesMerged = makeCandidate({
+        summary: 'Functional core imperative shell pattern for services',
+        content: 'Apply functional core imperative shell pattern to separate pure logic from IO in all services and workers',
+      });
+      const { kept, skipped, merges } = deduplicateCandidates(
+        [mergedIntoX, restatesMerged], existing(), new Map(), policyAt(0.75, 0.85, 0.75)
+      );
+      expect(merges.map((m) => m.candidate)).toEqual([mergedIntoX]);
+      expect(kept).toEqual([]);
+      expect(skipped).toBe(1);
+    });
+
+    it('skips a second candidate restating one that merged into an existing memory (cosine path)', () => {
+      // BGE bands: merge [0.75, 0.85), intra-batch 0.75. A at cos 0.80 to X merges;
+      // B at cos 0.70 to X would be kept, but sits at cos ~0.99 to A.
+      const x = [makeMemory({ id: 'existing-x', summary: 'alpha', content: 'alpha', local_embedding: vecAt(1) })];
+      const pair = [
+        makeCandidate({ summary: 'bravo', content: 'bravo' }),
+        makeCandidate({ summary: 'charlie', content: 'charlie' }),
+      ];
+      const { kept, skipped, merges } = deduplicateCandidates(
+        pair, x, ownVectors(vecAt(0.8), vecAt(0.7)), BGE_POLICY
+      );
+      expect(merges.map((m) => m.candidate)).toEqual([pair[0]]);
+      expect(kept).toEqual([]);
+      expect(skipped).toBe(1);
+    });
+
+    it('skips a second candidate restating one that was itself skipped as a copy of an existing memory', () => {
+      // Potion: A at cos 0.93 to X is skipped; B at cos 0.90 to X would be kept,
+      // but sits at cos ~0.997 to A — it restates content X already holds.
+      const x = [makeMemory({ id: 'existing-x', summary: 'alpha', content: 'alpha', local_embedding: vecAt(1) })];
+      const pair = [
+        makeCandidate({ summary: 'bravo', content: 'bravo' }),
+        makeCandidate({ summary: 'charlie', content: 'charlie' }),
+      ];
+      const { kept, skipped, reused } = deduplicateCandidates(
+        pair, x, ownVectors(vecAt(0.93), vecAt(0.9)), POTION_POLICY
+      );
+      expect(kept).toEqual([]);
+      expect(skipped).toBe(2);
+      expect(reused.map((m) => m.id)).toEqual(['existing-x']);
+    });
+  });
+
+  describe('the other database (skip-only)', () => {
+    const heldThere = () => [makeMemory({
+      id: 'held-elsewhere', summary: 'alpha bravo charlie', content: 'alpha bravo charlie', local_embedding: vecAt(1),
+    })];
+    const oneCandidate = [makeCandidate({ summary: 'delta echo foxtrot', content: 'delta echo foxtrot' })];
+
+    it('skips a candidate the other database already holds at the skip floor, compared with its other-database embedding', () => {
+      // Own-prefix vector says "new" (cos 0.5); embedded as the other database
+      // would store it, it is a copy (cos 0.95).
+      const { kept, skipped, heldElsewhere, reused } = deduplicateCandidates(
+        oneCandidate, [], pairedVectors([vecAt(0.5), vecAt(0.95)]), POTION_POLICY, heldThere()
+      );
+      expect(kept).toEqual([]);
+      expect(heldElsewhere).toBe(1);
+      expect(skipped).toBe(0);
+      // The copy lives in another database: nothing to replay edges against.
+      expect(reused).toEqual([]);
+    });
+
+    it('keeps a candidate the other database holds only below the skip floor', () => {
+      const { kept, heldElsewhere } = deduplicateCandidates(
+        oneCandidate, [], pairedVectors([vecAt(0.5), vecAt(0.9)]), POTION_POLICY, heldThere()
+      );
+      expect(kept).toEqual(oneCandidate);
+      expect(heldElsewhere).toBe(0);
+    });
+
+    it('never merges across databases: a Jaccard merge-band match there is kept here', () => {
+      const other = [makeMemory({
+        id: 'held-elsewhere',
+        summary: 'Use functional core imperative shell pattern for commands',
+        content: 'Use functional core imperative shell pattern to separate pure logic from IO in all commands',
+      })];
+      const candidate = [makeCandidate({
+        summary: 'Functional core imperative shell pattern for commands',
+        content: 'Apply functional core imperative shell pattern to separate pure logic from IO in all services',
+      })];
+      const { kept, merges, heldElsewhere } = deduplicateCandidates(
+        candidate, [], new Map(), POTION_POLICY, other
+      );
+      expect(kept).toEqual(candidate);
+      expect(merges).toEqual([]);
+      expect(heldElsewhere).toBe(0);
+    });
+
+    it('a copy found in this database wins: it is reused for retry replay, not counted as held elsewhere', () => {
+      const here = [makeMemory({ id: 'here', summary: 'alpha', content: 'alpha', local_embedding: vecAt(1) })];
+      const { skipped, heldElsewhere, reused } = deduplicateCandidates(
+        oneCandidate, here, pairedVectors([vecAt(0.95), vecAt(0.95)]), POTION_POLICY, heldThere()
+      );
+      expect(skipped).toBe(1);
+      expect(heldElsewhere).toBe(0);
+      expect(reused.map((m) => m.id)).toEqual(['here']);
+    });
+
+    it('a merge-band match here does not merge when the other database holds the candidate: it is held elsewhere', () => {
+      // BGE: cos 0.8 to the memory here is its merge band [0.75, 0.85); the
+      // other-database vector sits at cos 0.9, past its 0.85 skip floor there.
+      const here = [makeMemory({ id: 'here', summary: 'alpha', content: 'alpha', local_embedding: vecAt(1) })];
+      const { kept, merges, skipped, heldElsewhere } = deduplicateCandidates(
+        oneCandidate, here, pairedVectors([vecAt(0.8), vecAt(0.9)]), BGE_POLICY, heldThere()
+      );
+      expect(merges).toEqual([]);
+      expect(kept).toEqual([]);
+      expect(skipped).toBe(0);
+      expect(heldElsewhere).toBe(1);
+    });
+
+    it('a later candidate restating one held elsewhere is skipped as an intra-batch duplicate', () => {
+      const pair = [
+        makeCandidate({ summary: 'delta', content: 'delta' }),
+        makeCandidate({ summary: 'echo', content: 'echo' }),
+      ];
+      const { kept, skipped, heldElsewhere } = deduplicateCandidates(
+        pair, [], pairedVectors([vecAt(0.5), vecAt(0.95)], [vecAt(0.51), vecAt(0.6)]), POTION_POLICY, heldThere()
+      );
+      expect(kept).toEqual([]);
+      expect(heldElsewhere).toBe(1);
+      expect(skipped).toBe(1);
+    });
+  });
+
   describe('per-model calibration', () => {
-    function vecAt(cosine: number): Float32Array {
-      const v = new Float32Array(512);
-      v[0] = cosine;
-      v[1] = Math.sqrt(1 - cosine * cosine);
-      return v;
-    }
     const existingAtZero = () => [makeMemory({
       id: 'existing-x',
       summary: 'alpha bravo charlie',
@@ -580,7 +725,7 @@ describe('deduplicateCandidates', () => {
 
     it('potion has no merge band: a 0.88 cosine (two rules on one subject) is kept, not merged', () => {
       const { kept, merges, skipped } = deduplicateCandidates(
-        oneCandidate, existingAtZero(), new Map([[0, vecAt(0.88)]]), POTION_POLICY
+        oneCandidate, existingAtZero(), ownVectors(vecAt(0.88)), POTION_POLICY
       );
       expect(merges).toHaveLength(0);
       expect(skipped).toBe(0);
@@ -589,7 +734,7 @@ describe('deduplicateCandidates', () => {
 
     it('potion skips a candidate at cosine >= 0.92 and reuses the match', () => {
       const { kept, reused, skipped } = deduplicateCandidates(
-        oneCandidate, existingAtZero(), new Map([[0, vecAt(0.93)]]), POTION_POLICY
+        oneCandidate, existingAtZero(), ownVectors(vecAt(0.93)), POTION_POLICY
       );
       expect(kept).toHaveLength(0);
       expect(skipped).toBe(1);
@@ -597,8 +742,8 @@ describe('deduplicateCandidates', () => {
     });
 
     it('BGE keeps its merge band: 0.8 merges, 0.88 is past its 0.85 ceiling and skips', () => {
-      expect(deduplicateCandidates(oneCandidate, existingAtZero(), new Map([[0, vecAt(0.88)]]), BGE_POLICY).skipped).toBe(1);
-      expect(deduplicateCandidates(oneCandidate, existingAtZero(), new Map([[0, vecAt(0.8)]]), BGE_POLICY).merges).toHaveLength(1);
+      expect(deduplicateCandidates(oneCandidate, existingAtZero(), ownVectors(vecAt(0.88)), BGE_POLICY).skipped).toBe(1);
+      expect(deduplicateCandidates(oneCandidate, existingAtZero(), ownVectors(vecAt(0.8)), BGE_POLICY).merges).toHaveLength(1);
     });
 
     it('potion intra-batch skips from 0.92 only', () => {
@@ -606,15 +751,15 @@ describe('deduplicateCandidates', () => {
         makeCandidate({ summary: 'one', content: 'one' }),
         makeCandidate({ summary: 'two', content: 'two' }),
       ];
-      const near = deduplicateCandidates(pair, [], new Map([[0, vecAt(1)], [1, vecAt(0.93)]]), POTION_POLICY);
+      const near = deduplicateCandidates(pair, [], ownVectors(vecAt(1), vecAt(0.93)), POTION_POLICY);
       expect(near.kept).toHaveLength(1);
-      const apart = deduplicateCandidates(pair, [], new Map([[0, vecAt(1)], [1, vecAt(0.9)]]), POTION_POLICY);
+      const apart = deduplicateCandidates(pair, [], ownVectors(vecAt(1), vecAt(0.9)), POTION_POLICY);
       expect(apart.kept).toHaveLength(2);
     });
 
     it('an uncalibrated policy ignores vectors entirely, even identical ones', () => {
       const { kept, skipped } = deduplicateCandidates(
-        oneCandidate, existingAtZero(), new Map([[0, vecAt(1)]]), dedupPolicyFor(null)
+        oneCandidate, existingAtZero(), ownVectors(vecAt(1)), dedupPolicyFor(null)
       );
       expect(skipped).toBe(0);
       expect(kept).toHaveLength(1);
@@ -631,7 +776,7 @@ describe('deduplicateCandidates', () => {
         summary: 'Functional core imperative shell pattern for commands',
         content: 'Apply functional core imperative shell pattern to separate pure logic from IO in all services',
       })];
-      const { merges } = deduplicateCandidates(candidates, existing, new Map([[0, vecAt(1)]]), POTION_POLICY);
+      const { merges } = deduplicateCandidates(candidates, existing, ownVectors(vecAt(1)), POTION_POLICY);
       expect(merges).toHaveLength(1);
     });
   });
@@ -689,6 +834,20 @@ describe('applyDedupMerges', () => {
     expect(result.merged).toBe(1);
     expect(result.fallbackInserted).toHaveLength(0);
     expect(getMemory(db, 'active-target')!.content).toContain('candidate content');
+    db.close();
+  });
+
+  it('keeps the target embedded: a merge leaves its summary, and so its vector, unchanged', () => {
+    const db = openDatabase(':memory:');
+    const vector = new Float32Array([0.6, 0.8, 0, 0]);
+    insertMemory(db, makeMemory({ id: 'embedded-target', local_embedding: vector }));
+
+    applyDedupMerges(db, [{ candidate, existingMemoryId: 'embedded-target' }], () => null, 'sess', gitContext);
+
+    const merged = getMemory(db, 'embedded-target')!;
+    expect(merged.content).toBe(`target content\n---\n${candidate.content}`);
+    expect(merged.summary).toBe('target summary');
+    expect(merged.local_embedding).toEqual(vector);
     db.close();
   });
 
@@ -1124,9 +1283,139 @@ describe('executeExtract (mocked LLM)', () => {
       const inserted = getActiveMemories(db).find((m) => m.id !== 'stored-decision');
       expect(inserted?.summary).toBe('Frontend state lives in one store');
       expect(inserted?.local_embedding?.length).toBe(512);
+      // No global database, so no other database to compare with: one embed per candidate.
+      expect(mockEmbedLocal).toHaveBeenCalledTimes(2);
+      expect(mockEmbedLocal.mock.calls.some(([text]) => String(text).includes('[project:global]'))).toBe(false);
     } finally {
       db.close();
     }
+  });
+
+  describe('a fact the other database already holds is not stored again (skip-only)', () => {
+    /** Deterministic fake embedder: identical text, identical vector; any other text, an unrelated one. */
+    const hashEmbed = async (text: string): Promise<Float32Array> => {
+      const digest = createHash('sha256').update(text).digest();
+      return Float32Array.from({ length: 512 }, (_, i) => digest[i % 32] - 127.5);
+    };
+    const stored = (id: string, summary: string, scope: 'project' | 'global', embeddingText: string) =>
+      hashEmbed(embeddingText).then((vector) => createMemory({
+        id, content: `${summary} (stored wording)`, summary, memory_type: 'decision', scope,
+        confidence: 0.9, priority: 5, source_type: 'extraction', source_session: 'older', source_context: '{}',
+        local_embedding: vector,
+      }));
+    const response = (summary: string, scope: 'project' | 'global') => JSON.stringify({
+      memories: [{ content: `${summary} (new wording)`, summary, memory_type: 'decision', scope, confidence: 0.9, priority: 5, tags: [] }],
+      entities: [],
+    });
+
+    beforeEach(() => {
+      mockEnsureModelLoaded.mockResolvedValue(true);
+      mockEmbedLocal.mockImplementation(hashEmbed);
+    });
+
+    it('a project-scoped candidate the global database holds is skipped, not inserted into the project database', async () => {
+      const summary = 'Prefer small pull requests over large ones';
+      const { cwd, transcriptPath } = makeTestProject('{"role":"user","content":"small PRs"}\n');
+      const projectDb = openDatabase(':memory:');
+      const globalDb = openDatabase(':memory:');
+      insertMemory(globalDb, await stored('global-fact', summary, 'global', `[decision] [project:global] ${summary}`));
+      mockExtractMemories.mockResolvedValue(response(summary, 'project'));
+
+      try {
+        const result = await executeExtract({ session_id: 's-held-global', transcript_path: transcriptPath, cwd }, projectDb, globalDb);
+        expect(result).toMatchObject({ kind: 'succeeded', extracted_count: 0, dedup_skipped: 1 });
+        expect(getActiveMemories(projectDb)).toEqual([]);
+        expect(getActiveMemories(globalDb).map((m) => m.id)).toEqual(['global-fact']);
+      } finally {
+        projectDb.close();
+        globalDb.close();
+      }
+    });
+
+    it('one fact a batch files under both scopes is stored once, in the project database', async () => {
+      const summary = 'Run the linter before every commit';
+      const { cwd, transcriptPath } = makeTestProject('{"role":"user","content":"lint"}\n');
+      const projectDb = openDatabase(':memory:');
+      const globalDb = openDatabase(':memory:');
+      mockExtractMemories.mockResolvedValue(JSON.stringify({
+        memories: (['project', 'global'] as const).map((scope) => ({
+          content: `${summary} (${scope} wording)`, summary, memory_type: 'decision', scope, confidence: 0.9, priority: 5, tags: [],
+        })),
+        entities: [],
+      }));
+
+      try {
+        const result = await executeExtract({ session_id: 's-both-scopes', transcript_path: transcriptPath, cwd }, projectDb, globalDb);
+        expect(result).toMatchObject({ kind: 'succeeded', extracted_count: 1, dedup_skipped: 1 });
+        expect(getActiveMemories(projectDb).map((m) => m.summary)).toEqual([summary]);
+        expect(getActiveMemories(globalDb)).toEqual([]);
+      } finally {
+        projectDb.close();
+        globalDb.close();
+      }
+    });
+
+    it('a global-scoped candidate the project database holds is skipped, not inserted into the global database', async () => {
+      const summary = 'The deploy script lives in scripts/deploy.sh';
+      const { cwd, transcriptPath } = makeTestProject('{"role":"user","content":"deploy"}\n');
+      const projectName = locateProject(cwd, { kind: 'not-a-repository' }, new Set()).name;
+      const projectDb = openDatabase(':memory:');
+      const globalDb = openDatabase(':memory:');
+      insertMemory(projectDb, await stored('project-fact', summary, 'project', `[decision] [project:${projectName}] ${summary}`));
+      mockExtractMemories.mockResolvedValue(response(summary, 'global'));
+
+      try {
+        const result = await executeExtract({ session_id: 's-held-project', transcript_path: transcriptPath, cwd }, projectDb, globalDb);
+        expect(result).toMatchObject({ kind: 'succeeded', extracted_count: 0, dedup_skipped: 1 });
+        expect(getActiveMemories(globalDb)).toEqual([]);
+        expect(getActiveMemories(projectDb).map((m) => m.id)).toEqual(['project-fact']);
+      } finally {
+        projectDb.close();
+        globalDb.close();
+      }
+    });
+
+    it('a failed other-database embed costs only the cross-database cosine: the own vector still dedups and is stored', async () => {
+      // Both candidates are project-scoped, so their other-database text is the
+      // `[project:global]` one, and only that embed fails.
+      const paraphrase = 'Execute schema migrations first whenever shipping a release';
+      const fresh = 'Frontend state lives in one store';
+      const { cwd, transcriptPath } = makeTestProject('{"role":"user","content":"two facts"}\n');
+      const projectName = locateProject(cwd, { kind: 'not-a-repository' }, new Set()).name;
+      const projectDb = openDatabase(':memory:');
+      const globalDb = openDatabase(':memory:');
+      // Different words, same vector as the paraphrase's own text: only the own
+      // vector can see that the project database holds it.
+      insertMemory(projectDb, await stored(
+        'project-fact', 'Always run migrations before deploying', 'project', `[decision] [project:${projectName}] ${paraphrase}`
+      ));
+      // Different words, same vector as `fresh` embedded under the global
+      // prefix: held there only on cosine, which the failed embed cannot give.
+      insertMemory(globalDb, await stored(
+        'global-fact', 'Client data is cached per tab', 'global', `[decision] [project:global] ${fresh}`
+      ));
+      mockEmbedLocal.mockImplementation(async (text: string) =>
+        text.includes('[project:global]') ? Promise.reject(new Error('embed failed')) : hashEmbed(text)
+      );
+      mockExtractMemories.mockResolvedValue(JSON.stringify({
+        memories: [paraphrase, fresh].map((summary) => ({
+          content: summary, summary, memory_type: 'decision', scope: 'project', confidence: 0.9, priority: 5, tags: [],
+        })),
+        entities: [],
+      }));
+
+      try {
+        const result = await executeExtract({ session_id: 's-other-embed-fails', transcript_path: transcriptPath, cwd }, projectDb, globalDb);
+        expect(result).toMatchObject({ kind: 'succeeded', extracted_count: 1, dedup_skipped: 1 });
+        const inserted = getActiveMemories(projectDb).filter((m) => m.id !== 'project-fact');
+        expect(inserted.map((m) => m.summary)).toEqual([fresh]);
+        expect(inserted[0].local_embedding).toEqual(await hashEmbed(`[decision] [project:${projectName}] ${fresh}`));
+        expect(getActiveMemories(globalDb).map((m) => m.id)).toEqual(['global-fact']);
+      } finally {
+        projectDb.close();
+        globalDb.close();
+      }
+    });
   });
 
   it('resets the cursor when the transcript shrank below the stored cursor', async () => {

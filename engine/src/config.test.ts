@@ -139,13 +139,13 @@ describe('config - cosine calibration per model', () => {
     });
   });
 
-  it('potion skips from 0.92 with no merge band and has no edge bands', () => {
+  it('potion skips from 0.92 with no merge band, has no edge bands, and reads restatements across types lower', () => {
     expect(cosineCalibrationFor(POTION)).toEqual({
       dedup: { existing: { kind: 'skip-only', skipFrom: 0.92 }, intraBatch: 0.92 },
       consolidationCandidate: 0.85,
       edgeBands: null,
-      restatement: 0.9,
-      distinctRecall: 0.8,
+      restatement: { sameType: 0.9, crossType: 0.86 },
+      distinctRecall: { sameType: 0.8, crossType: 0.8 },
     });
   });
 
@@ -166,12 +166,17 @@ describe('config - cosine calibration per model', () => {
         expect(bands.relateFrom).toBeLessThan(bands.suggestFrom);
         expect(bands.suggestFrom).toBeLessThan(bands.consolidateFrom);
       }
+      for (const bars of [calibration.restatement, calibration.distinctRecall]) {
+        if (bars !== null) expect(bars.crossType).toBeLessThanOrEqual(bars.sameType);
+      }
       const thresholds = [
         existing.skipFrom,
         calibration.dedup.intraBatch,
         calibration.consolidationCandidate,
-        calibration.restatement ?? 1,
-        calibration.distinctRecall ?? 1,
+        calibration.restatement?.sameType ?? 1,
+        calibration.restatement?.crossType ?? 1,
+        calibration.distinctRecall?.sameType ?? 1,
+        calibration.distinctRecall?.crossType ?? 1,
       ];
       for (const t of thresholds) {
         expect(t).toBeGreaterThan(0);

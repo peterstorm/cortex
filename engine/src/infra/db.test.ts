@@ -10,7 +10,6 @@ import {
   updateMemory,
   getMemory,
   getMemoriesWithEmbedding,
-  getMemoriesWithEmbeddingByIds,
   searchByKeyword,
   getActiveMemories,
   insertEdge,
@@ -672,13 +671,6 @@ describe('Database Layer', () => {
 
       const candidates = getMemoriesWithEmbedding(db);
       expect(candidates.map((c) => c.memory.id).sort()).toEqual(['mem-emb-1', 'mem-emb-3']);
-
-      const byIds = getMemoriesWithEmbeddingByIds(
-        db,
-        ['mem-emb-1', 'mem-emb-2', 'mem-emb-3']
-      );
-      expect(byIds.map((c) => c.memory.id).sort()).toEqual(['mem-emb-1', 'mem-emb-3']);
-
     });
 
     it('tags local embeddings with the producing model and filters reads to it', () => {
@@ -710,40 +702,6 @@ describe('Database Layer', () => {
       expect(getMemoriesWithEmbedding(db).map(c => c.memory.id)).not.toContain(
         'mem-local-1'
       );
-    });
-
-    it('applies the model filter on BOTH read paths, not just the all-rows one', () => {
-      // recall.ts uses getMemoriesWithEmbeddingByIds for FTS-prefiltered hits
-      // and getMemoriesWithEmbedding otherwise. If only one filtered by model,
-      // the same query would silently compare across vector spaces depending
-      // on which branch it took.
-      const m = makeMemory('mem-local-both', {
-        content: 'both paths',
-        summary: 'both paths',
-        confidence: 0.8,
-        source_type: 'extraction',
-        source_session: 'session-local',
-        local_embedding: new Float32Array([0.7, 0.8, 0.9]),
-      });
-      insertMemory(db, m);
-
-      expect(getMemoriesWithEmbedding(db).map(c => c.memory.id)).toContain(
-        'mem-local-both'
-      );
-      expect(
-        getMemoriesWithEmbeddingByIds(db, ['mem-local-both']).map(c => c.memory.id)
-      ).toContain('mem-local-both');
-
-      db.run('UPDATE memories SET local_embedding_model = ? WHERE id = ?', [
-        'foreign/model',
-        'mem-local-both',
-      ]);
-
-      // Assert on the retagged row specifically: the fixtures in beforeEach also
-      // carry vectors, so a total-count assertion would be about them, not
-      // about the model filter under test.
-      expect(getMemoriesWithEmbedding(db).map(c => c.memory.id)).not.toContain('mem-local-both');
-      expect(getMemoriesWithEmbeddingByIds(db, ['mem-local-both'])).toHaveLength(0);
     });
 
     it('excludes legacy local vectors that carry no model tag', () => {
@@ -786,14 +744,17 @@ describe('Database Layer', () => {
       expect(getMemory(db, 'mem-local-domain')?.local_embedding).toBeNull();
     });
 
-    it('warns when an ID-filtered non-null embedding cannot be deserialized', () => {
+    it('skips, with a warning, a row whose non-null embedding cannot be deserialized', () => {
+      // The cell passes the SQL predicate (not NULL, current-model tag) but
+      // holds no vector, so the row is dropped by name rather than crashing
+      // the whole candidate read; its siblings are still returned.
       db.run('UPDATE memories SET local_embedding = 0 WHERE id = ?', ['mem-emb-1']);
       const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
 
       try {
-        const candidates = getMemoriesWithEmbeddingByIds(db, ['mem-emb-1']);
+        const candidates = getMemoriesWithEmbedding(db);
 
-        expect(candidates).toEqual([]);
+        expect(candidates.map((c) => c.memory.id).sort()).toEqual(['mem-emb-2', 'mem-emb-3']);
         expect(warn).toHaveBeenCalledWith(
           '[cortex:db] Skipping memory mem-emb-1: local_embedding deserialized to null'
         );

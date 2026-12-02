@@ -4,6 +4,7 @@
  */
 
 import { describe, test, expect, vi, beforeEach } from 'vitest';
+import fc from 'fast-check';
 import { Database } from 'bun:sqlite';
 import { openDatabase, insertMemory } from '../infra/db.js';
 import { createMemory } from '../core/types.js';
@@ -15,14 +16,14 @@ import {
   formatPromptRecall,
   isTagOnlyMatch,
   STOP_WORDS,
-  SEMANTIC_COSINE_FLOOR,
   SEMANTIC_RELATIVE_BAND,
   selectSemanticHits,
   mergePromptRecall,
   isInSurface,
+  keywordHitStands,
 } from './prompt-recall.js';
-import * as fc from 'fast-check';
-import { RECALL_MAX_BLOCK_BYTES, SUMMARY_MAX_CHARS } from '../config.js';
+import { MIN_COSINE_SCORE, RECALL_MAX_BLOCK_BYTES, SEMANTIC_COSINE_FLOOR, SUMMARY_MAX_CHARS } from '../config.js';
+import { sameFactCosine } from '../core/calibration.js';
 import { generateSurface, sanitizeSurfaceText } from '../core/surface.js';
 
 /** The memories recallForPrompt injects, without the path that produced them. */
@@ -489,13 +490,13 @@ describe('mergePromptRecall', () => {
     expect(merged.map(m => m.id)).toEqual(['a', 'b', 'c']);
   });
 
-  test('with a distinct threshold, a keyword hit restating a semantic hit gives its slot to the next fact', () => {
+  test('with distinct-recall bars, a keyword hit restating a semantic hit gives its slot to the next fact', () => {
     const at = (id: string, axis: number) => createTestMemory({ id, local_embedding: vecWithScore(0.7, axis) });
-    const merged = mergePromptRecall([at('s1', 1)], [at('k-restates-s1', 1), mem('k-unembedded'), at('k2', 2)], 3, 0.85);
+    const merged = mergePromptRecall([at('s1', 1)], [at('k-restates-s1', 1), mem('k-unembedded'), at('k2', 2)], 3, sameFactCosine(0.85, 0.8));
     expect(merged.map(m => m.id)).toEqual(['s1', 'k-unembedded', 'k2']);
   });
 
-  test('a null distinct threshold leaves restatements in', () => {
+  test('null distinct-recall bars leave restatements in', () => {
     const at = (id: string) => createTestMemory({ id, local_embedding: vecWithScore(0.7) });
     expect(mergePromptRecall([at('a')], [at('b')], 3, null).map(m => m.id)).toEqual(['a', 'b']);
   });
@@ -532,6 +533,32 @@ describe('isInSurface', () => {
           const m = createTestMemory({ summary });
           const surface = generateSurface([{ ...m, rank: 0.9 }], 'main', null);
           expect(isInSurface(m, surface)).toBe(sanitizeSurfaceText(m.summary, SUMMARY_MAX_CHARS) !== '');
+        },
+      ),
+    );
+  });
+});
+
+describe('keywordHitStands', () => {
+  test('a keyword hit with no embedding stands: there is nothing to judge it by', () => {
+    expect(keywordHitStands(createTestMemory({}), queryVec(), 0.35)).toBe(true);
+  });
+
+  test('a keyword hit embedded in another dimension stands', () => {
+    const memory = createTestMemory({ local_embedding: new Float32Array(8).fill(1) });
+    expect(keywordHitStands(memory, queryVec(), 0.35)).toBe(true);
+  });
+
+  test('an embedded keyword hit stands exactly when it scores at or above the floor', () => {
+    fc.assert(
+      fc.property(
+        fc.double({ min: -1, max: 1, noNaN: true }),
+        fc.double({ min: -1, max: 1, noNaN: true }),
+        (score, floor) => {
+          // vecWithScore is exact only to float32 precision
+          fc.pre(Math.abs(score - floor) > 1e-6);
+          const memory = createTestMemory({ local_embedding: vecWithScore(score) });
+          expect(keywordHitStands(memory, queryVec(), floor)).toBe(score > floor);
         },
       ),
     );
@@ -741,6 +768,75 @@ describe('recallForPrompt — semantic-first', () => {
     globalDb.close();
   });
 
+  test('REGRESSION: a keyword AND hit its own embedding calls unrelated is not injected', async () => {
+    // "yes, fix them all in a worktree" contained every keyword of a memory
+    // about consolidating PRs that scored 0.16 against it, and injected it.
+    const { projectDb, globalDb } = setupTestDbs();
+    insertMemory(projectDb, createTestMemory({
+      id: 'generic-words',
+      content: 'The user asked to fix them all in a worktree and consolidate PRs',
+      summary: 'Consolidate PRs in a worktree',
+      local_embedding: vecWithScore(MIN_COSINE_SCORE - 0.05),
+    }));
+    insertMemory(projectDb, createTestMemory({
+      id: 'corroborated',
+      content: 'fix the worktree layout before the rest',
+      summary: 'Worktree layout fix',
+      local_embedding: vecWithScore(MIN_COSINE_SCORE + 0.05, 2),
+    }));
+    mockEmbedLocal.mockResolvedValue(queryVec());
+
+    const results = await recalledMemories(projectDb, globalDb, {
+      prompt: 'fix worktree',
+      surfaceContent: '',
+    });
+
+    expect(results.map(r => r.id)).toEqual(['corroborated']);
+
+    projectDb.close();
+    globalDb.close();
+  });
+
+  test('a keyword AND hit whose vector is not from the current model stands, even at the same dimension', async () => {
+    // A vector from another model, or an untagged legacy one, is in another
+    // space: its cosine against the prompt means nothing, so it cannot refute
+    // the keyword match. The same vector tagged with the current model is
+    // dropped (previous test).
+    const { projectDb, globalDb } = setupTestDbs();
+    for (const id of ['foreign-model', 'untagged']) {
+      insertMemory(projectDb, createTestMemory({
+        id,
+        content: `fix the worktree layout (${id})`,
+        summary: `Worktree layout fix (${id})`,
+        local_embedding: vecWithScore(MIN_COSINE_SCORE - 0.05),
+      }));
+    }
+    projectDb.run(`UPDATE memories SET local_embedding_model = 'some/other-model' WHERE id = 'foreign-model'`);
+    projectDb.run(`UPDATE memories SET local_embedding_model = NULL WHERE id = 'untagged'`);
+    mockEmbedLocal.mockResolvedValue(queryVec());
+
+    const results = await recalledMemories(projectDb, globalDb, {
+      prompt: 'fix worktree',
+      surfaceContent: '',
+    });
+
+    expect(results.map(r => r.id).sort()).toEqual(['foreign-model', 'untagged']);
+
+    projectDb.close();
+    globalDb.close();
+  });
+
+  test('embeds the bare prompt, with no [query]/[project:] prefix', async () => {
+    // SEMANTIC_COSINE_FLOOR was calibrated on bare prompts; a prefix shared
+    // with every stored memory would lift every score past it.
+    mockEmbedLocal.mockResolvedValue(queryVec());
+
+    await recalledMemories(null, null, { prompt: '  fix worktree  ', surfaceContent: '' });
+
+    expect(mockEmbedLocal).toHaveBeenCalledOnce();
+    expect(mockEmbedLocal).toHaveBeenCalledWith('fix worktree');
+  });
+
   test('respects limit', async () => {
     const { projectDb, globalDb } = setupTestDbs();
     for (let i = 0; i < 3; i++) {
@@ -769,8 +865,11 @@ describe('recallForPrompt — semantic-first', () => {
     seed('fact', 0.8, 1);
     seed('fact-reworded', 0.79, 1);
     seed('fact-reworded-again', 0.78, 1);
-    seed('same-direction-other-type', 0.77, 1, 'gotcha');
+    // The same fact filed under another type is a restatement too: it clears
+    // the cross-type bar.
+    seed('fact-filed-as-gotcha', 0.77, 1, 'gotcha');
     seed('other-fact', 0.75, 2);
+    seed('third-fact', 0.74, 3, 'gotcha');
     mockEmbedLocal.mockResolvedValue(queryVec());
 
     const results = await recalledMemories(projectDb, globalDb, {
@@ -778,7 +877,7 @@ describe('recallForPrompt — semantic-first', () => {
       surfaceContent: '',
     });
 
-    expect(results.map(r => r.id)).toEqual(['fact', 'same-direction-other-type', 'other-fact']);
+    expect(results.map(r => r.id)).toEqual(['fact', 'other-fact', 'third-fact']);
 
     projectDb.close();
     globalDb.close();
