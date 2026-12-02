@@ -6,8 +6,19 @@
 # - FR-020: Surface is branch-aware
 # - FR-021: Cache avoids regeneration delay
 #
+# Brings the session's surface (<checkout top>/.claude/cortex-memory.local.md)
+# up to date for the checked-out branch, then prints it: Claude Code puts a
+# SessionStart hook's stdout into context. SessionStart fires on startup,
+# resume, /clear and compaction, so the surface is back after each of them;
+# per prompt, hooks/scripts/show-surface.sh prints it again only when a
+# `git switch` changed it.
+#
+# stdout carries the surface and nothing else: the CLI's own output ("Loaded
+# cached surface", warnings) goes to a per-process log, kept only on failure.
+#
 # Architecture:
-# Thin shell orchestrator - calls load-surface CLI command.
+# Thin shell orchestrator - calls the load-surface CLI command, then the
+# show-surface hook entry (engine/src/show-surface-hook.ts) in start mode.
 # ALL errors caught and logged, NEVER block session (exit 0 always).
 #
 # Usage (invoked by SessionStart hook):
@@ -20,6 +31,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PLUGIN_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 CLI_PATH="${PLUGIN_ROOT}/engine/src/cli.ts"
+HOOK_ENTRY="${PLUGIN_ROOT}/engine/src/show-surface-hook.ts"
 
 # Per-process log file: a fixed /tmp path clobbers across concurrent sessions.
 LOAD_SURFACE_LOG="/tmp/cortex-load-surface.$$.log"
@@ -53,13 +65,20 @@ main() {
 
   log_info "Loading cached surface for cwd: $cwd"
 
-  # Load cached surface (writes to .claude/cortex-memory.local.md if available).
-  # The log is evidence for a failure; a success has nothing to keep, and one
-  # file per session start otherwise piles up in /tmp by the thousand.
-  if bun "$CLI_PATH" load-surface "$cwd" 2>&1 | tee "$LOAD_SURFACE_LOG"; then
+  # Load cached surface (writes the surface file if the project uses cortex).
+  # All of its output goes to the log, never to stdout, which Claude Code
+  # injects. The log is evidence for a failure; a success has nothing to keep,
+  # and one file per session start otherwise piles up in /tmp by the thousand.
+  if bun "$CLI_PATH" load-surface "$cwd" >"$LOAD_SURFACE_LOG" 2>&1; then
     rm -f "$LOAD_SURFACE_LOG"
   else
     log_error "Load-surface failed (see $LOAD_SURFACE_LOG)"
+  fi
+
+  # Print the surface, whatever load-surface managed: an older surface beats
+  # none. The cwd is passed as an argument; there is no stdin left to read.
+  if ! bun "$HOOK_ENTRY" start "$cwd" </dev/null; then
+    log_error "Showing the surface failed"
   fi
 
   log_info "SessionStart hook complete"

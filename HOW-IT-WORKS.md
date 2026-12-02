@@ -32,18 +32,19 @@ During extraction, candidates the LLM classifies as scope "global" (e.g., "TypeS
 
 When you start Claude Code:
 
-1. Check for a **cached surface** file (keyed by `sha256(branch:cwd)`)
+1. Check for a **cached surface** file (keyed by `sha256(branch:checkout)`)
 2. If cache exists and is < 24h old → serve from cache
 3. If stale or missing → regenerate from DB (explained in "Surface Generation" below) — but only if the project already has a database, or a stray one waiting to be merged; the hook never creates databases in untouched projects
-4. Write result to `.claude/cortex-memory.local.md`
+4. Write result to `<checkout>/.claude/cortex-memory.local.md`
+5. Print the surface: the hook's stdout is the surface and nothing else (the CLI's own output goes to a per-process log, kept only on failure), and Claude Code puts it into context
 
-Claude Code loads this file as context. The surface targets ~1500 tokens (hard max 2000) — enough for relevant memories without bloating the context window.
+The surface file lives at the top of the session's checkout — the worktree the session runs in, each worktree being on its own branch — so a session started in a subdirectory shares it. A standalone workspace (`.memory/standalone`) keeps its own at its root; outside git it sits in the session directory. `SessionStart` also fires on resume, `/clear` and after compaction, so the surface is back in context whenever the conversation lost it. The surface targets ~1500 tokens (hard max 2000) — enough for relevant memories without bloating the context window.
 
 ### 2. During Session
 
-**Every prompt** triggers two `UserPromptSubmit` hooks: one pipes the surface file into context (reloading it first when a `git switch` since it was written left it naming another branch; Pi does the same before each agent start), and one (`prompt-recall.sh`) runs recall against your prompt. It is semantic-first: the prompt is embedded, memories from both databases that are not already in the surface are ranked by cosine, and only hits at or above 0.48 and within 0.15 of the best are kept (max 3). Strict keyword AND matches (every prompt keyword present) supplement them, unless their own embedding scores under 0.35 against the prompt: conversational prompts ("fix them all in a worktree") contain every keyword of many unrelated status memories. Broad keyword OR search is not used on the healthy path — it matched any single generic word and injected unrelated memories every turn — and survives only as the degraded path when the embedder fails.
+Both harnesses keep injected context in the conversation, so the surface is not repeated per prompt. **Every prompt** triggers two `UserPromptSubmit` hooks: one (`show-surface.sh`) checks the surface against the checked-out branch, reloads it when a `git switch` left it naming another one, and prints it only when that reload changed it; the other (`prompt-recall.sh`) runs recall against your prompt. Pi does the same through one extension: before each agent start it injects the surface only when its text differs from what it last injected (the first turn, after a branch switch or regeneration, and after a new session, a compaction or a move in the session tree), and runs prompt recall every turn. Prompt recall is semantic-first: the prompt is embedded, memories from both databases that are not already in the surface are ranked by cosine, and only hits at or above 0.48 and within 0.15 of the best are kept (max 3). Strict keyword AND matches (every prompt keyword present) supplement them, unless their own embedding scores under 0.35 against the prompt: conversational prompts ("fix them all in a worktree") contain every keyword of many unrelated status memories. Broad keyword OR search is not used on the healthy path — it matched any single generic word and injected unrelated memories every turn — and survives only as the degraded path when the embedder fails.
 
-A degraded recall still injects a block, so from inside the session it looks like a healthy one that found worse memories, and it exits 0, so neither harness keeps its stderr (Claude Code drops a hook's stderr; Pi's extension pipes it and keeps it only on failure). The CLI therefore appends each of its own warnings — `prompt-recall fell back to keyword search: <why>`, a database that would not open, malformed hook input — timestamped, to `${CORTEX_LOG_DIR:-${XDG_STATE_HOME:-~/.local/state}/cortex}/prompt-recall.log` (`engine/src/infra/prompt-recall-log.ts`; past 1 MiB it moves to `prompt-recall.log.1`). A CLI that crashes cannot, so the Claude Code shim logs a non-zero exit's stderr there and Pi's extension logs a failed run there. A healthy recall writes nothing, so an empty or missing log means every prompt, under either harness, took the semantic path.
+A degraded recall still injects a block, so from inside the session it looks like a healthy one that found worse memories, and it exits 0, so neither harness keeps its stderr (Claude Code drops a hook's stderr; Pi's extension pipes it and keeps it only on failure). The CLI therefore appends each of its own warnings — `prompt-recall fell back to keyword search: <why>`, a database that would not open, malformed hook input — timestamped, to `${CORTEX_LOG_DIR:-${XDG_STATE_HOME:-~/.local/state}/cortex}/prompt-recall.log` (`engine/src/infra/prompt-recall-log.ts`; past 1 MiB it moves to `prompt-recall.log.1`). A CLI that crashes cannot, so the Claude Code shim logs a non-zero exit's stderr there and Pi's extension logs a failed run there. A healthy recall writes nothing, so an empty or missing log means every prompt, under either harness, took the semantic path. The surface hooks write to the same log for the same reason: a warning from finding the checkout (git there but unable to answer, so a session in a subdirectory misses its checkout's surface), hook input with no usable `cwd`, a surface that cannot be read, and, from `show-surface.sh`, a bun that failed outright; under Pi the extension passes its recall log for these.
 
 Recall embeds the whole prompt, and the static model averages its tokens, so whatever else the prompt carries dilutes the question. A harness that wraps instructions around the user's message (a personality, a system preamble) should pass them as a system prompt instead (`--append-system-prompt` in both Claude Code and Pi; Pi's extension ranks `event.prompt`, which never contains it); otherwise recall matches the instructions, not the question.
 
@@ -273,13 +274,13 @@ Memories are inserted without embeddings (to avoid blocking extraction). A backg
     locks/                 # PID lock files for concurrent access
     cortex-status.json     # Telemetry (last generation, timing)
   .claude/
-    cortex-memory.local.md # The surface file Claude reads
+    cortex-memory.local.md # The surface file (at each checkout top)
 
 ~/.local/share/cortex/     # ($XDG_DATA_HOME/cortex when set)
   global.db                # Global SQLite database, shared by every harness
 
 ~/.local/state/cortex/     # ($CORTEX_LOG_DIR, else $XDG_STATE_HOME/cortex)
-  prompt-recall.log        # prompt-recall warnings, both harnesses (degraded recall, DB open failures, crashes)
+  prompt-recall.log        # per-prompt warnings, both harnesses (degraded recall, DB open failures, crashes; the surface hooks' failures)
 
 ~/.claude/
   plugins/
@@ -290,8 +291,8 @@ Memories are inserted without embeddings (to avoid blocking extraction). A backg
         hooks.json         # Hook registrations
         scripts/
           extract-and-generate.sh  # SessionEnd hook
-          load-surface.sh          # SessionStart hook
-          show-surface.sh          # UserPromptSubmit hook (prints the surface, for the current branch)
+          load-surface.sh          # SessionStart hook (refreshes the surface and prints it)
+          show-surface.sh          # UserPromptSubmit hook (prints the surface only after a branch switch changed it)
           prompt-recall.sh         # UserPromptSubmit hook (semantic-first recall)
       engine/src/          # TypeScript source
       commands/            # Skill markdown files
@@ -305,7 +306,7 @@ Memories are inserted without embeddings (to avoid blocking extraction). A backg
 |---|---|---|
 | `CORTEX_ONNX_LD_PATH` | Directory holding a 64-bit `libstdc++.so.6` for onnxruntime. Hooks probe the nix store when unset; needed on NixOS, a no-op elsewhere | No |
 | `CORTEX_GLOBAL_DB` | Path of the global database shared by every harness (default `${XDG_DATA_HOME:-~/.local/share}/cortex/global.db`) | No |
-| `CORTEX_LOG_DIR` | Directory of the prompt-recall warning log, `prompt-recall.log`, under Claude Code and Pi (default `${XDG_STATE_HOME:-~/.local/state}/cortex`) | No |
+| `CORTEX_LOG_DIR` | Directory of the prompt-recall warning log, `prompt-recall.log` (prompt recall and the surface hooks), under Claude Code and Pi (default `${XDG_STATE_HOME:-~/.local/state}/cortex`) | No |
 | `CORTEX_LLM_API_URL` | Base URL (or `/chat/completions` URL) for an explicit OpenAI-compatible LLM endpoint | No |
 | `CORTEX_LLM_API_KEY` | API key for the explicit OpenAI-compatible LLM endpoint | Required with `CORTEX_LLM_API_URL` |
 | `CORTEX_LLM_BINARY` | Force the headless LLM binary (`claude` or `pi`) | No (auto-detected) |

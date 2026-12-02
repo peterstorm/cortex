@@ -22,8 +22,9 @@ import {
   isInSurface,
   keywordHitStands,
 } from './prompt-recall.js';
-import { MIN_COSINE_SCORE, RECALL_MAX_BLOCK_BYTES, SEMANTIC_COSINE_FLOOR } from '../config.js';
+import { MIN_COSINE_SCORE, RECALL_MAX_BLOCK_BYTES, SEMANTIC_COSINE_FLOOR, SUMMARY_MAX_CHARS } from '../config.js';
 import { sameFactCosine } from '../core/calibration.js';
+import { generateSurface, sanitizeSurfaceText } from '../core/surface.js';
 
 /** The memories recallForPrompt injects, without the path that produced them. */
 const recalledMemories = async (...args: Parameters<typeof recallForPrompt>) =>
@@ -507,6 +508,34 @@ describe('isInSurface', () => {
     expect(isInSurface(m, 'prefix Already here suffix')).toBe(true);
     expect(isInSurface(m, 'something else')).toBe(false);
     expect(isInSurface(m, '')).toBe(false);
+  });
+
+  test('recognises a summary the surface renders differently: escaped, on one line, clamped', () => {
+    const escaped = createTestMemory({ summary: '# Use <Result> types\nnot exceptions' });
+    const long = createTestMemory({ summary: `${'x'.repeat(SUMMARY_MAX_CHARS)} and then some` });
+    const surface = generateSurface([{ ...escaped, rank: 0.9 }, { ...long, rank: 0.8 }], 'main', null);
+
+    expect(surface).toContain('- Use &lt;Result> types not exceptions');
+    expect(isInSurface(escaped, surface)).toBe(true);
+    expect(isInSurface(long, surface)).toBe(true);
+  });
+
+  test('a summary that renders to nothing is never in the surface', () => {
+    const m = createTestMemory({ summary: '<!-- CORTEX_MEMORY_END -->' });
+    expect(isInSurface(m, 'a surface with <!-- CORTEX_MEMORY_END --> in it')).toBe(false);
+  });
+
+  test('every memory the surface renders is recognised as shown (property)', () => {
+    fc.assert(
+      fc.property(
+        fc.string({ minLength: 1, maxLength: 600 }).filter((s) => s.trim() !== ''),
+        (summary) => {
+          const m = createTestMemory({ summary });
+          const surface = generateSurface([{ ...m, rank: 0.9 }], 'main', null);
+          expect(isInSurface(m, surface)).toBe(sanitizeSurfaceText(m.summary, SUMMARY_MAX_CHARS) !== '');
+        },
+      ),
+    );
   });
 });
 

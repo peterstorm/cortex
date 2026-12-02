@@ -12,7 +12,9 @@ import { existsSync } from "node:fs";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { shouldRunShutdownPipeline, isCortexShutdownReason } from "./shutdown-policy.js";
 import { showSurface } from "../engine/src/commands/show-surface.js";
+import { assertNever } from "./assert-never.js";
 import { nodeCliRunner, type CliRunner } from "./cli-runner.js";
+import { surfaceInjection } from "./surface-injection.js";
 import { appendPromptRecallLog, type PromptRecallLog } from "../engine/src/infra/prompt-recall-log.js";
 
 const PACKAGE_ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
@@ -43,9 +45,10 @@ function getCortexLlmEnvironment(model: PiModelSelection | undefined): NodeJS.Pr
  * @param cli - The engine boundary. Defaults to the real subprocess adapter;
  *   tests pass a plain-object fake, which is why this file needs no mocking
  *   framework and cannot be broken by one.
- * @param recallLog - Where a failed prompt-recall run is recorded: the same
- *   prompt-recall log the engine appends its own warnings to, so a broken
- *   recall under Pi leaves the same trace it does under Claude Code.
+ * @param recallLog - Where a failed prompt-recall run, and a warning from
+ *   finding the surface, are recorded: the same prompt-recall log the engine
+ *   and Claude Code's hooks append theirs to, so a failure under Pi leaves the
+ *   same trace it does under Claude Code.
  */
 export default function (
   pi: ExtensionAPI,
@@ -57,6 +60,16 @@ export default function (
   let sessionFile: string | undefined;
   let sessionId: string | undefined;
   let activeModel: PiModelSelection | undefined;
+  // The surface text this conversation holds: Pi stores each injected message
+  // in the session and resends it every turn, so the surface is injected only
+  // when it differs from this. Forgotten whenever the conversation may have
+  // lost it: a new or resumed session, a compaction, a move in the tree that
+  // can leave the injected message off the active branch. Assigned only from
+  // surfaceInjection's `held` and by forgetInjectedSurface.
+  let lastInjected: string | null = null;
+  const forgetInjectedSurface = () => {
+    lastInjected = null;
+  };
 
   // ─── Before Agent Start: Resolve paths + inject memory surface + prompt recall
   pi.on("before_agent_start", async (event, ctx) => {
@@ -66,18 +79,32 @@ export default function (
     const systemPrompt = event.systemPrompt
       + `\n\n# Cortex Memory CLI\nWhen cortex commands reference \`\${CLAUDE_PLUGIN_ROOT}\`, use this resolved path instead:\n\`${PACKAGE_ROOT}\`\nFor example: \`bun ${CLI_PATH} recall ${cwd} "query"\`\n`;
 
-    // 2. The memory surface, reloaded first if a `git switch` since it was
-    // written left it naming another branch: the same check and reload as
-    // Claude Code's UserPromptSubmit hook, from the same engine function.
+    // 2. The memory surface (the checkout's), reloaded first if a `git switch`
+    // since it was written left it naming another branch: the same check and
+    // reload as Claude Code's hooks, from the same engine function. Injected
+    // only when the conversation does not already hold this text. A warning
+    // from locating the project (git could not answer) goes to the recall
+    // log: Pi keeps none of this extension's stderr.
     const parts: string[] = [];
-    const shown = showSurface(cwd, (dir) => {
-      cli.run(["load-surface", dir], { cwd: dir, timeout: SURFACE_RELOAD_TIMEOUT_MS });
+    const shown = showSurface(cwd, {
+      reload: (dir) => {
+        cli.run(["load-surface", dir], { cwd: dir, timeout: SURFACE_RELOAD_TIMEOUT_MS });
+      },
+      warn: (message) => recallLog(`[cortex] WARN: ${message}`),
     });
-    if (shown.kind === "shown") {
-      const surface = shown.text.trim();
-      if (surface) parts.push(surface);
-    } else if (shown.kind === "unreadable") {
-      process.stderr.write(`[cortex] Failed to read memory surface ${shown.path}: ${shown.error}\n`);
+    const { injection, held } = surfaceInjection(shown, lastInjected);
+    lastInjected = held;
+    switch (injection.kind) {
+      case "inject":
+        parts.push(injection.text);
+        break;
+      case "unreadable":
+        process.stderr.write(`[cortex] Failed to read memory surface ${injection.path}: ${injection.error}\n`);
+        break;
+      case "skip":
+        break;
+      default:
+        return assertNever(injection);
     }
 
     // 3. Prompt recall, ranked against the user's prompt alone. Pi keeps
@@ -116,13 +143,20 @@ export default function (
     activeModel = ctx.model
       ? { provider: ctx.model.provider, id: ctx.model.id }
       : undefined;
+    forgetInjectedSurface();
 
     // Surface refresh is cache-backed and safe to complete in the background.
     // An existing surface remains readable while the locked atomic writer
     // refreshes it, so session startup and /new never wait on the engine CLI.
+    // A refresh that lands after the first turn changes the text, and the
+    // next turn injects it.
     const cwd = ctx.cwd;
     cli.runDetached(["load-surface", cwd], { cwd });
   });
+
+  // ─── Compaction and tree moves: the surface may be gone from context ──
+  pi.on("session_compact", forgetInjectedSurface);
+  pi.on("session_tree", forgetInjectedSurface);
 
   pi.on("model_select", async (event) => {
     activeModel = { provider: event.model.provider, id: event.model.id };

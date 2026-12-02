@@ -42,18 +42,16 @@ import type { HookInput } from './core/types.js';
 import {
   getProjectDbPath,
   getSurfaceCacheDir,
-  getSurfaceOutputPath,
   getLockDir,
   getTelemetryPath,
   DEFAULT_SEARCH_LIMIT,
-  GITIGNORE_PATTERNS,
   ACTIVE_COSINE_CALIBRATION,
 } from './config.js';
 import { openDatabase, openDatabaseReadOnly, getActiveMemories, getMemoriesByIds } from './infra/db.js';
-import { ensureGitignored, writeSurface } from './infra/filesystem.js';
+import { writeSurface } from './infra/filesystem.js';
 import { resolveGlobalDbPath } from './infra/global-db.js';
 import { acquireLock, releaseLock } from './infra/lock.js';
-import { hasProjectMemory, resolveProjectLocation } from './infra/project-db.js';
+import { hasProjectMemory, resolveProjectLocation } from './infra/project-locator.js';
 import {
   locate,
   mergeStrayProjectDbs,
@@ -61,11 +59,12 @@ import {
   usingProjectSession,
   validateCwd,
   withProjectSession,
+  type ProjectSession,
 } from './project-session.js';
 
 // Command imports
 import { executeExtract, type ExtractionResult } from './commands/extract.js';
-import { runGenerate, loadCachedSurface, computeDbFingerprint } from './commands/generate.js';
+import { runGenerate, loadCachedSurface, computeDbFingerprint, type GenerateResult } from './commands/generate.js';
 import { wrapInMarkers } from './core/surface.js';
 import { executeRecall, formatRecallResult } from './commands/recall.js';
 import type { RecallOptions } from './commands/recall.js';
@@ -249,12 +248,9 @@ export function extractionToCommandResult(result: ExtractionResult): CommandResu
 
 /** Execute extraction for already-parsed session metadata. */
 async function handleExtractInput(input: HookInput): Promise<CommandResult> {
-  try {
-    ensureGitignored(input.cwd, GITIGNORE_PATTERNS);
-  } catch (err) {
-    logError(`Failed to update .gitignore: ${err}`);
-  }
-
+  // Gitignoring is done when the session opens (prepareProjectDbDir), for the
+  // project root and the surface directory, never for the raw cwd, which may
+  // be a subdirectory whose .gitignore cortex has no business editing.
   // Both DBs: extraction classifies candidate scope (FR-008), and
   // global-scoped candidates must land in the global DB to be visible
   // from other projects. Its own catch, not withProjectSession's: a crashed
@@ -300,21 +296,26 @@ async function handleGenerate(args: string[]): Promise<CommandResult> {
     };
   }
 
-  return withProjectSession(args[0], 'Generate', ({ project, projectDb, globalDb }) => {
-    const result = runGenerate({
-      projectDb,
-      globalDb,
-      cwd: project.cwd,
-      root: project.root,
-      surfacePath: getSurfaceOutputPath(project.cwd),
-      cachePath: getSurfaceCacheDir(project.root),
-      lockDir: getLockDir(project.root),
-    });
+  return withProjectSession(args[0], 'Generate', (session) => ({
+    kind: 'succeeded',
+    output: JSON.stringify(generateSessionSurface(session)),
+  }));
+}
 
-    return {
-      kind: 'succeeded',
-      output: JSON.stringify(result),
-    };
+/**
+ * Generate the session's surface into its surface file. The surface
+ * directory is also what the cache is keyed on and whose branch the surface
+ * ranks for; the cache and the lock live with the project's memory.
+ */
+function generateSessionSurface({ project, projectDb, globalDb }: ProjectSession): GenerateResult {
+  return runGenerate({
+    projectDb,
+    globalDb,
+    surfaceDir: project.surfaceDir,
+    root: project.root,
+    surfacePath: project.surfacePath,
+    cachePath: getSurfaceCacheDir(project.root),
+    lockDir: getLockDir(project.root),
   });
 }
 
@@ -982,18 +983,18 @@ async function handleLoadSurface(args: string[]): Promise<CommandResult> {
 
     // The located project, not withProjectSession: whether to open at all is
     // decided above, and this catch covers opening as well as the work.
-    return await usingProjectSession(project, ({ projectDb, globalDb }) => {
+    return await usingProjectSession(project, (session) => {
       // Fingerprint the current DBs so a cache written against a different
       // memory set (archives, merges, inserts) is a miss, not a hit.
-      const fingerprint = computeDbFingerprint(projectDb, globalDb);
-      const result = loadCachedSurface(project.cwd, getSurfaceCacheDir(project.root), fingerprint);
+      const fingerprint = computeDbFingerprint(session.projectDb, session.globalDb);
+      const result = loadCachedSurface(project.surfaceDir, getSurfaceCacheDir(project.root), fingerprint);
 
       if (result !== null && !result.staleness.stale) {
         // Write cached surface through the same locked, atomic,
         // marker-splicing path as generation — a bare writeFileSync here
         // bypassed the surface lock and clobbered user content.
         writeSurface(
-          getSurfaceOutputPath(project.cwd),
+          project.surfacePath,
           wrapInMarkers(result.surface),
           getLockDir(project.root),
         );
@@ -1001,15 +1002,7 @@ async function handleLoadSurface(args: string[]): Promise<CommandResult> {
       }
 
       // Cache miss or stale: regenerate from the database
-      runGenerate({
-        projectDb,
-        globalDb,
-        cwd: project.cwd,
-        root: project.root,
-        surfacePath: getSurfaceOutputPath(project.cwd),
-        cachePath: getSurfaceCacheDir(project.root),
-        lockDir: getLockDir(project.root),
-      });
+      generateSessionSurface(session);
       return {
         kind: 'succeeded',
         output: result === null
@@ -1139,8 +1132,9 @@ async function handlePromptRecall(): Promise<CommandResult> {
       return { kind: 'succeeded' };
     }
 
-    // Read surface file for dedup
-    const surfacePath = getSurfaceOutputPath(cwd);
+    // Read the surface the session is shown, for dedup: the checkout's, not
+    // one beside a subdirectory the session happens to run in.
+    const { surfacePath } = project;
     let surfaceContent = '';
     try {
       if (existsSync(surfacePath)) {

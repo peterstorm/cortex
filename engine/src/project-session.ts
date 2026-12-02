@@ -33,7 +33,8 @@ import type { ProjectLocation } from './core/project-location.js';
 import { openDatabase } from './infra/db.js';
 import { ensureGitignored } from './infra/filesystem.js';
 import { resolveGlobalDbPath } from './infra/global-db.js';
-import { describeProjectMigration, migrateProjectDb, resolveProjectLocation } from './infra/project-db.js';
+import { describeProjectMigration, migrateProjectDb } from './infra/project-db.js';
+import { resolveProjectLocation } from './infra/project-locator.js';
 
 // ============================================================================
 // TYPES
@@ -192,8 +193,9 @@ export function mergeStrayProjectDbs(project: ProjectLocation): void {
  * own copy of these steps. A change to how a project root is prepared (a
  * permission mode, another gitignore pattern) lands in one place.
  *
- * Both the root and the session's own directory are gitignored: the memory
- * lives at the root, the surface file in the session's directory.
+ * Both the root and the surface directory are gitignored: the memory lives at
+ * the root, the surface file at the top of the session's checkout. A
+ * subdirectory the session merely runs in is left alone.
  *
  * @returns The project database path.
  */
@@ -202,7 +204,7 @@ export function prepareProjectDbDir(project: ProjectLocation): string {
   const projectDbPath = getProjectDbPath(project.root);
   ensureDbDir(projectDbPath);
 
-  for (const dir of new Set([project.root, project.cwd])) {
+  for (const dir of new Set([project.root, project.surfaceDir])) {
     try {
       ensureGitignored(dir, GITIGNORE_PATTERNS);
     } catch (err) {
