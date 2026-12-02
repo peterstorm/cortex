@@ -4,6 +4,7 @@
  */
 
 import { describe, test, expect, vi, beforeEach } from 'vitest';
+import fc from 'fast-check';
 import { Database } from 'bun:sqlite';
 import { openDatabase, insertMemory } from '../infra/db.js';
 import { createMemory } from '../core/types.js';
@@ -20,8 +21,9 @@ import {
   selectSemanticHits,
   mergePromptRecall,
   isInSurface,
+  keywordHitStands,
 } from './prompt-recall.js';
-import { RECALL_MAX_BLOCK_BYTES } from '../config.js';
+import { MIN_COSINE_SCORE, RECALL_MAX_BLOCK_BYTES } from '../config.js';
 
 /** The memories recallForPrompt injects, without the path that produced them. */
 const recalledMemories = async (...args: Parameters<typeof recallForPrompt>) =>
@@ -508,6 +510,32 @@ describe('isInSurface', () => {
   });
 });
 
+describe('keywordHitStands', () => {
+  test('a keyword hit with no embedding stands: there is nothing to judge it by', () => {
+    expect(keywordHitStands(createTestMemory({}), queryVec(), 0.35)).toBe(true);
+  });
+
+  test('a keyword hit embedded in another dimension stands', () => {
+    const memory = createTestMemory({ local_embedding: new Float32Array(8).fill(1) });
+    expect(keywordHitStands(memory, queryVec(), 0.35)).toBe(true);
+  });
+
+  test('an embedded keyword hit stands exactly when it scores at or above the floor', () => {
+    fc.assert(
+      fc.property(
+        fc.double({ min: -1, max: 1, noNaN: true }),
+        fc.double({ min: -1, max: 1, noNaN: true }),
+        (score, floor) => {
+          // vecWithScore is exact only to float32 precision
+          fc.pre(Math.abs(score - floor) > 1e-6);
+          const memory = createTestMemory({ local_embedding: vecWithScore(score) });
+          expect(keywordHitStands(memory, queryVec(), floor)).toBe(score > floor);
+        },
+      ),
+    );
+  });
+});
+
 describe('recallForPrompt — gates', () => {
   beforeEach(() => {
     mockEmbedLocal.mockReset();
@@ -706,6 +734,35 @@ describe('recallForPrompt — semantic-first', () => {
     expect(ids[0]).toBe('both');
     expect(ids).toContain('keyword-only');
     expect(new Set(ids).size).toBe(ids.length);
+
+    projectDb.close();
+    globalDb.close();
+  });
+
+  test('REGRESSION: a keyword AND hit its own embedding calls unrelated is not injected', async () => {
+    // "yes, fix them all in a worktree" contained every keyword of a memory
+    // about consolidating PRs that scored 0.16 against it, and injected it.
+    const { projectDb, globalDb } = setupTestDbs();
+    insertMemory(projectDb, createTestMemory({
+      id: 'generic-words',
+      content: 'The user asked to fix them all in a worktree and consolidate PRs',
+      summary: 'Consolidate PRs in a worktree',
+      local_embedding: vecWithScore(MIN_COSINE_SCORE - 0.05),
+    }));
+    insertMemory(projectDb, createTestMemory({
+      id: 'corroborated',
+      content: 'fix the worktree layout before the rest',
+      summary: 'Worktree layout fix',
+      local_embedding: vecWithScore(MIN_COSINE_SCORE + 0.05, 2),
+    }));
+    mockEmbedLocal.mockResolvedValue(queryVec());
+
+    const results = await recalledMemories(projectDb, globalDb, {
+      prompt: 'fix worktree',
+      surfaceContent: '',
+    });
+
+    expect(results.map(r => r.id)).toEqual(['corroborated']);
 
     projectDb.close();
     globalDb.close();

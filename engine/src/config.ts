@@ -532,23 +532,24 @@ export const SEMANTIC_PRE_FILTER_LIMIT = 100;
  * Minimum cosine similarity score for semantic search results.
  * Results below this threshold are noise and filtered out before ranking.
  *
- * Calibrated against LOCAL_EMBED_MODEL over the real 599-memory loom corpus,
- * comparing on-topic queries against deliberately off-topic ones:
+ * Measured 2026-12-02 on the bare query (buildQueryEmbeddingText in
+ * commands/recall.ts), against copies of the cortex and loom databases plus
+ * the global one, with 12 on-topic queries and 10 off-topic ones run in both:
  *
- *   query       top1          top5          p50
- *   on-topic    0.577-0.749   0.544-0.604   ~0.32
- *   off-topic   0.446-0.514   0.377-0.448   ~0.23
+ *   query       top1          top5
+ *   on-topic    0.316-0.736   0.263-0.589
+ *   off-topic   0.054-0.440   0.048-0.332
  *
- * 0.45 sits above every off-topic top5 and below every on-topic top5, so an
- * unrelated query returns a short list rather than a full page of noise. The
- * previous 0.25 was inherited from Gemini's space and sits below even the
- * off-topic median here — it filtered nothing at all.
+ * 0.35 sits above every off-topic top5, so an unrelated query returns at most
+ * a hit or two rather than a page of noise. The previous 0.45 was measured
+ * with the `[query] [project:name]` prefix, which lifted every score by a
+ * constant (an off-topic top5 reached 0.523 under it).
  *
- * Honest limit: the bands overlap at the very top (an off-topic top1 reaches
- * 0.51), so no floor makes an unrelated query return empty without also
+ * Honest limit: the bands overlap (an off-topic top1 reaches 0.44, a weak
+ * on-topic top1 0.32), so no floor empties an unrelated query without also
  * dropping weak on-topic hits. This bounds the noise; it does not remove it.
  */
-export const MIN_COSINE_SCORE = 0.45;
+export const MIN_COSINE_SCORE = 0.35;
 
 /**
  * Weight for keyword overlap boost in fused ranking.

@@ -5,7 +5,9 @@
 
 
 import { Database } from 'bun:sqlite';
+import fc from 'fast-check';
 import {
+  buildQueryEmbeddingText,
   executeRecall,
   formatRecallResult,
   formatRecallError,
@@ -92,23 +94,17 @@ describe('recall command', () => {
     expect(localEmbed.embedLocal).toHaveBeenCalledTimes(1);
   });
 
-  test('prefixes query with project name for aligned search (FR-039)', async () => {
+  test('embeds the bare query, with no metadata prefix', async () => {
     const { projectDb, globalDb } = setupTestDbs();
 
     const mem = createTestMemory({ summary: 'Test memory' });
     insertMemory(projectDb, mem);
 
-    const options: RecallOptions = {
-      query: 'test query',
-      projectName: 'my-project',
-    };
+    await executeRecall(projectDb, globalDb, { query: '  test query  ' });
 
-    await executeRecall(projectDb, globalDb, options);
-
-    // the embedder should receive the prefixed query
-    expect(localEmbed.embedLocal).toHaveBeenCalledWith(
-      '[query] [project:my-project] test query'
-    );
+    // A prefix shared with every stored memory ([project:<name>]) scored any
+    // query, even an empty one, against every memory: see buildQueryEmbeddingText.
+    expect(localEmbed.embedLocal).toHaveBeenCalledWith('test query');
   });
 
   test('keyword search fallback when forced', async () => {
@@ -583,6 +579,27 @@ describe('access stats limited to top results (finding 13)', () => {
       expect(mem.access_count).toBe(0);
       expect(mem.last_accessed_at).toBe(oldTimestamp);
     }
+  });
+});
+
+describe('buildQueryEmbeddingText', () => {
+  test('adds nothing to the query: every token it embeds came from the user', () => {
+    fc.assert(
+      fc.property(fc.string(), (query) => {
+        const text = buildQueryEmbeddingText(query);
+        expect(query.includes(text)).toBe(true);
+        expect(text).toBe(text.trim());
+      })
+    );
+  });
+
+  test('is idempotent', () => {
+    fc.assert(
+      fc.property(fc.string(), (query) => {
+        const once = buildQueryEmbeddingText(query);
+        expect(buildQueryEmbeddingText(once)).toBe(once);
+      })
+    );
   });
 });
 

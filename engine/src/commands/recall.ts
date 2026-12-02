@@ -31,7 +31,6 @@ export type RecallOptions = {
   readonly branch?: string; // Optional branch filter
   readonly limit?: number; // Default 10
   readonly keyword?: boolean; // Force keyword search (default false)
-  readonly projectName?: string; // Project name for embedding prefix (FR-039)
 };
 
 // Command result
@@ -47,17 +46,24 @@ export type RecallError =
   | { type: 'search_failed'; message: string };
 
 /**
- * Build query embedding text with project prefix for aligned search (FR-039)
- * Pure function — prefixes query with [query] [project:name] to align with memory
- * embeddings that use [memory_type] [project:name] prefix.
- * Exported for prompt-recall's semantic fallback (same embedding space).
+ * The text a recall query is embedded as: the query itself, trimmed, with
+ * nothing added. Shared by /recall and prompt recall so both rank in one space.
+ *
+ * Stored memories are embedded with a `[memory_type] [project:name]` prefix
+ * (buildEmbeddingText), and queries used to carry a matching
+ * `[query] [project:name]` one (FR-039). The model is static: it averages its
+ * token vectors, so the shared prefix tokens added the same similarity to
+ * every memory of the project whatever the query said. Measured 2026-12-02 on
+ * copies of the cortex and loom databases: the prefix alone, with no query,
+ * scored 0.648 against a real memory; "summarize what you changed" scored
+ * 0.586 and was injected with three unrelated memories. Over 145 real prompts,
+ * 39 of 42 hand-graded irrelevant ones cleared the 0.50 injection floor. With
+ * the bare query the graded prompts separate (AUC 0.897, against 0.738 with
+ * the prefix, and 0.872 keeping only `[query]`). The floors that read this
+ * space are SEMANTIC_COSINE_FLOOR (prompt-recall.ts) and MIN_COSINE_SCORE.
  */
-export function buildQueryEmbeddingText(query: string, projectName?: string): string {
-  const trimmed = query.trim();
-  if (projectName) {
-    return `[query] [project:${projectName}] ${trimmed}`;
-  }
-  return `[query] ${trimmed}`;
+export function buildQueryEmbeddingText(query: string): string {
+  return query.trim();
 }
 
 /**
@@ -241,12 +247,9 @@ export async function executeRecall(
   if (useSemantic) {
     process.stderr.write(`[cortex:recall] INFO: Using local semantic search\n`);
     try {
-      // Build embedding text with project prefix (FR-039)
-      const embeddingText = buildQueryEmbeddingText(query, options.projectName);
-
       // I/O: Embed the query locally. The same function embeds stored
       // memories — a static model has no query/document asymmetry to respect.
-      const queryEmbedding = await embedLocal(embeddingText);
+      const queryEmbedding = await embedLocal(buildQueryEmbeddingText(query));
 
       // Split query into tokens for OR search
       const queryTokens = query.split(/\s+/).filter(t => t.length > 0);

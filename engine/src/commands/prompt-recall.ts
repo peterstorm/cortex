@@ -7,13 +7,13 @@
  * Ranking is semantic-first: embed the prompt, score every active memory in
  * both DBs by cosine, keep hits above a floor and within a band of the best
  * hit. Strict keyword AND matches (every prompt keyword present) supplement
- * it. Broad keyword OR search is NOT used on the healthy path — it matches on
+ * it, unless their own embedding disagrees. Broad keyword OR search is NOT used on the healthy path — it matches on
  * any single generic word, ignores score, and injected unrelated memories.
  * OR survives only as the degraded path when embedding fails.
  * Results already in the static surface are deduplicated away before ranking.
  *
- * Design: Pure functions (extractUnigrams, extractKeywords, selectSemanticHits,
- * mergePromptRecall, formatPromptRecall) + sync I/O boundary
+ * Design: Pure functions (extractUnigrams, extractKeywords, keywordHitStands,
+ * selectSemanticHits, mergePromptRecall, formatPromptRecall) + sync I/O boundary
  * (executePromptRecall, keyword only) + async I/O (recallForPrompt). Never
  * throws: a failed embed degrades to keyword search and returns its reason.
  */
@@ -22,13 +22,14 @@ import type { Database } from 'bun:sqlite';
 import type { Memory, RecallPath } from '../core/types.js';
 import { searchByKeywordOr, searchByKeywordAnd, getMemoriesWithEmbedding } from '../infra/db.js';
 import { embedLocal } from '../infra/local-embed.js';
-import { rankBySimilarity, STOP_WORDS, extractUnigrams } from '../core/similarity.js';
+import { cosineSimilarity, rankBySimilarity, STOP_WORDS, extractUnigrams } from '../core/similarity.js';
 import { distinctFacts } from '../core/restatement.js';
 import { buildQueryEmbeddingText } from './recall.js';
 import { sanitizeSurfaceText } from '../core/surface.js';
 import { admitAll, type MemoryAdmission } from '../core/admission.js';
 import {
   ACTIVE_COSINE_CALIBRATION,
+  MIN_COSINE_SCORE,
   RECALL_MAX_BLOCK_BYTES,
   SUMMARY_MAX_CHARS,
   UNTRUSTED_MEMORY_WARNING,
@@ -53,14 +54,28 @@ export const PROMPT_RECALL_LIMIT = 5;
 export const SEMANTIC_MIN_UNIGRAMS = 2;
 
 /**
- * Cosine floor for prompt injection, stricter than MIN_COSINE_SCORE (0.45).
+ * Cosine floor for prompt injection, stricter than MIN_COSINE_SCORE (0.35):
+ * a hit injected on every turn costs context, a /recall hit was asked for.
  *
- * Measured on the live corpus (34 embedded memories across project + global,
- * 10 on-topic and 7 off-topic prompts): on-topic top1 0.44-0.67 (9 of 10 at
- * or above 0.50), off-topic top1 at most 0.43. 0.50 sits 0.07 above the
- * worst off-topic score. The sample is small — revisit when the corpus grows.
+ * Measured 2026-12-02 on the bare prompt (buildQueryEmbeddingText) over 145
+ * prompts a user really typed in the cortex and loom repositories, each
+ * ranked against a copy of its own project database plus the global one
+ * (641 and 3,291 memories). The best hit of 68 prompts was hand-graded:
+ *
+ *   floor   relevant kept   irrelevant injected
+ *   0.45    23 / 26         11 / 42
+ *   0.48    21 / 26          7 / 42
+ *   0.50    19 / 26          7 / 42
+ *
+ * 0.48 keeps two more relevant hits than 0.50 for no more noise; below it
+ * the noise climbs faster than the hits. Conversational turns ("yes go
+ * ahead", "you do it") score 0.20-0.44. Most of what still gets through is a
+ * stale status memory ("PR #170 status: CI green…") matching a request to
+ * merge: a memory-quality problem, not a floor one. The previous 0.50 was set
+ * on 34 memories with the `[query] [project:name]` prefix, which lifted every
+ * score: 39 of the 42 irrelevant prompts cleared it.
  */
-export const SEMANTIC_COSINE_FLOOR = 0.5;
+export const SEMANTIC_COSINE_FLOOR = 0.48;
 
 /**
  * Keep only hits within this cosine distance of the best hit. A strong match
@@ -117,6 +132,21 @@ export function isTagOnlyMatch(memory: Memory, tokens: readonly string[]): boole
  */
 export function isInSurface(memory: Memory, surfaceContent: string): boolean {
   return surfaceContent !== '' && surfaceContent.includes(memory.summary);
+}
+
+/**
+ * Whether a strict keyword hit is injected on the semantic path. A memory
+ * containing every prompt keyword is not thereby relevant: conversational
+ * prompts are made of words every status memory contains ("fix", "merge",
+ * "worktree", "review"). The hit's own embedding settles it, and one scoring
+ * below `floor` against the prompt is dropped. A hit with no embedding, or
+ * one in another model's dimension, has nothing to judge it by and stands on
+ * its keywords.
+ */
+export function keywordHitStands(memory: Memory, queryEmbedding: Float32Array, floor: number): boolean {
+  const embedding = memory.local_embedding;
+  if (embedding === null || embedding.length !== queryEmbedding.length) return true;
+  return cosineSimilarity(queryEmbedding, embedding) >= floor;
 }
 
 /**
@@ -203,8 +233,6 @@ export type PromptRecallOptions = {
   readonly prompt: string;
   readonly surfaceContent: string;
   readonly limit?: number;
-  /** Project name for the [query] [project:name] embedding prefix (FR-039) */
-  readonly projectName?: string;
   /** Which memories recall may return; the hook admits all of them. */
   readonly admit?: MemoryAdmission;
 };
@@ -314,7 +342,8 @@ export function executePromptRecall(
  * 2. Embed the prompt; rank active memories from both DBs that are NOT already
  *    in the surface; keep hits above SEMANTIC_COSINE_FLOOR and within
  *    SEMANTIC_RELATIVE_BAND of the best.
- * 3. Add strict keyword AND hits (tag-only matches and surface repeats dropped).
+ * 3. Add strict keyword AND hits (tag-only matches, surface repeats, and hits
+ *    whose embedding scores below MIN_COSINE_SCORE dropped).
  * 4. Embedding/ranking failure → degrade to keyword-only executePromptRecall.
  *
  * @param projectDb - Project-scoped database (or null if unavailable)
@@ -337,13 +366,10 @@ export async function recallForPrompt(
   const distinctThreshold = ACTIVE_COSINE_CALIBRATION?.distinctRecall ?? null;
 
   let semantic: readonly Memory[];
+  let queryEmbedding: Float32Array;
   try {
-    // Same [query] [project:name] prefix as recall.ts — memories were
-    // embedded with a metadata prefix, so an unprefixed query lands in a
-    // slightly different embedding space and degrades ranking.
-    const queryEmbedding = await embedLocal(
-      buildQueryEmbeddingText(options.prompt, options.projectName),
-    );
+    // The bare prompt, as /recall embeds its query: see buildQueryEmbeddingText.
+    queryEmbedding = await embedLocal(buildQueryEmbeddingText(options.prompt));
     const candidates = [
       ...(projectDb ? getMemoriesWithEmbedding(projectDb) : []),
       ...(globalDb ? getMemoriesWithEmbedding(globalDb) : []),
@@ -370,9 +396,15 @@ export async function recallForPrompt(
     };
   }
 
+  // A keyword hit is judged against MIN_COSINE_SCORE, the score under which
+  // even an explicit /recall shows nothing, not SEMANTIC_COSINE_FLOOR: matching
+  // every keyword is evidence of its own, the embedding only must not refute it.
   const strict = searchStrictKeyword(projectDb, globalDb, unigrams, limit).filter(
     (mem) =>
-      admit(mem) && !isTagOnlyMatch(mem, unigrams) && !isInSurface(mem, options.surfaceContent),
+      admit(mem) &&
+      !isTagOnlyMatch(mem, unigrams) &&
+      !isInSurface(mem, options.surfaceContent) &&
+      keywordHitStands(mem, queryEmbedding, MIN_COSINE_SCORE),
   );
 
   return { path: 'semantic', memories: mergePromptRecall(semantic, strict, limit, distinctThreshold) };
