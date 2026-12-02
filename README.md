@@ -366,18 +366,20 @@ Used by `/recall` for search ranking (relative order, no calibration needed) and
 | Extraction dedup within one batch | skip ≥ 0.75 | skip ≥ 0.92 | skip ≥ 0.75 |
 | `/remember` duplicate refusal | ≥ 0.75 | ≥ 0.92 | ≥ 0.75 |
 | `/consolidate` candidate pairs | ≥ 0.5 | ≥ 0.85 | ≥ 0.8 |
-| `dedupe` restatement cleanup | off | ≥ 0.90 | off |
-| Distinct recall | off | ≥ 0.80 | off |
+| `dedupe` restatement cleanup | off | ≥ 0.90 same type, ≥ 0.86 across types | off |
+| Distinct recall | off | ≥ 0.80 (same type and across types) | off |
 
 The potion numbers come from 9,260 real memories, with pairs hand-graded per band: every pair at ≥ 0.90 was one fact restated, while 0.85-0.90 still holds pairs of different rules on one subject — which is why dedup never merges on potion (appending one rule to another loses both). About 5% of memories restated a newer one at ≥ 0.85; the harm was in prompt recall, whose few slots filled with copies of one fact. Distinct recall sits lower, at 0.80, because hiding a hit only affects display: after `dedupe`, every same-type pair that recall still returned at 0.80-0.85 (9 of 9, over 75 probe prompts) was one fact restated.
 
+The memory type is part of the embedded text, so one fact filed under two types (extraction filed one detached-ingestion fact as progress, decision, architecture *and* pattern) scores lower than one fact filed twice under one type: a summary embedded under another type scores a median 0.949 against itself. Hand-grading every cross-type pair at ≥ 0.80 in two project databases (127 pairs) found 38 of 38 one fact at ≥ 0.86 and 19 of 21 at 0.84-0.86, hence the cross-type restatement bar of 0.86; 65 of 68 at 0.80-0.84 keeps distinct recall at 0.80 for both.
+
 ### Restatement Cleanup (`dedupe`)
 
-`bun engine/src/cli.ts dedupe <cwd> [--dry-run]` finds memories that restate a newer one and supersedes the older copy, per database (project and global, one transaction each). Within each memory type, memories are taken newest first; each joins the most similar newer leader at or above the restatement cosine, or becomes a leader itself — no chaining, so A ≈ B ≈ C never retires A for C. Pinned memories and merge products (memories an extraction merge appended content to, which a newer copy of the summary may lack) may lead but are never superseded; `code` memories and memories without a current-model vector are left out. Superseding writes a `supersedes` edge kept → older, re-points the older memory's edges and facts to the kept one, and hands the kept memory the copy's tags (appended after its own, without repeats) and the higher of the two priorities — a lost tag would leave a later `/remember --replaces=<tag>` with nothing to supersede. A second run finds nothing. It runs in every `maintenance` pass (after lifecycle, before AI prune) and needs no LLM and no model load; with an uncalibrated model it reports itself disabled.
+`bun engine/src/cli.ts dedupe <cwd> [--dry-run]` finds memories that restate a newer one and supersedes the older copy, per database (project and global, one transaction each). Memories are taken newest first; each joins the newer leader it clears the restatement bar by the most (0.90 for two memories of one type, 0.86 across types), or becomes a leader itself — no chaining, so A ≈ B ≈ C never retires A for C. Pinned memories may lead but are never superseded; `code` memories and memories without a current-model vector are left out. Superseding writes a `supersedes` edge kept → older, re-points the older memory's edges and facts to the kept one, and hands the kept memory the copy's tags (appended after its own, without repeats), the higher of the two priorities, and whatever extraction merges appended to the copy that the kept memory lacks — a lost tag would leave a later `/remember --replaces=<tag>` with nothing to supersede, and merged content is invisible to the summary vector the restatement was judged on. A second run finds nothing. It runs in every `maintenance` pass (after lifecycle, before AI prune) and needs no LLM and no model load; with an uncalibrated model it reports itself disabled.
 
 ### Distinct Recall
 
-`/recall` and the prompt-recall hook drop a hit when an already-chosen, higher-ranked hit of the same memory type is at or above the distinct-recall cosine, **before** the result limit — so the freed slot goes to the next distinct fact. Hits without a current-model vector are always kept. The output format is unchanged.
+`/recall` and the prompt-recall hook drop a hit when an already-chosen, higher-ranked hit is at or above the distinct-recall cosine for the pair (0.80 on potion, whether or not the two share a memory type), **before** the result limit — so the freed slot goes to the next distinct fact. Hits without a current-model vector are always kept. The output format is unchanged.
 
 ### Consolidation
 

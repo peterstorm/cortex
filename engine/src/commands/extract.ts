@@ -740,11 +740,11 @@ export function applyDedupMerges(
       }
       const mergedSegments = existingMem.content.split(MERGED_CONTENT_SEPARATOR);
       if (!mergedSegments.includes(merge.candidate.content)) {
+        // Content only: the summary, the one text embedded (buildEmbeddingText),
+        // is unchanged, so the memory's vector stays valid and it stays in
+        // semantic recall and cosine dedup.
         updateMemory(db, merge.existingMemoryId, {
           content: `${existingMem.content}${MERGED_CONTENT_SEPARATOR}${merge.candidate.content}`,
-          // Null out embeddings so backfill regenerates with updated content
-          embedding: null,
-          local_embedding: null,
         });
       }
       merged++;
@@ -773,8 +773,12 @@ const VERDICT_RANK: Readonly<Record<DedupVerdict, number>> = { keep: 0, merge: 1
  *
  * Four outcomes per candidate:
  * - intra-batch duplicate (score at or above its space's intraBatch against an
- *   already-kept candidate): **always skip**, regardless of the
- *   existing-memory match outcome
+ *   earlier candidate of the batch that was kept, merged, or skipped as a copy
+ *   of an existing memory): **always skip**, regardless of the existing-memory
+ *   match outcome. Each of those three is content the database now holds, so
+ *   a later candidate restating it would store it twice; only candidates
+ *   skipped as intra-batch duplicates themselves are not compared against, so
+ *   a chain of near-copies cannot drift away from what was stored.
  * - 'skip' verdict against an existing memory: **skip** (true duplicate)
  * - 'merge' verdict: **merge** into that existing memory (only a
  *   merge-then-skip space has a merge band)
@@ -799,8 +803,8 @@ export function deduplicateCandidates(
   );
 
   const kept: MemoryCandidate[] = [];
-  const keptTokenSets: ReadonlySet<string>[] = [];
-  const keptEmbeddings: (Float32Array | null)[] = [];
+  /** Candidates of this batch whose content the database now holds: kept, merged, or skipped against an existing memory. */
+  const stored: { tokens: ReadonlySet<string>; embedding: Float32Array | null }[] = [];
   const merges: DeduplicateMerge[] = [];
   const reused: Memory[] = [];
   let skipped = 0;
@@ -830,15 +834,14 @@ export function deduplicateCandidates(
       if (stronger) best = { verdict, score, index: j };
     }
 
-    // Check against already-kept candidates in this batch (intra-batch dedup).
+    // Check against the batch's earlier stored candidates (intra-batch dedup).
     // Runs REGARDLESS of the existing-memory match outcome: a candidate that
-    // duplicates an already-kept candidate must be skipped even when it also
-    // matches an existing memory — otherwise near-identical content lands
-    // both as a new memory (the kept candidate) and appended to an existing
-    // one (this candidate merged into its match).
-    const intraBatchDuplicate = keptTokenSets.some((keptTokens, j) => {
+    // duplicates an earlier one must be skipped even when it also matches an
+    // existing memory — otherwise near-identical content lands twice (say, as
+    // the earlier candidate's new memory and appended to this one's match).
+    const intraBatchDuplicate = stored.some((earlier) => {
       const { score, thresholds } = compareForDedup(
-        candidateTokens, keptTokens, candidateEmbedding, keptEmbeddings[j], policy
+        candidateTokens, earlier.tokens, candidateEmbedding, earlier.embedding, policy
       );
       return score >= thresholds.intraBatch;
     });
@@ -846,7 +849,10 @@ export function deduplicateCandidates(
     if (intraBatchDuplicate) {
       // Intra-batch duplicates are always skipped (no merge target)
       skipped++;
-    } else if (best.verdict === 'skip') {
+      continue;
+    }
+
+    if (best.verdict === 'skip') {
       // True duplicate — do not insert again, but retain the persisted match
       // so checkpoint retries can replay idempotent edge/fact writes.
       skipped++;
@@ -859,9 +865,8 @@ export function deduplicateCandidates(
       });
     } else {
       kept.push(candidate);
-      keptTokenSets.push(candidateTokens);
-      keptEmbeddings.push(candidateEmbedding);
     }
+    stored.push({ tokens: candidateTokens, embedding: candidateEmbedding });
   }
 
   return { kept, reused, skipped, merges };

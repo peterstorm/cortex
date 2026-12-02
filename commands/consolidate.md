@@ -70,12 +70,11 @@ Plain restatements (one fact stored twice, the newer copy as good as the older) 
 
 1. **Embedding similarity:** Cosine similarity on stored embeddings when both sides have one
 2. **Jaccard fallback:** Token-overlap similarity when embeddings are unavailable or mismatched
-3. **Per-space threshold:** Pairs scoring above their space's threshold (0.5 Jaccard, 0.8 local cosine) are reported
+3. **Per-space threshold:** Pairs scoring at or above their space's threshold are reported: 0.5 Jaccard; for local cosine the active model's calibrated `consolidationCandidate` (0.85 on potion-retrieval-32M, the active model)
 
-Rough interpretation of local-cosine scores (the common case):
-- 0.6-0.75: Same domain, usually different aspects — routinely NOT duplicates
-- 0.8-0.85: Very similar, likely duplicates
-- \>0.85: Near-identical, almost always merge
+Rough interpretation of potion local-cosine scores (measured on hand-graded pairs, see `config.ts`):
+- 0.85-0.90: Very similar — usually one fact restated, but two different rules on one subject also land here, so read both before merging
+- ≥ 0.90: One fact restated — `dedupe` already supersedes these when both share a memory type (and from 0.86 across types), so they rarely reach this list
 
 ## Merge Semantics
 
