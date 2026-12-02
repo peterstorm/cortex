@@ -32,7 +32,6 @@ import { createMemory, serializeSourceContext } from '../core/types.js';
 import {
   buildExtractionPrompt,
   parseExtractionResponse,
-  buildEmbeddingText,
   MERGED_CONTENT_SEPARATOR,
 } from '../core/extraction.js';
 import { PROJECTION_VERSION } from '../core/transcript-projection.js';
@@ -54,6 +53,7 @@ import {
   type DedupPolicy,
   type DedupVerdict,
 } from '../core/calibration.js';
+import { copyCheckAgainst, embeddingTextsFor, type CandidateVectors } from '../core/cross-database.js';
 import { embedLocal, ensureModelLoaded } from '../infra/local-embed.js';
 import {
   insertMemory,
@@ -377,41 +377,56 @@ export async function executeExtract(
         globalDb !== null && candidate.scope === 'global';
 
       // I/O: Generate local embeddings for candidates (async, for hybrid dedup)
-      // Non-fatal: if embedding fails, dedup falls back to Jaccard-only
-      const candidateEmbeddings = await generateCandidateEmbeddings(candidates, projectName);
+      // Non-fatal: if embedding fails, dedup falls back to Jaccard-only. With
+      // no global DB there is no other database, so no second embed.
+      const candidateVectors = await generateCandidateEmbeddings(candidates, projectName, globalDb !== null);
 
-      const projectCandidates: MemoryCandidate[] = [];
-      const projectEmbeddings = new Map<number, Float32Array>();
-      const globalCandidates: MemoryCandidate[] = [];
-      const globalEmbeddings = new Map<number, Float32Array>();
+      // One database's share of the batch, with its vectors re-indexed by
+      // position within that share.
+      type ScopedBatch = {
+        candidates: MemoryCandidate[];
+        vectors: Map<number, CandidateVectors>;
+      };
+      const projectBatch: ScopedBatch = { candidates: [], vectors: new Map() };
+      const globalBatch: ScopedBatch = { candidates: [], vectors: new Map() };
 
       candidates.forEach((candidate, i) => {
-        const embedding = candidateEmbeddings.get(i);
-        if (routesToGlobal(candidate)) {
-          if (embedding) globalEmbeddings.set(globalCandidates.length, embedding);
-          globalCandidates.push(candidate);
-        } else {
-          if (embedding) projectEmbeddings.set(projectCandidates.length, embedding);
-          projectCandidates.push(candidate);
-        }
+        const batch = routesToGlobal(candidate) ? globalBatch : projectBatch;
+        const vectors = candidateVectors.get(i);
+        if (vectors !== undefined) batch.vectors.set(batch.candidates.length, vectors);
+        batch.candidates.push(candidate);
       });
 
-      // Dedup + merge + insert one scope's candidates against one DB
+      // I/O: the global DB's active memories, read once per chunk: global
+      // candidates are deduplicated against them, and project candidates are
+      // checked against them (skip-only, see core/cross-database.ts).
+      const globalStore = globalDb === null ? null : { db: globalDb, memories: getActiveMemories(globalDb) };
+
+      // Dedup + merge + insert one scope's candidates against one DB, skipping
+      // what the other DB (null: none) already holds
       const processScope = (
         db: Database,
-        scopedCandidates: readonly MemoryCandidate[],
-        scopedEmbeddings: Map<number, Float32Array>,
-        existing: readonly Memory[]
+        batch: ScopedBatch,
+        existing: readonly Memory[],
+        otherDatabaseMemories: readonly Memory[] | null
       ): { inserted: Memory[]; reused: Memory[]; skipped: number; merged: number; writeFailures: number } => {
-        const { kept, reused, skipped, merges } = deduplicateCandidates(
-          scopedCandidates, existing, scopedEmbeddings
+        const scopedCandidates = batch.candidates;
+        const { kept, reused, skipped, merges, heldElsewhere } = deduplicateCandidates(
+          scopedCandidates,
+          existing,
+          batch.vectors,
+          ACTIVE_DEDUP_POLICY,
+          otherDatabaseMemories,
         );
+        if (heldElsewhere > 0) {
+          logInfo(`Dedup: skipped ${heldElsewhere} candidate(s) the other database already holds`);
+        }
 
         // Process merges: append new content to existing memories. Dead
         // merge targets (archived/superseded since the snapshot) cause the
         // candidate to be inserted as a NEW memory instead of being dropped.
         const embeddingFor = (candidate: MemoryCandidate): Float32Array | null =>
-          scopedEmbeddings.get(scopedCandidates.indexOf(candidate)) ?? null;
+          batch.vectors.get(scopedCandidates.indexOf(candidate))?.own ?? null;
         const idForCandidate = (candidate: MemoryCandidate): string =>
           extractionMemoryId(input.session_id, cursor, candidate);
         const mergeResult = applyDedupMerges(
@@ -442,12 +457,15 @@ export async function executeExtract(
           }
         }
 
-        return { inserted, reused, skipped, merged: mergeResult.merged, writeFailures };
+        return { inserted, reused, skipped: skipped + heldElsewhere, merged: mergeResult.merged, writeFailures };
       };
 
-      const projectResult = processScope(projectDb, projectCandidates, projectEmbeddings, existingMemories);
-      const globalResult = globalDb && globalCandidates.length > 0
-        ? processScope(globalDb, globalCandidates, globalEmbeddings, getActiveMemories(globalDb))
+      // Global candidates are checked against the project memories this chunk
+      // just inserted too, so one fact the batch filed under both scopes is
+      // stored once (in the project, which was written first).
+      const projectResult = processScope(projectDb, projectBatch, existingMemories, globalStore?.memories ?? null);
+      const globalResult = globalStore !== null && globalBatch.candidates.length > 0
+        ? processScope(globalStore.db, globalBatch, globalStore.memories, [...existingMemories, ...projectResult.inserted])
         : { inserted: [] as Memory[], reused: [] as Memory[], skipped: 0, merged: 0, writeFailures: 0 };
 
       if (globalResult.inserted.length > 0) {
@@ -479,7 +497,7 @@ export async function executeExtract(
       // exact match came from this checkpoint retry. Ordinary duplicates have
       // a different identity and must not replay generic relationships.
       const retryMemoryIds = new Set(
-        projectCandidates.map((candidate) => extractionMemoryId(input.session_id, cursor, candidate))
+        projectBatch.candidates.map((candidate) => extractionMemoryId(input.session_id, cursor, candidate))
       );
       const insertedMemories: Memory[] = [
         ...projectResult.inserted,
@@ -771,48 +789,64 @@ const VERDICT_RANK: Readonly<Record<DedupVerdict, number>> = { keep: 0, merge: 1
  * strongest verdict wins (skip, then merge, then keep; the higher score breaks
  * a tie), because scores from two spaces are not comparable with each other.
  *
- * Four outcomes per candidate:
+ * Five outcomes per candidate:
  * - intra-batch duplicate (score at or above its space's intraBatch against an
- *   earlier candidate of the batch that was kept, merged, or skipped as a copy
- *   of an existing memory): **always skip**, regardless of the existing-memory
- *   match outcome. Each of those three is content the database now holds, so
- *   a later candidate restating it would store it twice; only candidates
- *   skipped as intra-batch duplicates themselves are not compared against, so
- *   a chain of near-copies cannot drift away from what was stored.
+ *   earlier candidate of the batch that was kept, merged, skipped as a copy
+ *   of an existing memory, or held by the other database): **always skip**,
+ *   regardless of the existing-memory match outcome. Each of those is content
+ *   a database now holds, so a later candidate restating it would store it
+ *   twice; only candidates skipped as intra-batch duplicates themselves are
+ *   not compared against, so a chain of near-copies cannot drift away from
+ *   what was stored.
  * - 'skip' verdict against an existing memory: **skip** (true duplicate)
+ * - the other database holds it at its space's skip floor (copyCheckAgainst,
+ *   on the candidate's asOtherDatabase vector, Jaccard without one): **skip**,
+ *   counted in `heldElsewhere`. Checked only for a candidate this database
+ *   would merge or keep, so a copy here is found first and reused for retry
+ *   replay. Never a merge: scope decides which database a fact lives in.
  * - 'merge' verdict: **merge** into that existing memory (only a
  *   merge-then-skip space has a merge band)
  * - otherwise: **keep** (new memory)
  *
  * @param candidates - Parsed extraction candidates
  * @param existingMemories - All active memories from DB
- * @param candidateEmbeddings - Map of candidate index → current-model embedding (optional)
+ * @param candidateVectors - Map of candidate index → its current-model vectors
+ *   (optional; a candidate without an entry compares on Jaccard)
  * @param policy - Duplicate thresholds per space (default: the active model's)
+ * @param otherDatabaseMemories - The other database's active memories; null
+ *   when there is no other database
  * @returns Kept candidates, exact existing matches reusable for idempotent
- * persistence retries, count of skipped duplicates, and merge targets
+ * persistence retries, count of skipped duplicates, merge targets, and count
+ * of candidates the other database already holds
  */
 export function deduplicateCandidates(
   candidates: readonly MemoryCandidate[],
   existingMemories: readonly Memory[],
-  candidateEmbeddings: ReadonlyMap<number, Float32Array> = new Map(),
-  policy: DedupPolicy = ACTIVE_DEDUP_POLICY
-): { kept: MemoryCandidate[]; reused: Memory[]; skipped: number; merges: DeduplicateMerge[] } {
+  candidateVectors: ReadonlyMap<number, CandidateVectors> = new Map(),
+  policy: DedupPolicy = ACTIVE_DEDUP_POLICY,
+  otherDatabaseMemories: readonly Memory[] | null = null
+): { kept: MemoryCandidate[]; reused: Memory[]; skipped: number; merges: DeduplicateMerge[]; heldElsewhere: number } {
   // Pre-tokenize existing memories once
   const existingTokenSets = existingMemories.map(
     (m) => tokenize(`${m.summary} ${m.content}`)
   );
+  const holdsCopy = otherDatabaseMemories === null ? null : copyCheckAgainst(otherDatabaseMemories, policy);
+  const heldByOtherDatabase = (tokens: ReadonlySet<string>, vectors: CandidateVectors | undefined): boolean =>
+    holdsCopy !== null && holdsCopy(tokens, vectors?.asOtherDatabase ?? null) !== null;
 
   const kept: MemoryCandidate[] = [];
-  /** Candidates of this batch whose content the database now holds: kept, merged, or skipped against an existing memory. */
+  /** Candidates of this batch whose content a database now holds: kept, merged, skipped as a copy, or held elsewhere. */
   const stored: { tokens: ReadonlySet<string>; embedding: Float32Array | null }[] = [];
   const merges: DeduplicateMerge[] = [];
   const reused: Memory[] = [];
   let skipped = 0;
+  let heldElsewhere = 0;
 
   for (let i = 0; i < candidates.length; i++) {
     const candidate = candidates[i];
     const candidateTokens = tokenize(`${candidate.summary} ${candidate.content}`);
-    const candidateEmbedding = candidateEmbeddings.get(i) ?? null;
+    const vectors = candidateVectors.get(i);
+    const candidateEmbedding = vectors?.own ?? null;
 
     // Check against existing memories. Only local_embedding is compared, and
     // the read boundary fills it only with a current-model vector, so a row
@@ -857,6 +891,10 @@ export function deduplicateCandidates(
       // so checkpoint retries can replay idempotent edge/fact writes.
       skipped++;
       reused.push(existingMemories[best.index]);
+    } else if (heldByOtherDatabase(candidateTokens, vectors)) {
+      // The other database states it already. Its copy cannot be linked from
+      // here (edges and facts stay within one database), so nothing is reused.
+      heldElsewhere++;
     } else if (best.verdict === 'merge') {
       // Similar but not identical — merge into existing memory
       merges.push({
@@ -869,7 +907,7 @@ export function deduplicateCandidates(
     stored.push({ tokens: candidateTokens, embedding: candidateEmbedding });
   }
 
-  return { kept, reused, skipped, merges };
+  return { kept, reused, skipped, merges, heldElsewhere };
 }
 
 /** An edge to create between a new memory and an existing one */
@@ -995,20 +1033,28 @@ export function computeSimilarityAndCreateEdges(
 }
 
 /**
- * Generate local embeddings for extraction candidates.
+ * Generate local embeddings for extraction candidates, by candidate index.
  * I/O boundary — calls async local embedding model.
- * Returns Map<candidateIndex, Float32Array> for successfully embedded candidates.
- * Non-fatal: returns empty map if model unavailable.
+ * Non-fatal: returns an empty map if model unavailable.
  *
- * Each candidate is embedded with buildEmbeddingText, whose prefix follows the
- * candidate's scope, so a stored vector is the one backfill would have written.
+ * Each candidate is embedded from its embeddingTextsFor texts: under its own
+ * scope, so a stored vector is the one backfill would have written; and, when
+ * there is another database, as that database would store it, so it can be
+ * compared with that database's vectors (see core/cross-database.ts). The two
+ * embeds fail independently: a candidate whose own embed fails has no entry
+ * (Jaccard everywhere); one whose other-database embed fails keeps its own
+ * vector, and only the cross-database check falls back to Jaccard.
+ *
+ * @param withOtherDatabase - Whether the candidates have another database to
+ *   be checked against; without one the second embed is never made.
  */
 async function generateCandidateEmbeddings(
   candidates: readonly MemoryCandidate[],
   projectName: string,
+  withOtherDatabase: boolean,
   calibration: CosineCalibration | null = ACTIVE_COSINE_CALIBRATION
-): Promise<Map<number, Float32Array>> {
-  const embeddings = new Map<number, Float32Array>();
+): Promise<ReadonlyMap<number, CandidateVectors>> {
+  const vectors = new Map<number, CandidateVectors>();
 
   // Fail closed when the active local model has no dedup calibration. An
   // empty map routes every comparison through Jaccard, which is the
@@ -1021,34 +1067,43 @@ async function generateCandidateEmbeddings(
     logInfo(
       `Local cosine dedup disabled: ${LOCAL_EMBED_MODEL} has no cosine calibration — using Jaccard-only dedup`
     );
-    return embeddings;
+    return vectors;
   }
 
   try {
     const modelReady = await ensureModelLoaded();
     if (!modelReady) {
       logInfo('Local embedding model unavailable — falling back to Jaccard-only dedup');
-      return embeddings;
+      return vectors;
     }
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     logInfo(`Local embedding model failed to load (${message}) — falling back to Jaccard-only dedup`);
-    return embeddings;
+    return vectors;
   }
 
-  for (let i = 0; i < candidates.length; i++) {
+  // Non-fatal: a failed embed is logged and leaves that vector out.
+  const embedOrNull = async (text: string, what: string): Promise<Float32Array | null> => {
     try {
-      const text = buildEmbeddingText(candidates[i], projectName);
-      const embedding = await embedLocal(text);
-      embeddings.set(i, embedding);
+      return await embedLocal(text);
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
-      logError(`Failed to embed candidate ${i}: ${message}`);
-      // Non-fatal: this candidate will use Jaccard-only
+      logError(`Failed to embed ${what}: ${message}`);
+      return null;
     }
+  };
+
+  for (let i = 0; i < candidates.length; i++) {
+    const texts = embeddingTextsFor(candidates[i], projectName);
+    const own = await embedOrNull(texts.own, `candidate ${i}`);
+    if (own === null) continue;
+    const asOtherDatabase = withOtherDatabase
+      ? await embedOrNull(texts.asOtherDatabase, `candidate ${i} as the other database would store it`)
+      : null;
+    vectors.set(i, { own, asOtherDatabase });
   }
 
-  return embeddings;
+  return vectors;
 }
 
 /**

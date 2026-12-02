@@ -16,6 +16,7 @@ engine/src/
 │   ├── similarity.ts   Jaccard, cosine, pre-filter classification
 │   ├── calibration.ts  Per-model cosine calibration types, dedup verdicts per space
 │   ├── restatement.ts  distinctFacts (recall) + planRestatements (dedupe)
+│   ├── cross-database.ts  Skip-only check against the other database (extract, remember)
 │   ├── replacement.ts  remember --replaces: tag parser, what a replacement supersedes
 │   ├── graph.ts        BFS traversal, in-degree centrality, edge sanitization
 │   ├── ranking.ts      Composite rank formula, budget-aware selection
@@ -162,10 +163,14 @@ SessionEnd hook (JSON stdin: {session_id, transcript_path, cwd})
            d. Route candidates by scope: global-scoped → global DB,
               everything else → project DB
            e. deduplicateCandidates() [pure] → skip / merge into an existing
-              memory / keep; insert the kept ones. A later candidate
-              restating an earlier one the batch kept, merged or skipped
-              as a copy is skipped. A merge appends content only: the
-              summary, and so the stored vector, is unchanged
+              memory / keep; insert the kept ones. A candidate it would
+              merge or keep is skipped when the OTHER database holds it at
+              the skip floor (compared on its vector embedded under that
+              database's scope; never merged across databases). A later
+              candidate restating an earlier one the batch kept, merged,
+              skipped as a copy or found in the other database is skipped.
+              A merge appends content only: the summary, and so the stored
+              vector, is unchanged
            f. computeSimilarityAndCreateEdges():
               - hybrid similarity (local cosine if both embedded, else Jaccard)
               - classify with per-space bands (Jaccard: 0.1/0.4/0.5,
@@ -332,7 +337,9 @@ type DuplicateBands =
   | { kind: 'skip-only'; skipFrom }              // no merge band can exist
   | { kind: 'merge-then-skip'; mergeFrom; skipFrom };
 type DedupThresholds = { existing: DuplicateBands; intraBatch: number };
-type SameFactCosine = { sameType: number; crossType: number }; // by whether two memories share a memory_type
+type SameFactCosine = { sameType: number; crossType: number }; // by whether two memories share a memory_type;
+                                                               // branded, built by parseSameFactCosine / sameFactCosine:
+                                                               // 0 < crossType <= sameType <= 1, so a mis-tuned record fails as config loads
 type CosineCalibration = {
   dedup: DedupThresholds;
   consolidationCandidate: number;
@@ -417,7 +424,7 @@ Raw code is **never** embedded. `code` type memories have `embedding = null, loc
 
 ### extract
 
-SessionEnd hook pipeline. Reads JSON from stdin: `{session_id, transcript_path, cwd}`. Routes global-scoped candidates to the global DB, everything else to the project DB. Never throws — returns result object with error field.
+SessionEnd hook pipeline. Reads JSON from stdin: `{session_id, transcript_path, cwd}`. Routes global-scoped candidates to the global DB, everything else to the project DB, and skips a candidate the other DB already holds at the skip floor (`deduplicateCandidates`' `otherDatabase`, counted in `dedup_skipped`). Never throws — returns result object with error field.
 
 ### generate
 
@@ -427,7 +434,7 @@ Builds surface from ranked memories. Args: `<cwd>`. Opens both DBs, runs full pi
 
 Explicit memory creation. Args: `<cwd> <content> [--type=TYPE] [--priority=N] [--scope=SCOPE] [--pinned] [--tags=t1,t2] [--replaces=TAG]`. Defaults: type=context, priority=5, scope=project, confidence=1.0.
 
-A new memory is refused as a near-duplicate at its similarity space's duplicate floor (`duplicateFloor`: the merge floor where a merge band exists, else the skip floor — 0.75 Jaccard, 0.92 potion cosine). The candidate is embedded for that check only when the active model has a cosine calibration.
+A new memory is refused as a near-duplicate at its similarity space's duplicate floor (`duplicateFloor`: the merge floor where a merge band exists, else the skip floor — 0.75 Jaccard, 0.92 potion cosine). It is then checked against the OTHER database (`copyCheckAgainst`, `core/cross-database.ts`) and refused with `already stored in the <project|global> database: "<summary>"` when that database holds it at the skip floor (0.85 Jaccard, 0.92 potion cosine) — skip-only, nothing merges across databases, so a project-specific restatement of a global fact is not stored. The candidate is embedded twice for these checks, from the two texts `embeddingTextsFor` gives (`core/cross-database.ts`: under its own scope, and as the other database would store it), because the embedded text carries the database prefix; and only when the active model has a cosine calibration. The two embeds fail independently: a failed other-database embed keeps the own vector, and only the cross-database check falls back to Jaccard. Extraction skips the second embed when there is no global database.
 
 `--replaces=TAG` (parsed at the CLI boundary by `parseReplacementTag`: non-empty, no commas, no whitespace) makes the new memory the current version of `TAG`: in one transaction it is inserted and every other active memory carrying `TAG` in the same database — pinned ones included — is superseded via `supersedeMemory` (status `superseded`, `supersedes` edge new → old, edges and facts re-pointed). The tag is added to the new memory's tags, the new memory is pinned when any replaced one was and takes the highest priority (`carryForward`), and the duplicate check is skipped. The output appends `(superseded N: ids)`.
 

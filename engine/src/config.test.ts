@@ -166,6 +166,9 @@ describe('config - cosine calibration per model', () => {
         expect(bands.relateFrom).toBeLessThan(bands.suggestFrom);
         expect(bands.suggestFrom).toBeLessThan(bands.consolidateFrom);
       }
+      for (const bars of [calibration.restatement, calibration.distinctRecall]) {
+        if (bars !== null) expect(bars.crossType).toBeLessThanOrEqual(bars.sameType);
+      }
       const thresholds = [
         existing.skipFrom,
         calibration.dedup.intraBatch,

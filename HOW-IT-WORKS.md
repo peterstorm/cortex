@@ -22,7 +22,7 @@ Cortex maintains **two** SQLite databases:
 | **Project** | `<repository root>/.memory/cortex.db`: the main worktree of the git repository the session is in, or the directory itself outside git | Project-specific memories (default) |
 | **Global** | `${XDG_DATA_HOME:-~/.local/share}/cortex/global.db` (override: `CORTEX_GLOBAL_DB`) | Cross-project knowledge |
 
-During extraction, candidates the LLM classifies as scope "global" (e.g., "TypeScript generics work like this" vs "our API uses X pattern") are routed to the **global** database; everything else lands in the project database. Every harness reads and writes the same two databases, and every worktree and subdirectory of a repository the same project database (see the README's "Two Databases"). The per-harness global databases of earlier versions are merged into the shared one by any command that finds them still at their old paths, then renamed aside (see the README's "Two Databases").
+During extraction, candidates the LLM classifies as scope "global" (e.g., "TypeScript generics work like this" vs "our API uses X pattern") are routed to the **global** database; everything else lands in the project database — unless the other database already holds it, in which case it is not stored at all (skip-only, see "Tier 2" below). Every harness reads and writes the same two databases, and every worktree and subdirectory of a repository the same project database (see the README's "Two Databases"). The per-harness global databases of earlier versions are merged into the shared one by any command that finds them still at their old paths, then renamed aside (see the README's "Two Databases").
 
 ---
 
@@ -179,6 +179,7 @@ Each new memory keeps at most its 3 strongest edges — a structural guard again
 | Extraction dedup vs stored memories | merge 0.75-0.85, skip ≥ 0.85 | skip ≥ 0.92, no merge band | merge 0.75-0.85, skip ≥ 0.85 |
 | Extraction dedup within one batch | ≥ 0.75 | ≥ 0.92 | ≥ 0.75 |
 | `/remember` duplicate refusal | ≥ 0.75 | ≥ 0.92 | ≥ 0.75 |
+| Extraction and `/remember` vs the other database (skip only) | ≥ 0.85 | ≥ 0.92 | ≥ 0.85 |
 | `/consolidate` candidates | ≥ 0.5 | ≥ 0.85 | ≥ 0.8 |
 | `dedupe` restatements | — | ≥ 0.90 same type, ≥ 0.86 across types | — |
 | Distinct recall | — | ≥ 0.80 same type and across types | — |
@@ -186,6 +187,8 @@ Each new memory keeps at most its 3 strongest edges — a structural guard again
 Each score is read only against its own space's thresholds; when a side has no current-model vector the pair is compared on Jaccard. Extraction embeds its candidates with the active model whenever the model has a dedup calibration (and stores the vector it computed), so paraphrases are caught by cosine and the backfill has less to do.
 
 The potion numbers were measured on 9,260 real memories with hand-graded pairs per band (the description lives next to the numbers in `config.ts`): ≥ 0.90 was always one fact restated; 0.85-0.90 still holds different rules about one subject, so dedup only ever *skips* on potion, from 0.92 — merging two rules into one memory would lose both.
+
+Dedup also looks across the two databases, skip-only (`core/cross-database.ts`). Extraction routes a global-scoped candidate to the global database and the rest to the project's, and `/remember` follows `--scope`; checking only the target let a fact stored globally be stored again in the project (and the reverse), and recall then showed both. Now a candidate this database would merge or keep is skipped when the other database holds it at the skip floor of the space the pair is scored in (0.92 potion cosine, 0.85 Jaccard). It never merges there: scope is meaningful, and a merge would move knowledge between a project and the global store. One fact an extraction batch files under both scopes is stored once, in the project (its share is written first and the global share is checked against it). The trade-off is deliberate — a project-specific restatement of a global fact, close enough to skip, is not stored in the project either. The embedded text carries the database (`[project:<name>]` vs `[project:global]`), and the same summary under the two prefixes scores only p10 0.907 / p50 0.933 against itself (200 cortex memories; 52 under 0.92), so the candidate is embedded a second time under the other database's scope (`embeddingTextsFor`) and compared on that vector. If that second embed fails, only the cross-database check falls back to Jaccard; the candidate's own vector still drives dedup in its own database and is stored.
 
 Restatement and distinct recall read a pair of memories of two different types against a lower bar. The type is the first token of the embedded text, so the same summary embedded under another type scores a median 0.949 (p10 0.904) against itself, and every cross-type copy of a fact pays that on top of its rewording. Hand-grading every cross-type pair at ≥ 0.80 in two project databases (127 pairs, 2026-12-02) found 38 of 38 one fact at ≥ 0.86 and 19 of 21 at 0.84-0.86, so `dedupe` supersedes across types from 0.86; distinct recall keeps 0.80 for both (65 of 68 at 0.80-0.84).
 

@@ -119,7 +119,7 @@ Options:
 /remember "Deploy: run release.sh, then tag the commit" --type=decision --replaces=deploy-procedure
 ```
 
-A memory is refused as a near-duplicate of a stored one at the duplicate floor of its similarity space (see [Similarity & Deduplication](#similarity--deduplication)).
+A memory is refused as a near-duplicate of a stored one at the duplicate floor of its similarity space, and as `already stored in the <other> database` when the database its scope does not name holds it at the skip floor (see [Similarity & Deduplication](#similarity--deduplication)).
 
 ### `/recall`
 
@@ -365,11 +365,14 @@ Used by `/recall` for search ranking (relative order, no calibration needed) and
 | Extraction dedup against stored memories | merge 0.75-0.85, skip ≥ 0.85 | skip ≥ 0.92, **no merge band** | merge 0.75-0.85, skip ≥ 0.85 |
 | Extraction dedup within one batch | skip ≥ 0.75 | skip ≥ 0.92 | skip ≥ 0.75 |
 | `/remember` duplicate refusal | ≥ 0.75 | ≥ 0.92 | ≥ 0.75 |
+| Extraction and `/remember` against the *other* database (skip only) | ≥ 0.85 | ≥ 0.92 | ≥ 0.85 |
 | `/consolidate` candidate pairs | ≥ 0.5 | ≥ 0.85 | ≥ 0.8 |
 | `dedupe` restatement cleanup | off | ≥ 0.90 same type, ≥ 0.86 across types | off |
 | Distinct recall | off | ≥ 0.80 (same type and across types) | off |
 
 The potion numbers come from 9,260 real memories, with pairs hand-graded per band: every pair at ≥ 0.90 was one fact restated, while 0.85-0.90 still holds pairs of different rules on one subject — which is why dedup never merges on potion (appending one rule to another loses both). About 5% of memories restated a newer one at ≥ 0.85; the harm was in prompt recall, whose few slots filled with copies of one fact. Distinct recall sits lower, at 0.80, because hiding a hit only affects display: after `dedupe`, every same-type pair that recall still returned at 0.80-0.85 (9 of 9, over 75 probe prompts) was one fact restated.
+
+**Across the two databases.** A new memory goes to the database its scope names, but extraction and `/remember` also check the other one: a project memory the global database already holds (or a global memory the project database holds) at the skip floor is not stored. It is skip-only — nothing is merged across databases, because scope decides where a fact lives and a merge would move knowledge between a project and the global store. The trade-off: a project-specific restatement of a global fact, close enough to skip, is not stored in the project either; the global copy is what every project sees. Since the embedded text names the database (`[project:<name>]` vs `[project:global]`), the new memory is embedded a second time as the other database would store it, and compared on that vector; the same summary under the two prefixes scores only a median 0.933 against itself (cortex; 52 of 200 under the 0.92 floor).
 
 The memory type is part of the embedded text, so one fact filed under two types (extraction filed one detached-ingestion fact as progress, decision, architecture *and* pattern) scores lower than one fact filed twice under one type: a summary embedded under another type scores a median 0.949 against itself. Hand-grading every cross-type pair at ≥ 0.80 in two project databases (127 pairs) found 38 of 38 one fact at ≥ 0.86 and 19 of 21 at 0.84-0.86, hence the cross-type restatement bar of 0.86; 65 of 68 at 0.80-0.84 keeps distinct recall at 0.80 for both.
 

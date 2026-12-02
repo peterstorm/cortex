@@ -6,7 +6,7 @@
 
 import { join, isAbsolute } from 'node:path';
 import { homedir } from 'node:os';
-import type { CosineCalibration, DedupPolicy, DedupThresholds } from './core/calibration.js';
+import { sameFactCosine, type CosineCalibration, type DedupPolicy, type DedupThresholds } from './core/calibration.js';
 
 // ============================================================================
 // ENVIRONMENT VARIABLES
@@ -266,8 +266,8 @@ export const LOCAL_EMBEDDING_DIMENSIONS = 512;
  * Extraction merges an existing-memory match from 0.75 up to 0.85 and skips it
  * as a true duplicate from 0.85; remember refuses a match from 0.75; an
  * extraction candidate at or above 0.75 against an earlier candidate of the
- * same batch that was kept, merged or skipped as a copy is skipped whatever
- * its existing-memory outcome, which is what
+ * same batch that was kept, merged, skipped as a copy or held by the other
+ * database is skipped whatever its existing-memory outcome, which is what
  * stops near-identical content landing twice inside one session (see
  * deduplicateCandidates). These numbers were first tuned on BGE cosine (where
  * same-domain memories about different aspects score 0.6-0.75) and have been
@@ -384,8 +384,8 @@ const POTION_RETRIEVAL_32M: CosineCalibration = {
   },
   consolidationCandidate: 0.85,
   edgeBands: null,
-  restatement: { sameType: 0.9, crossType: 0.86 },
-  distinctRecall: { sameType: 0.8, crossType: 0.8 },
+  restatement: sameFactCosine(0.9, 0.86),
+  distinctRecall: sameFactCosine(0.8, 0.8),
 };
 
 /**

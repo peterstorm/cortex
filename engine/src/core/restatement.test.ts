@@ -1,7 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import * as fc from 'fast-check';
 import { absorb, distinctFacts, planRestatements, type Restatement } from './restatement.js';
-import type { SameFactCosine } from './calibration.js';
+import { sameFactCosine, type SameFactCosine } from './calibration.js';
 import { cosineSimilarity } from './similarity.js';
 import { MERGED_CONTENT_SEPARATOR } from './extraction.js';
 import { createMemory, MEMORY_TYPES, type Memory, type MemoryType } from './types.js';
@@ -47,15 +47,18 @@ const memory = ({
 
 const day = (n: number): string => new Date(Date.UTC(2026, 0, 1 + n)).toISOString();
 
-/** The bar a pair of memories must reach to state one fact, by whether they share a type. */
-const bars = (sameType: number, crossType: number): SameFactCosine => ({ sameType, crossType });
+/** Valid bars in [min, max]: the higher of two draws is the same-type bar, the lower the cross-type one. */
+const barsArb = (min: number, max: number): fc.Arbitrary<SameFactCosine> =>
+  fc
+    .tuple(fc.double({ min, max, noNaN: true }), fc.double({ min, max, noNaN: true }))
+    .map(([a, b]) => sameFactCosine(Math.max(a, b), Math.min(a, b)));
 
 /** cos(at(a), at(b)) of two vectors `degrees` apart. */
 const cosOf = (degrees: number): number => Math.cos((degrees * Math.PI) / 180);
 
 describe('distinctFacts', () => {
   const ids = (items: readonly Memory[]) => items.map((m) => m.id);
-  const BARS = bars(0.85, 0.8);
+  const BARS = sameFactCosine(0.85, 0.8);
 
   it('drops a lower-ranked restatement of a kept hit and keeps rank order', () => {
     const ranked = [
@@ -86,7 +89,7 @@ describe('distinctFacts', () => {
     expect(ids(distinctFacts(ranked, (m) => m, BARS))).toEqual(['a', 'c']);
   });
 
-  it('a null threshold (uncalibrated model) keeps everything', () => {
+  it('null bars (uncalibrated model) keep everything', () => {
     const ranked = [memory({ id: 'a', vector: at(0) }), memory({ id: 'a2', vector: at(0) })];
     expect(distinctFacts(ranked, (m) => m, null)).toBe(ranked);
   });
@@ -106,14 +109,12 @@ describe('distinctFacts', () => {
       { maxLength: 25 }
     )
     .map((specs) => specs.map((s, i) => memory({ id: `m${i}`, vector: s.embedded ? at(s.degrees) : null, type: s.type })));
-  const thresholdArb = fc
-    .tuple(fc.double({ min: 0.5, max: 1, noNaN: true }), fc.double({ min: 0.5, max: 1, noNaN: true }))
-    .map(([sameType, crossType]) => bars(sameType, crossType));
+  const distinctBarsArb = barsArb(0.5, 1);
 
   it('property: the output is an order-preserving subsequence that keeps every unembedded item', () => {
     fc.assert(
-      fc.property(listArb, thresholdArb, (ranked, threshold) => {
-        const kept = distinctFacts(ranked, (m) => m, threshold);
+      fc.property(listArb, distinctBarsArb, (ranked, bars) => {
+        const kept = distinctFacts(ranked, (m) => m, bars);
         const positions = kept.map((m) => ranked.indexOf(m));
         expect(positions).toEqual([...positions].sort((a, b) => a - b));
         for (const m of ranked) if (m.local_embedding === null) expect(kept).toContain(m);
@@ -123,23 +124,23 @@ describe('distinctFacts', () => {
 
   it('property: no two kept items restate each other under the bar for their types, and it is idempotent', () => {
     fc.assert(
-      fc.property(listArb, thresholdArb, (ranked, threshold) => {
-        const kept = distinctFacts(ranked, (m) => m, threshold);
+      fc.property(listArb, distinctBarsArb, (ranked, bars) => {
+        const kept = distinctFacts(ranked, (m) => m, bars);
         kept.forEach((a, i) =>
           kept.slice(i + 1).forEach((b) => {
             if (!a.local_embedding || !b.local_embedding) return;
-            const bar = a.memory_type === b.memory_type ? threshold.sameType : threshold.crossType;
+            const bar = a.memory_type === b.memory_type ? bars.sameType : bars.crossType;
             expect(cosineSimilarity(a.local_embedding, b.local_embedding)).toBeLessThan(bar);
           })
         );
-        expect(distinctFacts(kept, (m) => m, threshold)).toEqual(kept);
+        expect(distinctFacts(kept, (m) => m, bars)).toEqual(kept);
       })
     );
   });
 });
 
 describe('planRestatements', () => {
-  const plan = (memories: readonly Memory[], threshold = bars(0.9, 0.86)) => planRestatements(memories, threshold);
+  const plan = (memories: readonly Memory[]) => planRestatements(memories, sameFactCosine(0.9, 0.86));
 
   it('supersedes the older copy by the newer one', () => {
     const memories = [
@@ -269,9 +270,7 @@ describe('planRestatements', () => {
         })
       )
     );
-  const thresholdArb = fc
-    .tuple(fc.double({ min: 0.8, max: 0.99, noNaN: true }), fc.double({ min: 0.8, max: 0.99, noNaN: true }))
-    .map(([sameType, crossType]) => bars(sameType, crossType));
+  const planBarsArb = barsArb(0.8, 0.99);
 
   const apply = (memories: readonly Memory[], restatements: readonly Restatement[]) => {
     const gone = new Set(restatements.map((r) => r.superseded));
@@ -280,9 +279,9 @@ describe('planRestatements', () => {
 
   it('property: every pair is newer-kept, at or above the bar for its types, and never retires pinned or code', () => {
     fc.assert(
-      fc.property(corpusArb, thresholdArb, (memories, threshold) => {
+      fc.property(corpusArb, planBarsArb, (memories, bars) => {
         const byId = new Map(memories.map((m) => [m.id, m]));
-        for (const r of planRestatements(memories, threshold)) {
+        for (const r of planRestatements(memories, bars)) {
           const kept = byId.get(r.kept);
           const old = byId.get(r.superseded);
           if (!kept || !old) throw new Error('plan names an unknown memory');
@@ -290,7 +289,7 @@ describe('planRestatements', () => {
           expect(old.memory_type).not.toBe('code');
           expect(old.pinned).toBe(false);
           expect(old.created_at <= kept.created_at).toBe(true);
-          const bar = kept.memory_type === old.memory_type ? threshold.sameType : threshold.crossType;
+          const bar = kept.memory_type === old.memory_type ? bars.sameType : bars.crossType;
           expect(r.similarity).toBeGreaterThanOrEqual(bar);
         }
       })
@@ -299,8 +298,8 @@ describe('planRestatements', () => {
 
   it('property: no chaining (a kept memory is never superseded) and each memory is superseded at most once', () => {
     fc.assert(
-      fc.property(corpusArb, thresholdArb, (memories, threshold) => {
-        const restatements = planRestatements(memories, threshold);
+      fc.property(corpusArb, planBarsArb, (memories, bars) => {
+        const restatements = planRestatements(memories, bars);
         const superseded = restatements.map((r) => r.superseded);
         expect(new Set(superseded).size).toBe(superseded.length);
         for (const r of restatements) expect(superseded).not.toContain(r.kept);
@@ -310,17 +309,17 @@ describe('planRestatements', () => {
 
   it('property: idempotent — planning again over the survivors finds nothing', () => {
     fc.assert(
-      fc.property(corpusArb, thresholdArb, (memories, threshold) => {
-        const survivors = apply(memories, planRestatements(memories, threshold));
-        expect(planRestatements(survivors, threshold)).toEqual([]);
+      fc.property(corpusArb, planBarsArb, (memories, bars) => {
+        const survivors = apply(memories, planRestatements(memories, bars));
+        expect(planRestatements(survivors, bars)).toEqual([]);
       })
     );
   });
 
   it('property: the plan does not depend on input order', () => {
     fc.assert(
-      fc.property(corpusArb, thresholdArb, (memories, threshold) => {
-        expect(planRestatements([...memories].reverse(), threshold)).toEqual(planRestatements(memories, threshold));
+      fc.property(corpusArb, planBarsArb, (memories, bars) => {
+        expect(planRestatements([...memories].reverse(), bars)).toEqual(planRestatements(memories, bars));
       })
     );
   });
@@ -351,7 +350,7 @@ describe('absorb', () => {
     expect(absorb(kept, copy).content).toBe(`kept original${SEP}shared detail${SEP}detail only the copy holds`);
   });
 
-  it('property: the content starts with the kept content and holds every merged segment of both, each once more at most', () => {
+  it('property: the content starts with the kept content, holds every merged segment of the copy, and adds each segment at most once', () => {
     fc.assert(
       fc.property(sideArb, sideArb, (kept, copy) => {
         const { content } = absorb(kept, copy);

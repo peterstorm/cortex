@@ -150,15 +150,15 @@ export function selectSemanticHits(
 
 /**
  * Merge semantic hits (first: ranked by relevance) with strict keyword hits,
- * deduplicated by id, then by fact (distinctFacts at `distinctThreshold`, null
- * = off), and capped at `limit`. The fact dedup runs before the cap, so a slot
- * a restatement would have taken goes to the next distinct hit.
+ * deduplicated by id, then by fact (distinctFacts at the distinct-recall
+ * `bars`, null = off), and capped at `limit`. The fact dedup runs before the
+ * cap, so a slot a restatement would have taken goes to the next distinct hit.
  */
 export function mergePromptRecall(
   semantic: readonly Memory[],
   keyword: readonly Memory[],
   limit: number,
-  distinctThreshold: SameFactCosine | null = null,
+  bars: SameFactCosine | null = null,
 ): readonly Memory[] {
   const seen = new Set<string>();
   const merged = [...semantic, ...keyword].filter((mem) => {
@@ -166,7 +166,7 @@ export function mergePromptRecall(
     seen.add(mem.id);
     return true;
   });
-  return distinctFacts(merged, (mem) => mem, distinctThreshold).slice(0, limit);
+  return distinctFacts(merged, (mem) => mem, bars).slice(0, limit);
 }
 
 /**
@@ -349,7 +349,7 @@ export async function recallForPrompt(
 
   const limit = options.limit ?? PROMPT_RECALL_LIMIT;
   const admit = options.admit ?? admitAll;
-  const distinctThreshold = ACTIVE_COSINE_CALIBRATION?.distinctRecall ?? null;
+  const bars = ACTIVE_COSINE_CALIBRATION?.distinctRecall ?? null;
 
   let semantic: readonly Memory[];
   let queryEmbedding: Float32Array;
@@ -369,7 +369,7 @@ export async function recallForPrompt(
         SEMANTIC_RELATIVE_BAND,
       ),
       (mem) => mem,
-      distinctThreshold,
+      bars,
     ).slice(0, SEMANTIC_LIMIT);
   } catch (error) {
     // Best-effort: embedder/DB failure degrades to keyword-only recall, and
@@ -392,5 +392,5 @@ export async function recallForPrompt(
       keywordHitStands(mem, queryEmbedding, MIN_COSINE_SCORE),
   );
 
-  return { path: 'semantic', memories: mergePromptRecall(semantic, strict, limit, distinctThreshold) };
+  return { path: 'semantic', memories: mergePromptRecall(semantic, strict, limit, bars) };
 }
