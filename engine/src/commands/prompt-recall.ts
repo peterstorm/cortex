@@ -114,9 +114,15 @@ export function isTagOnlyMatch(memory: Memory, tokens: readonly string[]): boole
  * True when the memory's summary already appears in the static surface, i.e.
  * injecting it again would repeat what is in context. Applied BEFORE semantic
  * ranking so surface hits do not consume the limit and starve real matches.
+ *
+ * Compared as the surface renders it (escaped, on one line, clamped), not as
+ * stored: a summary with a `<` or a newline otherwise never matched, and was
+ * injected again on every prompt it was relevant to. A summary that renders
+ * to nothing is never in the surface.
  */
 export function isInSurface(memory: Memory, surfaceContent: string): boolean {
-  return surfaceContent !== '' && surfaceContent.includes(memory.summary);
+  const rendered = sanitizeSurfaceText(memory.summary, SUMMARY_MAX_CHARS);
+  return rendered !== '' && surfaceContent.includes(rendered);
 }
 
 /**

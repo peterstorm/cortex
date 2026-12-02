@@ -79,6 +79,7 @@ describe('locateProject', () => {
   it('outside a repository, the directory is the project, as before', () => {
     expect(locateProject('/tmp/scratch', { kind: 'not-a-repository' }, none)).toEqual({
       cwd: '/tmp/scratch',
+      surfaceDir: '/tmp/scratch',
       root: '/tmp/scratch',
       name: 'scratch',
       scope: 'directory',
@@ -143,6 +144,66 @@ describe('locateProject', () => {
           expect(location.root).toBe(worktrees[0].path);
           expect(location.strays).not.toContain(location.root);
           expect(new Set(location.strays).size).toBe(location.strays.length);
+        },
+      ),
+    );
+  });
+});
+
+describe('locateProject: where the surface lives', () => {
+  it('outside a repository, beside the session', () => {
+    expect(locateProject('/tmp/scratch/a', { kind: 'not-a-repository' }, none).surfaceDir).toBe('/tmp/scratch/a');
+  });
+
+  it('a subdirectory of the main checkout shows the checkout top surface', () => {
+    expect(locateProject('/dev/loom/engine/src', repo(wt('/dev/loom')), none).surfaceDir).toBe('/dev/loom');
+  });
+
+  it("a linked worktree's subdirectory shows that worktree's surface, not the main worktree's", () => {
+    const probe = repo(wt('/dev/loom'), wt('/dev/loom-audit'));
+    expect(locateProject('/dev/loom-audit/engine', probe, none).surfaceDir).toBe('/dev/loom-audit');
+    expect(locateProject('/dev/loom-audit', probe, none).surfaceDir).toBe('/dev/loom-audit');
+  });
+
+  it('a worktree nested inside the main one keeps its own surface', () => {
+    const probe = repo(wt('/dev/loom'), wt('/dev/loom/.worktrees/x'));
+    expect(locateProject('/dev/loom/.worktrees/x/engine', probe, none).surfaceDir).toBe('/dev/loom/.worktrees/x');
+  });
+
+  it("a standalone workspace inside a repository shows its own surface, never the checkout's", () => {
+    const marked = new Set(['/dev/reclaw/workspace']);
+    const location = locateProject('/dev/reclaw/workspace/chats', repo(wt('/dev/reclaw')), marked);
+    expect(location.surfaceDir).toBe('/dev/reclaw/workspace');
+    expect(locateProject('/dev/reclaw/src', repo(wt('/dev/reclaw')), marked).surfaceDir).toBe('/dev/reclaw');
+  });
+
+  it("each worktree of a bare repository shows its own checkout's surface", () => {
+    const probe = repo(wt('/srv/repo.git', true), wt('/srv/main'), wt('/srv/feature'));
+    expect(locateProject('/srv/feature/src', probe, none).surfaceDir).toBe('/srv/feature');
+  });
+
+  it('is the session directory or one of its ancestors, within the checkout, whatever is marked (property)', () => {
+    const name = fc.stringMatching(/^[a-z]{1,5}$/);
+    const isAncestorOrSelf = (dir: string, of: string) => of === dir || of.startsWith(`${dir}/`);
+    fc.assert(
+      fc.property(
+        fc.uniqueArray(name, { minLength: 1, maxLength: 4 }),
+        fc.array(name, { maxLength: 3 }),
+        fc.nat(),
+        fc.array(fc.boolean(), { maxLength: 8 }),
+        (worktreeNames, below, pick, marks) => {
+          const worktrees = worktreeNames.map((n) => wt(`/dev/${n}`)) as [Worktree, ...Worktree[]];
+          const checkout = worktrees[pick % worktrees.length].path;
+          const start = [checkout, ...below].join('/');
+          const probe = repo(...worktrees);
+          const standalone = new Set(markerCandidates(start, probe).filter((_, i) => marks[i] === true));
+
+          const location = locateProject(start, probe, standalone);
+
+          expect(isAncestorOrSelf(location.surfaceDir, start)).toBe(true);
+          expect(isAncestorOrSelf(checkout, location.surfaceDir)).toBe(true);
+          if (location.scope === 'standalone') expect(location.surfaceDir).toBe(location.root);
+          else expect(location.surfaceDir).toBe(checkout);
         },
       ),
     );

@@ -1,11 +1,12 @@
 /**
  * The real CLI, run from inside a linked worktree's subdirectory: memory
- * must land in the repository's main worktree, the surface beside the
- * session, and the worktree's own old database must be merged and kept aside.
+ * must land in the repository's main worktree, the surface at the top of the
+ * session's checkout (that worktree), and the worktree's own old database must
+ * be merged and kept aside.
  */
 
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { getLockDir, getProjectDbPath, getSurfaceCacheDir, getSurfaceOutputPath } from './config.js';
@@ -75,10 +76,12 @@ describe('cli - one memory per repository', () => {
     expect(readdirSync(join(worktree, '.memory')).some((f) => f.startsWith('cortex.db.merged-'))).toBe(true);
     expect(existsSync(join(session, '.memory'))).toBe(false);
 
-    // Surface: beside the session, holding both checkouts' memories.
-    const surface = readFileSync(getSurfaceOutputPath(session), 'utf8');
+    // Surface: at the top of the session's checkout, holding both checkouts' memories.
+    const surface = readFileSync(getSurfaceOutputPath(worktree), 'utf8');
     expect(surface).toContain('Decided in the main checkout');
     expect(surface).toContain('Decided on the audit branch worktree');
+    expect(existsSync(getSurfaceOutputPath(session))).toBe(false);
+    expect(existsSync(join(session, '.gitignore'))).toBe(false);
 
     // inspect names the project and where its memory lives.
     expect(cli('inspect', session).stdout).toContain(`Project: loom (repository) — memory at ${getProjectDbPath(main)}`);
@@ -114,11 +117,44 @@ describe('cli - one memory per repository', () => {
     expect(existsSync(join(worktree, '.memory'))).toBe(false);
     expect(existsSync(join(session, '.memory'))).toBe(false);
 
-    // Surface: beside the session only, holding what was just remembered.
-    const surface = readFileSync(getSurfaceOutputPath(session), 'utf8');
+    // Surface: at the worktree's top only (its branch, not main's), holding what was just remembered.
+    const surface = readFileSync(getSurfaceOutputPath(worktree), 'utf8');
+    expect(surface).toContain('**Branch:** audit');
     expect(surface).toContain('Remembered from the audit worktree engine directory');
     expect(surface).toContain('Decided in the main checkout');
     expect(existsSync(getSurfaceOutputPath(main))).toBe(false);
-    expect(existsSync(getSurfaceOutputPath(worktree))).toBe(false);
+    expect(existsSync(getSurfaceOutputPath(session))).toBe(false);
+    expect(existsSync(join(session, '.gitignore'))).toBe(false);
+    expect(readFileSync(join(worktree, '.gitignore'), 'utf8')).toContain('.claude/cortex-memory.local.md');
+  }, 120_000);
+
+  it('a session in a subdirectory of the main checkout reads and writes the checkout-top surface, never a stray one', () => {
+    const main = join(base, 'loom');
+    const session = join(main, 'engine', 'src');
+    mkdirSync(session, { recursive: true });
+    initRepo(main);
+    seed(main, 'from-main', 'Decided in the main checkout');
+    // A surface an older version wrote beside the session: left alone, never read again.
+    mkdirSync(join(session, '.claude'));
+    writeFileSync(getSurfaceOutputPath(session), 'stale surface from an older version\n');
+    const recall = () =>
+      runCli(['prompt-recall'], {
+        input: JSON.stringify({ prompt: 'what was decided in the main checkout', cwd: session }),
+      });
+    // Control: with no surface shown yet, recall does bring the memory up.
+    expect(recall().stdout).toContain('Decided in the main checkout');
+
+    const loaded = cli('load-surface', session);
+    expect(loaded.status, loaded.stderr).toBe(0);
+
+    expect(readFileSync(getSurfaceOutputPath(main), 'utf8')).toContain('Decided in the main checkout');
+    expect(readFileSync(getSurfaceOutputPath(session), 'utf8')).toBe('stale surface from an older version\n');
+    expect(existsSync(join(session, '.gitignore'))).toBe(false);
+    expect(readFileSync(join(main, '.gitignore'), 'utf8')).toContain('.claude/cortex-memory.local.md');
+
+    // Prompt recall treats what the checkout-top surface shows as already in context.
+    const recalled = recall();
+    expect(recalled.status, recalled.stderr).toBe(0);
+    expect(recalled.stdout).not.toContain('Decided in the main checkout');
   }, 120_000);
 });

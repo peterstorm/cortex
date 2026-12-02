@@ -30,7 +30,7 @@ Claude Code reads `.claude/cortex-memory.local.md` as context, giving it "memory
 
 ### Session Start
 
-A `SessionStart` hook loads a cached "surface" — a compact markdown summary of the most relevant memories. The cache is keyed by `sha256(branch:cwd)` and valid for 24 hours. If stale or missing, it regenerates from the database — but only for projects that already have a project database, or a stray one waiting to be merged (the hook never creates databases in untouched projects). In Pi, this cache refresh is detached so startup and `/new` do not wait on the engine CLI; an existing surface remains readable until the atomic refresh completes. Additionally, a `UserPromptSubmit` hook (`show-surface.sh`) prints the surface file on every prompt, first reloading it for the checked-out branch if a `git switch` since it was written left it naming another one (Pi's extension does the same before each agent start, through the same engine function, `commands/show-surface.ts`), and a second `UserPromptSubmit` hook (`prompt-recall.sh`) runs recall against your prompt — semantic-first (cosine floor 0.50, within a 0.15 band of the best hit, memories already in the surface excluded before ranking), supplemented by strict keyword AND matches. Broad keyword OR search only runs as the degraded path when the embedder is unavailable, and every degradation is logged with its cause, by the engine itself so Pi runs are covered too, to `${CORTEX_LOG_DIR:-~/.local/state/cortex}/prompt-recall.log` — an empty log means every prompt took the semantic path.
+A `SessionStart` hook loads a cached "surface" — a compact markdown summary of the most relevant memories — and prints it into context. The surface file lives at the top of the session's checkout (`<checkout>/.claude/cortex-memory.local.md`: the worktree the session runs in, so a session in a subdirectory shares it; a standalone workspace's own root; the session directory outside git). The cache is keyed by `sha256(branch:checkout)` and valid for 24 hours. If stale or missing, it regenerates from the database — but only for projects that already have a project database, or a stray one waiting to be merged (the hook never creates databases in untouched projects). The hook's stdout is the surface and nothing else; the CLI's own output goes to a per-process log kept only on failure. Both harnesses keep injected context in the conversation, so the surface is shown once, not per prompt: at session start, and again whenever `SessionStart` fires (resume, `/clear`, after compaction). A `UserPromptSubmit` hook (`show-surface.sh`) prints it mid-session only when a `git switch` changed it: it reloads a surface that names another branch, and prints the result if the text changed. In Pi the cache refresh is detached so startup and `/new` do not wait on the engine CLI (an existing surface remains readable until the atomic refresh completes), and the extension injects the surface before an agent start only when its text differs from what it last injected — on the first turn, after a change, and after a new session, a compaction or a move in the session tree — through the same engine function, `commands/show-surface.ts`. A second `UserPromptSubmit` hook (`prompt-recall.sh`) runs recall against your prompt — semantic-first (cosine floor 0.50, within a 0.15 band of the best hit, memories already in the surface excluded before ranking), supplemented by strict keyword AND matches. Broad keyword OR search only runs as the degraded path when the embedder is unavailable, and every degradation is logged with its cause, by the engine itself so Pi runs are covered too, to `${CORTEX_LOG_DIR:-~/.local/state/cortex}/prompt-recall.log` — an empty log means every prompt took the semantic path.
 
 ### During a Session
 
@@ -198,7 +198,7 @@ During extraction, candidates the LLM classifies as scope `"global"` are routed 
 
 **A project is a repository, not a directory.** A session started anywhere inside a git repository uses one project database, in the repository's main worktree. That includes a subdirectory or a linked worktree on another branch.
 - **Branches never split memory.** Each memory records the branch it was learned on, and the surface ranks the current branch's memories a little higher.
-- **What stays per session directory:** the surface file `.claude/cortex-memory.local.md`, the branch, and the surface cache key. The cache itself, locks and status files live with the project's memory.
+- **What stays per checkout:** the surface file `.claude/cortex-memory.local.md` at the top of the worktree the session runs in (each worktree is on its own branch), the branch, and the surface cache key. A session in a subdirectory shares its checkout's surface; a standalone workspace keeps its own at its root. The cache itself, locks and status files live with the project's memory. Surface files an older version wrote beside a subdirectory are left on disk (they may hold your own notes) and no longer read or written.
 - **The project's name is its repository's.** A worktree named `loom-security-audit` is project `loom`.
 - **A bare repository's worktrees each keep their own memory.** There is no main checkout to hold it.
 - **Outside git, the directory is the project**, as it was before.
@@ -307,7 +307,7 @@ The surface is the markdown file Claude reads at session start. Generation:
 5. High-value memories overflow into unused budget from under-populated categories
 6. Target ~1500 tokens, hard max 2000 (including ~200 tokens of markdown overhead)
 7. Wrap in `<!-- CORTEX_MEMORY_START/END -->` markers
-8. Cache keyed by `sha256(branch:cwd)`
+8. Cache keyed by `sha256(branch:checkout)`, the checkout being the surface directory
 
 ## Memory Graph
 
@@ -554,7 +554,7 @@ Extraction, AI pruning, and `semantic-edges` prefer a **direct OpenAI-compatible
     telemetry.json              # Lifecycle and AI-prune cadence state
     eval/                       # Eval set and runs (see Evaluation)
   .claude/
-    cortex-memory.local.md      # Surface file Claude reads
+    cortex-memory.local.md      # Surface file (at each checkout top; see "What stays per checkout")
 
 ~/.local/share/cortex/          # ($XDG_DATA_HOME/cortex when set)
   global.db                     # Global SQLite database, shared by every harness
@@ -568,8 +568,8 @@ Extraction, AI pruning, and `semantic-edges` prefer a **direct OpenAI-compatible
         hooks.json              # Hook registrations
         scripts/
           extract-and-generate.sh   # SessionEnd hook
-          load-surface.sh           # SessionStart hook
-          show-surface.sh           # UserPromptSubmit hook (prints the surface, for the current branch)
+          load-surface.sh           # SessionStart hook (refreshes the surface and prints it)
+          show-surface.sh           # UserPromptSubmit hook (prints the surface only after a branch switch changed it)
           prompt-recall.sh          # UserPromptSubmit hook (semantic-first recall)
       engine/src/               # TypeScript source
       commands/                 # Skill markdown files

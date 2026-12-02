@@ -16,6 +16,9 @@
  *   its own: a bot's workspace inside a repository must not mix its
  *   conversations into the memory of the people developing that repository.
  *
+ * Memory is per repository; the surface is per checkout (see surfaceDir):
+ * each worktree is on a branch of its own, and the surface is ranked for it.
+ *
  * Pure functional core — no I/O. The shell gathers the git worktree list and
  * which candidate directories hold a marker, then calls locateProject.
  */
@@ -33,8 +36,20 @@ export type RepositoryProbe =
 export type ProjectScope = 'directory' | 'repository' | 'standalone';
 
 export type ProjectLocation = Readonly<{
-  /** Where the session runs: its surface file and its branch. */
+  /** Where the session runs: its branch. */
   cwd: string;
+  /**
+   * Where the session's surface file lives (`<surfaceDir>/.claude/`): `cwd`
+   * itself or one of its ancestors, never a sibling.
+   *
+   * - **directory** — `cwd`.
+   * - **repository** — the top of the checkout holding `cwd`: the worktree a
+   *   session runs in, not the main one, since each worktree has a branch of
+   *   its own. A session in a subdirectory shares its checkout's surface.
+   * - **standalone** — the standalone root: a bot's workspace inside a
+   *   repository is another project, with a surface of its own.
+   */
+  surfaceDir: string;
   /** Where the project's memory lives: `<root>/.memory/`. */
   root: string;
   /** The project's name: the root directory's name. */
@@ -141,30 +156,36 @@ export function locateProject(
   probe: RepositoryProbe,
   standalone: ReadonlySet<string>,
 ): ProjectLocation {
-  const at = (root: string, scope: ProjectScope, strays: readonly string[]): ProjectLocation => ({
+  const at = (
+    root: string,
+    surfaceDir: string,
+    scope: ProjectScope,
+    strays: readonly string[],
+  ): ProjectLocation => ({
     cwd,
+    surfaceDir,
     root,
     name: basename(root) || 'unknown',
     scope,
     strays: unique(strays).filter((dir) => dir !== root),
   });
 
-  if (probe.kind === 'not-a-repository') return at(cwd, 'directory', []);
+  if (probe.kind === 'not-a-repository') return at(cwd, cwd, 'directory', []);
 
   const [main] = probe.worktrees;
   const { checkout, upward } = sessionInCheckout(cwd, probe.worktrees);
 
   const marked = upward.findIndex((dir) => standalone.has(dir));
-  if (marked !== -1) return at(upward[marked], 'standalone', upward.slice(0, marked));
+  if (marked !== -1) return at(upward[marked], upward[marked], 'standalone', upward.slice(0, marked));
 
   // A bare repository has no main checkout to hold memory, so each of its
   // worktrees keeps its own.
-  if (main.bare) return at(checkout, 'repository', upward);
+  if (main.bare) return at(checkout, checkout, 'repository', upward);
 
   const otherWorktrees = probe.worktrees
     .filter((w) => !w.bare && w.path !== main.path && !standalone.has(w.path))
     .map((w) => w.path);
-  return at(main.path, 'repository', [...upward, ...otherWorktrees]);
+  return at(main.path, checkout, 'repository', [...upward, ...otherWorktrees]);
 }
 
 function unique(items: readonly string[]): readonly string[] {

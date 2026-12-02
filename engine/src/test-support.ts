@@ -11,7 +11,7 @@
  * Consumers: cli.test, cli-exit.test, cli-project.e2e.test,
  * show-surface.e2e.test, commands/eval.e2e.test (CLI_PATH only: it must spawn
  * asynchronously while its stub server answers), commands/show-surface.test,
- * infra/project-db.test.
+ * infra/project-db.test, infra/project-locator.test.
  */
 
 import { execFileSync, spawnSync, type SpawnSyncReturns } from 'node:child_process';

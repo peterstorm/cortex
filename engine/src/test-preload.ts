@@ -30,7 +30,7 @@ import { afterAll, setDefaultTimeout } from 'bun:test';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { PROBE_TIMEOUT_MS } from './infra/project-db.js';
+import { PROBE_TIMEOUT_MS } from './infra/project-locator.js';
 
 setDefaultTimeout(PROBE_TIMEOUT_MS * 3);
 

@@ -26,6 +26,8 @@ engine/src/
 │   ├── db.ts           SQLite CRUD, schema, FTS5, embedding serialization
 │   ├── filesystem.ts   PID locking, surface write, gitignore management
 │   ├── git-context.ts  Branch, commits, changed files via execSync
+│   ├── project-locator.ts  Where a session's project memory and surface live (git + markers; no SQLite, Pi loads it under Node)
+│   ├── project-db.ts   Merging stray project databases into the project's
 │   ├── claude-llm.ts   Headless LLM CLI client (claude -p / pi -p): extraction + edge classification
 │   └── local-embed.ts  The only embedder: potion-retrieval-32M via transformers.js (512-dim Float32)
 │
@@ -45,11 +47,11 @@ engine/src/
 │   ├── index-code.ts   Prose-code memory pairing
 │   ├── traverse.ts     BFS graph walk from memory ID
 │   ├── inspect.ts      Telemetry collection + formatting
-│   ├── show-surface.ts The surface a prompt is shown, reloaded on a branch switch
+│   ├── show-surface.ts The session's surface, reloaded on a branch switch, and whether that changed it
 │   └── backfill.ts     Batch embedding queue processing
 │
 ├── cli.ts          ← Entry point. Thin dispatcher: subcommand → handler.
-├── show-surface-hook.ts ← Per-prompt entry for show-surface.sh (kept off cli.ts's import graph)
+├── show-surface-hook.ts ← Entry for the surface hooks, start|prompt (kept off cli.ts's import graph)
 ├── project-session.ts ← Shell. Locates the project a cwd belongs to, opens
 │                     its database and the global one, runs one command,
 │                     always closes both; a throw becomes "<Command> failed".
@@ -127,15 +129,17 @@ Kept in sync via `AFTER INSERT/UPDATE/DELETE` triggers on `memories`.
 ### Session Start (< 5s budget)
 
 ```
-SessionStart hook
+SessionStart hook (startup, resume, /clear, compaction)
   → load-surface.sh
-    → bun cli.ts load-surface <cwd>
-      → computeCacheKey(sha256(branch:cwd))
+    → bun cli.ts load-surface <cwd>        (all output to a per-process log)
+      → resolve the surface directory (checkout top, standalone root, or cwd)
+      → computeCacheKey(sha256(branch:surfaceDir))
       → check .memory/surface-cache/{key}.json
-      → if valid & < 24h: write cached surface to .claude/cortex-memory.local.md
+      → if valid & < 24h: write cached surface to <surfaceDir>/.claude/cortex-memory.local.md
       → if miss or stale (>24h): runGenerate() (full pipeline, see below)
         — only if .memory/cortex.db already exists; never creates DBs
           in projects that don't use cortex
+    → bun show-surface-hook.ts start <cwd>  (stdout: the surface, nothing else)
 ```
 
 ### Session End (detached worker)
@@ -477,7 +481,7 @@ Batch embedding processing. Fetches active memories with no usable vector (none,
 
 ### show-surface (hook entry, not a subcommand)
 
-`bun show-surface-hook.ts <cwd>`, run by the `UserPromptSubmit` hook on every prompt: prints the surface beside `<cwd>`. When the surface's `**Branch:**` header is not the header the renderer would write for the checked-out branch (`surfaceIsForBranch`), it first runs `cli.ts load-surface <cwd>`. The comparison is between renderings because the renderer escapes and trims branch names (`<`, a leading `#`, CORTEX markers, more than 200 characters); comparing against the raw name reloaded such a branch on every prompt. The pi extension calls the same `showSurface` before each agent start, with its own CLI runner as the reload. It is a separate entry rather than a `cli.ts` subcommand so that the per-prompt process does not load the whole engine (about 40 ms per start against 105 ms).
+`bun show-surface-hook.ts start|prompt [cwd]`: the surface hooks' entry. It reads the session directory from the hook's JSON on stdin (`cwd`), else the argument, else its own directory, and shows that session's surface: `<surfaceDir>/.claude/cortex-memory.local.md`, at the top of the session's checkout. Both harnesses keep injected context in the conversation, so it is not printed per prompt. `start` (run by `load-surface.sh` at `SessionStart`) prints it; `prompt` (run by `show-surface.sh` at `UserPromptSubmit`) prints it only when a branch reload just changed its text, and nothing otherwise — a failed or no-op reload is no change. `show-surface.sh` skips bun altogether when no surface file exists in the session directory or any directory above it up to the checkout top, which is where the surface always is. When the surface's `**Branch:**` header is not the header the renderer would write for the checked-out branch (`surfaceIsForBranch`), it first runs `cli.ts load-surface <cwd>`. The comparison is between renderings because the renderer escapes and trims branch names (`<`, a leading `#`, CORTEX markers, more than 200 characters); comparing against the raw name reloaded such a branch on every prompt. The pi extension calls the same `showSurface` before each agent start, with its own CLI runner as the reload, and injects the surface only when its text differs from what it last injected (`pi/surface-injection.ts`; forgotten on `session_start`, `session_compact` and `session_tree`). It is a separate entry rather than a `cli.ts` subcommand so that the per-prompt process does not load the whole engine (about 40 ms per start against 105 ms).
 
 ### load-surface
 
@@ -496,7 +500,7 @@ SessionStart fast path. Checks cache and serves if fresh (<24h); on cache miss o
 |---|---|---|
 | Project DB | `<repository root>/.memory/cortex.db` (main worktree; the directory itself outside git; `.memory/standalone` opts a directory out) | Yes |
 | Global DB | `${XDG_DATA_HOME:-~/.local/share}/cortex/global.db` (shared by every harness; `CORTEX_GLOBAL_DB` overrides) | N/A |
-| Surface | `<session directory>/.claude/cortex-memory.local.md` (beside the session, which may be a worktree or a subdirectory of the repository) | Yes |
+| Surface | `<surface directory>/.claude/cortex-memory.local.md`: the top of the session's checkout (the worktree it runs in, also for a session in a subdirectory), a standalone workspace's root, or the session directory outside git. Surfaces an older version wrote beside a subdirectory are left on disk and no longer read | Yes |
 | Cache | `<repository root>/.memory/surface-cache/{hash}.json` | Yes |
 | Locks | `<repository root>/.memory/locks/` (`surface.lock`, and `merge.lock` while stray databases are merged) | Yes |
 | Generation status | `<repository root>/.memory/cortex-status.json` — written by `generate` after each surface build: `last_generation`, `branch`, `memory_count`, `selected_count`, `duration_ms` | Yes |
@@ -505,7 +509,7 @@ SessionStart fast path. Checks cache and serves if fresh (<24h); on cache miss o
 | Pipeline logs | `/tmp/cortex-{extract,backfill,maintenance}.<pid>.log` per session end, `/tmp/cortex-load-surface.<pid>.log` for a failed session start; removed after 7 days | N/A |
 | Pi detached log | `<session directory>/.memory/logs/pi-detached.log` — every detached Pi child, one dated header per run; rotated to `.log.1` past 5 MiB | Yes |
 
-`.gitignore` patterns auto-added by `ensureGitignored()`: `.memory/`, `.claude/cortex-memory.local.md`, `.pi/cortex-memory.local.md`.
+`.gitignore` patterns auto-added by `ensureGitignored()`, in the project root and the surface directory (never a subdirectory the session merely runs in): `.memory/`, `.claude/cortex-memory.local.md`, `.pi/cortex-memory.local.md`.
 
 ## Environment
 

@@ -478,3 +478,72 @@ describe('Cortex Pi extension diagnostics and surface contract', () => {
     expect(result.message).toBeUndefined();
   });
 });
+
+describe('Cortex Pi extension: the surface is injected once, again only when the session lost or outgrew it', () => {
+  // Pi stores the returned message in the session and resends it every turn:
+  // a surface injected per turn piled up one copy per turn.
+  function projectWithSurface(text: string): string {
+    const cwd = tempProject();
+    mkdirSync(join(cwd, '.claude'), { recursive: true });
+    writeSurface(cwd, text);
+    return cwd;
+  }
+
+  function writeSurface(cwd: string, text: string): void {
+    writeFileSync(join(cwd, '.claude', 'cortex-memory.local.md'), text);
+  }
+
+  async function agentStart(handlers: ReturnType<typeof registerHandlers>, cwd: string, prompt = '') {
+    const result = (await handlers.get('before_agent_start')?.({ systemPrompt: 'base', prompt }, { cwd })) as {
+      systemPrompt: string;
+      message?: { content: string };
+    };
+    return result.message?.content;
+  }
+
+  it('injects the surface on the first turn and not on a second, unchanged one', async () => {
+    const cwd = projectWithSurface('the surface\n');
+    const handlers = registerHandlers(fakeCli().runner);
+
+    expect(await agentStart(handlers, cwd)).toBe('the surface');
+    expect(await agentStart(handlers, cwd)).toBeUndefined();
+  });
+
+  it('still injects prompt recall on a turn that skips the surface', async () => {
+    const cwd = projectWithSurface('the surface');
+    const cli = fakeCli();
+    const handlers = registerHandlers(cli.runner);
+    await agentStart(handlers, cwd);
+
+    cli.answerWith({ ok: true, output: 'recalled for this prompt' });
+
+    expect(await agentStart(handlers, cwd, 'which slot')).toBe('recalled for this prompt');
+  });
+
+  it('injects the surface again once the file changed', async () => {
+    const cwd = projectWithSurface('the surface');
+    const handlers = registerHandlers(fakeCli().runner);
+    await agentStart(handlers, cwd);
+
+    writeSurface(cwd, 'the regenerated surface');
+
+    expect(await agentStart(handlers, cwd)).toBe('the regenerated surface');
+    expect(await agentStart(handlers, cwd)).toBeUndefined();
+  });
+
+  it.each([
+    ['session_compact', { type: 'session_compact', reason: 'threshold', willRetry: false, fromExtension: false }],
+    ['session_start', { type: 'session_start', reason: 'new' }],
+    ['session_tree', { type: 'session_tree', newLeafId: 'a', oldLeafId: 'b' }],
+  ])('injects the unchanged surface again after %s', async (event, payload) => {
+    const cwd = projectWithSurface('the surface');
+    const handlers = registerHandlers(fakeCli().runner);
+    await agentStart(handlers, cwd);
+    expect(await agentStart(handlers, cwd)).toBeUndefined();
+
+    await handlers.get(event)?.(payload, sessionContext(cwd));
+
+    expect(await agentStart(handlers, cwd)).toBe('the surface');
+    expect(await agentStart(handlers, cwd)).toBeUndefined();
+  });
+});
