@@ -5,6 +5,7 @@
 
 import { describe, it, expect, beforeEach, afterAll, vi } from 'vitest';
 import { Database } from 'bun:sqlite';
+import { createHash } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as nodePath from 'node:path';
@@ -371,6 +372,14 @@ describe('deduplicateCandidates', () => {
   const BGE_POLICY = dedupPolicyFor(cosineCalibrationFor('Xenova/bge-small-en-v1.5'));
   const POTION_POLICY = dedupPolicyFor(cosineCalibrationFor('minishlab/potion-retrieval-32M'));
 
+  /** A 512-d unit vector whose cosine to vecAt(1) is `cosine`. */
+  function vecAt(cosine: number): Float32Array {
+    const v = new Float32Array(512);
+    v[0] = cosine;
+    v[1] = Math.sqrt(1 - cosine * cosine);
+    return v;
+  }
+
   function makeMemory(overrides: Partial<Memory>): Memory {
     return createMemory({
       id: 'test-id',
@@ -591,13 +600,6 @@ describe('deduplicateCandidates', () => {
       expect(skipped).toBe(1);
     });
 
-    function vecAt(cosine: number): Float32Array {
-      const v = new Float32Array(512);
-      v[0] = cosine;
-      v[1] = Math.sqrt(1 - cosine * cosine);
-      return v;
-    }
-
     it('skips a second candidate restating one that merged into an existing memory (cosine path)', () => {
       // BGE bands: merge [0.75, 0.85), intra-batch 0.75. A at cos 0.80 to X merges;
       // B at cos 0.70 to X would be kept, but sits at cos ~0.99 to A.
@@ -631,13 +633,80 @@ describe('deduplicateCandidates', () => {
     });
   });
 
+  describe('the other database (skip-only)', () => {
+    const heldThere = () => [makeMemory({
+      id: 'held-elsewhere', summary: 'alpha bravo charlie', content: 'alpha bravo charlie', local_embedding: vecAt(1),
+    })];
+    const oneCandidate = [makeCandidate({ summary: 'delta echo foxtrot', content: 'delta echo foxtrot' })];
+
+    it('skips a candidate the other database already holds at the skip floor, compared with its other-database embedding', () => {
+      // Own-prefix vector says "new" (cos 0.5); embedded as the other database
+      // would store it, it is a copy (cos 0.95).
+      const { kept, skipped, heldElsewhere, reused } = deduplicateCandidates(
+        oneCandidate, [], new Map([[0, vecAt(0.5)]]), POTION_POLICY,
+        { memories: heldThere(), candidateEmbeddings: new Map([[0, vecAt(0.95)]]) }
+      );
+      expect(kept).toEqual([]);
+      expect(heldElsewhere).toBe(1);
+      expect(skipped).toBe(0);
+      // The copy lives in another database: nothing to replay edges against.
+      expect(reused).toEqual([]);
+    });
+
+    it('keeps a candidate the other database holds only below the skip floor', () => {
+      const { kept, heldElsewhere } = deduplicateCandidates(
+        oneCandidate, [], new Map(), POTION_POLICY,
+        { memories: heldThere(), candidateEmbeddings: new Map([[0, vecAt(0.9)]]) }
+      );
+      expect(kept).toEqual(oneCandidate);
+      expect(heldElsewhere).toBe(0);
+    });
+
+    it('never merges across databases: a Jaccard merge-band match there is kept here', () => {
+      const other = [makeMemory({
+        id: 'held-elsewhere',
+        summary: 'Use functional core imperative shell pattern for commands',
+        content: 'Use functional core imperative shell pattern to separate pure logic from IO in all commands',
+      })];
+      const candidate = [makeCandidate({
+        summary: 'Functional core imperative shell pattern for commands',
+        content: 'Apply functional core imperative shell pattern to separate pure logic from IO in all services',
+      })];
+      const { kept, merges, heldElsewhere } = deduplicateCandidates(
+        candidate, [], new Map(), POTION_POLICY, { memories: other, candidateEmbeddings: new Map() }
+      );
+      expect(kept).toEqual(candidate);
+      expect(merges).toEqual([]);
+      expect(heldElsewhere).toBe(0);
+    });
+
+    it('a copy found in this database wins: it is reused for retry replay, not counted as held elsewhere', () => {
+      const here = [makeMemory({ id: 'here', summary: 'alpha', content: 'alpha', local_embedding: vecAt(1) })];
+      const { skipped, heldElsewhere, reused } = deduplicateCandidates(
+        oneCandidate, here, new Map([[0, vecAt(0.95)]]), POTION_POLICY,
+        { memories: heldThere(), candidateEmbeddings: new Map([[0, vecAt(0.95)]]) }
+      );
+      expect(skipped).toBe(1);
+      expect(heldElsewhere).toBe(0);
+      expect(reused.map((m) => m.id)).toEqual(['here']);
+    });
+
+    it('a later candidate restating one held elsewhere is skipped as an intra-batch duplicate', () => {
+      const pair = [
+        makeCandidate({ summary: 'delta', content: 'delta' }),
+        makeCandidate({ summary: 'echo', content: 'echo' }),
+      ];
+      const { kept, skipped, heldElsewhere } = deduplicateCandidates(
+        pair, [], new Map([[0, vecAt(0.5)], [1, vecAt(0.51)]]), POTION_POLICY,
+        { memories: heldThere(), candidateEmbeddings: new Map([[0, vecAt(0.95)], [1, vecAt(0.6)]]) }
+      );
+      expect(kept).toEqual([]);
+      expect(heldElsewhere).toBe(1);
+      expect(skipped).toBe(1);
+    });
+  });
+
   describe('per-model calibration', () => {
-    function vecAt(cosine: number): Float32Array {
-      const v = new Float32Array(512);
-      v[0] = cosine;
-      v[1] = Math.sqrt(1 - cosine * cosine);
-      return v;
-    }
     const existingAtZero = () => [makeMemory({
       id: 'existing-x',
       summary: 'alpha bravo charlie',
@@ -1209,6 +1278,91 @@ describe('executeExtract (mocked LLM)', () => {
     } finally {
       db.close();
     }
+  });
+
+  describe('a fact the other database already holds is not stored again (skip-only)', () => {
+    /** Deterministic fake embedder: identical text, identical vector; any other text, an unrelated one. */
+    const hashEmbed = async (text: string): Promise<Float32Array> => {
+      const digest = createHash('sha256').update(text).digest();
+      return Float32Array.from({ length: 512 }, (_, i) => digest[i % 32] - 127.5);
+    };
+    const stored = (id: string, summary: string, scope: 'project' | 'global', embeddingText: string) =>
+      hashEmbed(embeddingText).then((vector) => createMemory({
+        id, content: `${summary} (stored wording)`, summary, memory_type: 'decision', scope,
+        confidence: 0.9, priority: 5, source_type: 'extraction', source_session: 'older', source_context: '{}',
+        local_embedding: vector,
+      }));
+    const response = (summary: string, scope: 'project' | 'global') => JSON.stringify({
+      memories: [{ content: `${summary} (new wording)`, summary, memory_type: 'decision', scope, confidence: 0.9, priority: 5, tags: [] }],
+      entities: [],
+    });
+
+    beforeEach(() => {
+      mockEnsureModelLoaded.mockResolvedValue(true);
+      mockEmbedLocal.mockImplementation(hashEmbed);
+    });
+
+    it('a project-scoped candidate the global database holds is skipped, not inserted into the project database', async () => {
+      const summary = 'Prefer small pull requests over large ones';
+      const { cwd, transcriptPath } = makeTestProject('{"role":"user","content":"small PRs"}\n');
+      const projectDb = openDatabase(':memory:');
+      const globalDb = openDatabase(':memory:');
+      insertMemory(globalDb, await stored('global-fact', summary, 'global', `[decision] [project:global] ${summary}`));
+      mockExtractMemories.mockResolvedValue(response(summary, 'project'));
+
+      try {
+        const result = await executeExtract({ session_id: 's-held-global', transcript_path: transcriptPath, cwd }, projectDb, globalDb);
+        expect(result).toMatchObject({ kind: 'succeeded', extracted_count: 0, dedup_skipped: 1 });
+        expect(getActiveMemories(projectDb)).toEqual([]);
+        expect(getActiveMemories(globalDb).map((m) => m.id)).toEqual(['global-fact']);
+      } finally {
+        projectDb.close();
+        globalDb.close();
+      }
+    });
+
+    it('one fact a batch files under both scopes is stored once, in the project database', async () => {
+      const summary = 'Run the linter before every commit';
+      const { cwd, transcriptPath } = makeTestProject('{"role":"user","content":"lint"}\n');
+      const projectDb = openDatabase(':memory:');
+      const globalDb = openDatabase(':memory:');
+      mockExtractMemories.mockResolvedValue(JSON.stringify({
+        memories: (['project', 'global'] as const).map((scope) => ({
+          content: `${summary} (${scope} wording)`, summary, memory_type: 'decision', scope, confidence: 0.9, priority: 5, tags: [],
+        })),
+        entities: [],
+      }));
+
+      try {
+        const result = await executeExtract({ session_id: 's-both-scopes', transcript_path: transcriptPath, cwd }, projectDb, globalDb);
+        expect(result).toMatchObject({ kind: 'succeeded', extracted_count: 1, dedup_skipped: 1 });
+        expect(getActiveMemories(projectDb).map((m) => m.summary)).toEqual([summary]);
+        expect(getActiveMemories(globalDb)).toEqual([]);
+      } finally {
+        projectDb.close();
+        globalDb.close();
+      }
+    });
+
+    it('a global-scoped candidate the project database holds is skipped, not inserted into the global database', async () => {
+      const summary = 'The deploy script lives in scripts/deploy.sh';
+      const { cwd, transcriptPath } = makeTestProject('{"role":"user","content":"deploy"}\n');
+      const projectName = locateProject(cwd, { kind: 'not-a-repository' }, new Set()).name;
+      const projectDb = openDatabase(':memory:');
+      const globalDb = openDatabase(':memory:');
+      insertMemory(projectDb, await stored('project-fact', summary, 'project', `[decision] [project:${projectName}] ${summary}`));
+      mockExtractMemories.mockResolvedValue(response(summary, 'global'));
+
+      try {
+        const result = await executeExtract({ session_id: 's-held-project', transcript_path: transcriptPath, cwd }, projectDb, globalDb);
+        expect(result).toMatchObject({ kind: 'succeeded', extracted_count: 0, dedup_skipped: 1 });
+        expect(getActiveMemories(globalDb)).toEqual([]);
+        expect(getActiveMemories(projectDb).map((m) => m.id)).toEqual(['project-fact']);
+      } finally {
+        projectDb.close();
+        globalDb.close();
+      }
+    });
   });
 
   it('resets the cursor when the transcript shrank below the stored cursor', async () => {

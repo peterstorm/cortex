@@ -733,6 +733,73 @@ describe('Remember Command', () => {
       expect(second.error).toContain('near-duplicate');
     });
 
+    describe('a fact the other database already holds is refused (skip-only)', () => {
+      const hashEmbed = async (text: string): Promise<Float32Array> => {
+        const digest = createHash('sha256').update(text).digest();
+        return Float32Array.from(digest, (byte) => byte - 127.5);
+      };
+      const storeIn = async (db: Database, id: string, content: string, scope: 'project' | 'global') => {
+        const memory = createMemory({
+          id, content, summary: content, memory_type: 'context', scope, confidence: 0.9, priority: 5,
+          source_type: 'manual', source_session: 'older', source_context: '{}',
+        });
+        insertMemory(db, { ...memory, local_embedding: await hashEmbed(buildEmbeddingText(memory, 'test-project')) });
+      };
+      const remember = (argv: readonly string[]) =>
+        executeRemember(argv, sessionId, projectDb, globalDb, { embedFn: hashEmbed, projectName: 'test-project' });
+
+      it('refuses a project memory the global database holds, matched on its global-prefix embedding', async () => {
+        await storeIn(globalDb, 'global-fact', 'Prefer small pull requests over large ones', 'global');
+
+        const result = await remember(['Prefer small pull requests over large ones']);
+
+        expect(result).toEqual({
+          success: false,
+          error: 'already stored in the global database: "Prefer small pull requests over large ones"',
+        });
+        expect(projectDb.query('SELECT COUNT(*) AS n FROM memories').get()).toEqual({ n: 0 });
+      });
+
+      it('refuses a global memory the project database holds, matched on its project-prefix embedding', async () => {
+        await storeIn(projectDb, 'project-fact', 'The deploy script lives in scripts/deploy.sh', 'project');
+
+        const result = await remember(['The deploy script lives in scripts/deploy.sh', '--scope=global']);
+
+        expect(result).toEqual({
+          success: false,
+          error: 'already stored in the project database: "The deploy script lives in scripts/deploy.sh"',
+        });
+        expect(globalDb.query('SELECT COUNT(*) AS n FROM memories').get()).toEqual({ n: 0 });
+      });
+
+      it('stores a memory the other database holds only in the merge band: nothing merges across databases', async () => {
+        // Jaccard path (no embedder): 0.83 is past remember's 0.75 floor within
+        // one database, but below the 0.85 skip floor that applies across them.
+        const other = createMemory({
+          id: 'global-near', memory_type: 'context', scope: 'global', confidence: 0.9, priority: 5,
+          source_type: 'manual', source_session: 'older', source_context: '{}',
+          summary: 'Use functional core imperative shell pattern for commands',
+          content: 'Use functional core imperative shell pattern to separate pure logic from IO in all commands',
+        });
+        insertMemory(globalDb, other);
+
+        const result = await executeRemember(
+          ['Functional core imperative shell pattern for commands. Apply functional core imperative shell pattern to separate pure logic from IO in all services'],
+          sessionId, projectDb, globalDb
+        );
+
+        expect(result.success).toBe(true);
+      });
+
+      it('--replaces skips the check, as it skips the same-database one', async () => {
+        await storeIn(globalDb, 'global-fact', 'Prefer small pull requests over large ones', 'global');
+
+        const result = await remember(['Prefer small pull requests over large ones', '--replaces=pr-size']);
+
+        expect(result.success).toBe(true);
+      });
+    });
+
     it('still detects exact duplicates via Jaccard when embedFn throws', async () => {
       insertExistingWithEmbedding(new Float32Array([0.8, 0.1, 0.05, 0.05]));
 

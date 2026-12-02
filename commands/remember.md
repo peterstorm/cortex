@@ -40,7 +40,7 @@ bun ${CLAUDE_PLUGIN_ROOT}/engine/src/cli.ts generate <cwd>
 - `--tags=tag1,tag2` - Comma-separated tags
 - `--replaces=TAG` - This memory is the new version of whatever is stored under `TAG`. Every other active memory carrying `TAG` in the same database (project or global, following `--scope`) is marked superseded — pinned ones too — with a `supersedes` edge from the new memory. `TAG` is added to this memory's tags, so the next version finds it. If any replaced version was pinned this one is pinned too, at the highest priority among them. The near-duplicate check is skipped (the old version is a near-duplicate by design). `TAG` must be non-empty with no commas or whitespace
 
-A memory that restates a stored one is refused as a near-duplicate. To update a fact on purpose, use `--replaces` rather than rewording until it gets through.
+A memory that restates a stored one is refused as a near-duplicate. A memory the *other* database already holds is refused too (`already stored in the global database`, or `project` for a `--scope=global` memory), but only when it is a true copy, at the skip floor: nothing is ever merged across the two databases. So a project-specific restatement of a global fact that is close enough to be a copy is not stored in the project: the global copy is what every project sees. To update a fact on purpose, use `--replaces` rather than rewording until it gets through.
 
 ## Usage Examples
 
