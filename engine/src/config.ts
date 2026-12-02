@@ -523,18 +523,13 @@ export const MAX_EDGES_PER_MEMORY = 3;
 export const VACUUM_RETENTION_DAYS = 90;
 
 /**
- * Max FTS5 candidates to pre-filter before cosine ranking in semantic recall.
- * Limits the O(n) cosine scan to a manageable subset.
- */
-export const SEMANTIC_PRE_FILTER_LIMIT = 100;
-
-/**
  * Minimum cosine similarity score for semantic search results.
  * Results below this threshold are noise and filtered out before ranking.
  *
  * Measured 2026-12-02 on the bare query (buildQueryEmbeddingText in
- * commands/recall.ts), against copies of the cortex and loom databases plus
- * the global one, with 12 on-topic queries and 10 off-topic ones run in both:
+ * core/extraction.ts; SEMANTIC_COSINE_FLOOR below has why it is bare),
+ * against copies of the cortex and loom databases plus the global one, with
+ * 12 on-topic queries and 10 off-topic ones run in both:
  *
  *   query       top1          top5
  *   on-topic    0.316-0.736   0.263-0.589
@@ -550,6 +545,41 @@ export const SEMANTIC_PRE_FILTER_LIMIT = 100;
  * dropping weak on-topic hits. This bounds the noise; it does not remove it.
  */
 export const MIN_COSINE_SCORE = 0.35;
+
+/**
+ * Cosine floor for prompt injection (prompt recall), stricter than
+ * MIN_COSINE_SCORE: a hit injected on every turn costs context, a /recall hit
+ * was asked for.
+ *
+ * Measured 2026-12-02 on the bare prompt over 145 prompts a user really typed
+ * in the cortex and loom repositories, each ranked against a copy of its own
+ * project database plus the global one (641 and 3,291 memories). The best hit
+ * of 68 prompts was hand-graded:
+ *
+ *   floor   relevant kept   irrelevant injected
+ *   0.45    23 / 26         11 / 42
+ *   0.48    21 / 26          7 / 42
+ *   0.50    19 / 26          7 / 42
+ *
+ * 0.48 keeps two more relevant hits than 0.50 for no more noise; below it
+ * the noise climbs faster than the hits. Conversational turns ("yes go
+ * ahead", "you do it") score 0.20-0.44. Most of what still gets through is a
+ * stale status memory ("PR #170 status: CI green…") matching a request to
+ * merge: a memory-quality problem, not a floor one.
+ *
+ * Why the query is bare (buildQueryEmbeddingText): queries used to carry
+ * `[query] [project:name]` (FR-039), mirroring the prefix stored memories are
+ * embedded with (buildEmbeddingText). The model is static and averages its
+ * token vectors, so the shared prefix tokens added the same similarity to every
+ * memory of the project whatever the query said. On the same databases the
+ * prefix alone, with no query, scored 0.648 against a real memory; "summarize
+ * what you changed" scored 0.586 and was injected with three unrelated
+ * memories. The previous 0.50 floor was set on 34 memories with that prefix,
+ * and 39 of the 42 irrelevant prompts cleared it. With the bare query the
+ * graded prompts separate (AUC 0.897, against 0.738 with the prefix and 0.872
+ * keeping only `[query]`).
+ */
+export const SEMANTIC_COSINE_FLOOR = 0.48;
 
 /**
  * Weight for keyword overlap boost in fused ranking.

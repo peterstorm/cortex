@@ -390,7 +390,7 @@ The potion numbers come from 9,260 real memories, with pairs hand-graded per ban
 ### Semantic (default, always available)
 
 1. Embed the query locally, as typed (no metadata prefix: one shared with every memory lifted all scores by the same amount)
-2. Cosine similarity against stored embeddings in both databases (archived and superseded memories are excluded); hits under 0.35 are dropped
+2. Cosine similarity against every stored embedding in both databases, with no keyword pre-filter (archived and superseded memories are excluded); hits under 0.35 are dropped
 3. Merge results (project-scoped first); with `--branch`, the filter is applied before the result limit so branch matches aren't cut off
 4. Enrich with depth-2 graph traversal
 5. Update access count (boosts ranking, delays archival)

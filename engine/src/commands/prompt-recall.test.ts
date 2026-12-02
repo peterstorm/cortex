@@ -16,14 +16,13 @@ import {
   formatPromptRecall,
   isTagOnlyMatch,
   STOP_WORDS,
-  SEMANTIC_COSINE_FLOOR,
   SEMANTIC_RELATIVE_BAND,
   selectSemanticHits,
   mergePromptRecall,
   isInSurface,
   keywordHitStands,
 } from './prompt-recall.js';
-import { MIN_COSINE_SCORE, RECALL_MAX_BLOCK_BYTES } from '../config.js';
+import { MIN_COSINE_SCORE, RECALL_MAX_BLOCK_BYTES, SEMANTIC_COSINE_FLOOR } from '../config.js';
 
 /** The memories recallForPrompt injects, without the path that produced them. */
 const recalledMemories = async (...args: Parameters<typeof recallForPrompt>) =>
@@ -766,6 +765,46 @@ describe('recallForPrompt — semantic-first', () => {
 
     projectDb.close();
     globalDb.close();
+  });
+
+  test('a keyword AND hit whose vector is not from the current model stands, even at the same dimension', async () => {
+    // A vector from another model, or an untagged legacy one, is in another
+    // space: its cosine against the prompt means nothing, so it cannot refute
+    // the keyword match. The same vector tagged with the current model is
+    // dropped (previous test).
+    const { projectDb, globalDb } = setupTestDbs();
+    for (const id of ['foreign-model', 'untagged']) {
+      insertMemory(projectDb, createTestMemory({
+        id,
+        content: `fix the worktree layout (${id})`,
+        summary: `Worktree layout fix (${id})`,
+        local_embedding: vecWithScore(MIN_COSINE_SCORE - 0.05),
+      }));
+    }
+    projectDb.run(`UPDATE memories SET local_embedding_model = 'some/other-model' WHERE id = 'foreign-model'`);
+    projectDb.run(`UPDATE memories SET local_embedding_model = NULL WHERE id = 'untagged'`);
+    mockEmbedLocal.mockResolvedValue(queryVec());
+
+    const results = await recalledMemories(projectDb, globalDb, {
+      prompt: 'fix worktree',
+      surfaceContent: '',
+    });
+
+    expect(results.map(r => r.id).sort()).toEqual(['foreign-model', 'untagged']);
+
+    projectDb.close();
+    globalDb.close();
+  });
+
+  test('embeds the bare prompt, with no [query]/[project:] prefix', async () => {
+    // SEMANTIC_COSINE_FLOOR was calibrated on bare prompts; a prefix shared
+    // with every stored memory would lift every score past it.
+    mockEmbedLocal.mockResolvedValue(queryVec());
+
+    await recalledMemories(null, null, { prompt: '  fix worktree  ', surfaceContent: '' });
+
+    expect(mockEmbedLocal).toHaveBeenCalledOnce();
+    expect(mockEmbedLocal).toHaveBeenCalledWith('fix worktree');
   });
 
   test('respects limit', async () => {

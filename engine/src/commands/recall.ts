@@ -8,7 +8,6 @@ import type { SearchResult, Memory, Edge } from '../core/types.js';
 import { embedLocal } from '../infra/local-embed.js';
 import {
   getMemoriesWithEmbedding,
-  getMemoriesWithEmbeddingByIds,
   searchByKeywordAnd,
   searchByKeywordOr,
   getEdgesForMemory,
@@ -19,7 +18,8 @@ import {
 import { rankByFusedSimilarity, tokenize, extractUnigrams } from '../core/similarity.js';
 import { mergeResults } from '../core/ranking.js';
 import { distinctFacts } from '../core/restatement.js';
-import { ACTIVE_COSINE_CALIBRATION, MIN_COSINE_SCORE, SEMANTIC_PRE_FILTER_LIMIT } from '../config.js';
+import { buildQueryEmbeddingText } from '../core/extraction.js';
+import { ACTIVE_COSINE_CALIBRATION, MIN_COSINE_SCORE } from '../config.js';
 import { traverseGraph } from '../core/graph.js';
 
 /** Only the top N recall results get their access stats bumped (FR-037). */
@@ -44,27 +44,6 @@ export type RecallError =
   | { type: 'empty_query' }
   | { type: 'embedding_failed'; message: string }
   | { type: 'search_failed'; message: string };
-
-/**
- * The text a recall query is embedded as: the query itself, trimmed, with
- * nothing added. Shared by /recall and prompt recall so both rank in one space.
- *
- * Stored memories are embedded with a `[memory_type] [project:name]` prefix
- * (buildEmbeddingText), and queries used to carry a matching
- * `[query] [project:name]` one (FR-039). The model is static: it averages its
- * token vectors, so the shared prefix tokens added the same similarity to
- * every memory of the project whatever the query said. Measured 2026-12-02 on
- * copies of the cortex and loom databases: the prefix alone, with no query,
- * scored 0.648 against a real memory; "summarize what you changed" scored
- * 0.586 and was injected with three unrelated memories. Over 145 real prompts,
- * 39 of 42 hand-graded irrelevant ones cleared the 0.50 injection floor. With
- * the bare query the graded prompts separate (AUC 0.897, against 0.738 with
- * the prefix, and 0.872 keeping only `[query]`). The floors that read this
- * space are SEMANTIC_COSINE_FLOOR (prompt-recall.ts) and MIN_COSINE_SCORE.
- */
-export function buildQueryEmbeddingText(query: string): string {
-  return query.trim();
-}
 
 /**
  * Filter search results by branch
@@ -251,33 +230,13 @@ export async function executeRecall(
       // memories — a static model has no query/document asymmetry to respect.
       const queryEmbedding = await embedLocal(buildQueryEmbeddingText(query));
 
-      // Split query into tokens for OR search
-      const queryTokens = query.split(/\s+/).filter(t => t.length > 0);
-
-      // Pre-filter: get FTS5 candidate IDs, then fetch only those with embeddings
-      const projectFts = queryTokens.length > 0
-        ? searchByKeywordOr(projectDb, queryTokens, SEMANTIC_PRE_FILTER_LIMIT)
-        : [];
-      const globalFts = queryTokens.length > 0
-        ? searchByKeywordOr(globalDb, queryTokens, SEMANTIC_PRE_FILTER_LIMIT)
-        : [];
-
-      // If FTS returns candidates WITH embeddings, rank only those; otherwise
-      // fall back to a full scan. The empty-after-join check matters: FTS can
-      // return hits whose embeddings haven't been backfilled yet, and ranking
-      // an empty candidate set would silently return zero results.
-      const candidatesFor = (
-        db: Database,
-        ftsHits: readonly { id: string }[]
-      ): readonly { memory: Memory; embedding: Float64Array | Float32Array }[] => {
-        if (ftsHits.length > 0) {
-          const byIds = getMemoriesWithEmbeddingByIds(db, ftsHits.map(m => m.id));
-          if (byIds.length > 0) return byIds;
-        }
-        return getMemoriesWithEmbedding(db);
-      };
-      const projectCandidates = candidatesFor(projectDb, projectFts);
-      const globalCandidates = candidatesFor(globalDb, globalFts);
+      // Rank every embedded memory. A keyword pre-filter used to pick the
+      // candidates whenever it found any, so a memory that matched the query
+      // in meaning but shared none of its words was never scored once another
+      // shared one generic word with it. Prompt recall scans in full on every
+      // turn; a whole /recall over 3,174 embedded memories took 50-150 ms.
+      const projectCandidates = getMemoriesWithEmbedding(projectDb);
+      const globalCandidates = getMemoriesWithEmbedding(globalDb);
 
       const fusedQueryTokens = tokenize(query);
       const projectEmbedResults = rankByFusedSimilarity(projectCandidates, queryEmbedding, fusedQueryTokens, fetchLimit, MIN_COSINE_SCORE);

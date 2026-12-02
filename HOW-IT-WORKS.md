@@ -245,7 +245,7 @@ On top of decay, an AI prune pass has the LLM review active memories in batches 
 1. Embed the query with the local static model (`minishlab/potion-retrieval-32M`)
 2. The query is embedded as typed, with no prefix. A shared `[project:name]` prefix would add the same similarity to every memory of the project whatever the query said
 3. Memories are prefixed: `[memory_type] [project:name] <summary>`, where `name` is `global` for a global-scoped memory — the text depends only on the memory, so every path that embeds it (extraction, remember, backfill) writes the same vector
-4. Cosine similarity search against stored embeddings in both DBs (archived and superseded memories are excluded); hits under 0.35 are dropped
+4. Every embedded memory in both DBs is scored by cosine, with no keyword pre-filter: a paraphrase that shares no word with the query still ranks (archived and superseded memories are excluded); hits under 0.35 are dropped
 5. Results merged (project first), enriched with graph-traversed related memories
 
 ### Keyword (fallback, or `--keyword` flag)

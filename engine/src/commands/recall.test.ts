@@ -5,9 +5,7 @@
 
 
 import { Database } from 'bun:sqlite';
-import fc from 'fast-check';
 import {
-  buildQueryEmbeddingText,
   executeRecall,
   formatRecallResult,
   formatRecallError,
@@ -582,27 +580,6 @@ describe('access stats limited to top results (finding 13)', () => {
   });
 });
 
-describe('buildQueryEmbeddingText', () => {
-  test('adds nothing to the query: every token it embeds came from the user', () => {
-    fc.assert(
-      fc.property(fc.string(), (query) => {
-        const text = buildQueryEmbeddingText(query);
-        expect(query.includes(text)).toBe(true);
-        expect(text).toBe(text.trim());
-      })
-    );
-  });
-
-  test('is idempotent', () => {
-    fc.assert(
-      fc.property(fc.string(), (query) => {
-        const once = buildQueryEmbeddingText(query);
-        expect(buildQueryEmbeddingText(once)).toBe(once);
-      })
-    );
-  });
-});
-
 describe('distinct facts (restatements do not take result slots)', () => {
   // Query along axis 0; a memory's remainder on `axis`, so same-axis memories
   // restate each other and different-axis memories are distinct facts.
@@ -620,6 +597,31 @@ describe('distinct facts (restatements do not take result slots)', () => {
 
   afterEach(() => {
     spy.mockRestore();
+  });
+
+  test('REGRESSION: a memory that shares no word with the query is still ranked', async () => {
+    // The ranking used to see only the memories a keyword OR search returned,
+    // whenever that search found any: one sharing a generic word with the
+    // query shut out a paraphrase that matched it in meaning.
+    const { projectDb, globalDb } = setupTestDbs();
+    insertMemory(projectDb, createTestMemory({
+      id: 'paraphrase',
+      content: 'pgbouncer sits in front of postgres in production',
+      summary: 'pgbouncer in front of postgres',
+      local_embedding: vec(0.8, 1),
+    }));
+    insertMemory(projectDb, createTestMemory({
+      id: 'shares-a-word',
+      content: 'flaky connection to the CI runner',
+      summary: 'flaky CI connection',
+      local_embedding: vec(0.1, 2),
+    }));
+
+    const result = await executeRecall(projectDb, globalDb, { query: 'how is connection pooling set up' });
+
+    expect(result.success).toBe(true);
+    if (!result.success) return;
+    expect(result.result.results.map((r) => r.memory.id)).toEqual(['paraphrase']);
   });
 
   test('a restatement in either database gives its slot to the next distinct fact', async () => {
