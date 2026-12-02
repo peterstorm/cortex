@@ -563,6 +563,74 @@ describe('deduplicateCandidates', () => {
     });
   });
 
+  describe('intra-batch dedup covers every candidate the batch already accounted for (finding: merged candidates escaped it)', () => {
+    // Jaccard path (no vectors): policyAt(0.75, 0.85, 0.75).
+    const existing = () => [makeMemory({
+      id: 'existing-x',
+      summary: 'Use functional core imperative shell pattern for commands',
+      content: 'Use functional core imperative shell pattern to separate pure logic from IO in all commands',
+    })];
+    // Jaccard vs existing-x 0.83: the merge band.
+    const mergedIntoX = makeCandidate({
+      summary: 'Functional core imperative shell pattern for commands',
+      content: 'Apply functional core imperative shell pattern to separate pure logic from IO in all services',
+    });
+
+    it('skips a second candidate restating one that merged into an existing memory (Jaccard path)', () => {
+      // Jaccard 0.70 to existing-x (on its own it would be kept as new) but
+      // 0.84 to mergedIntoX, past the 0.75 intra-batch bar.
+      const restatesMerged = makeCandidate({
+        summary: 'Functional core imperative shell pattern for services',
+        content: 'Apply functional core imperative shell pattern to separate pure logic from IO in all services and workers',
+      });
+      const { kept, skipped, merges } = deduplicateCandidates(
+        [mergedIntoX, restatesMerged], existing(), new Map(), policyAt(0.75, 0.85, 0.75)
+      );
+      expect(merges.map((m) => m.candidate)).toEqual([mergedIntoX]);
+      expect(kept).toEqual([]);
+      expect(skipped).toBe(1);
+    });
+
+    function vecAt(cosine: number): Float32Array {
+      const v = new Float32Array(512);
+      v[0] = cosine;
+      v[1] = Math.sqrt(1 - cosine * cosine);
+      return v;
+    }
+
+    it('skips a second candidate restating one that merged into an existing memory (cosine path)', () => {
+      // BGE bands: merge [0.75, 0.85), intra-batch 0.75. A at cos 0.80 to X merges;
+      // B at cos 0.70 to X would be kept, but sits at cos ~0.99 to A.
+      const x = [makeMemory({ id: 'existing-x', summary: 'alpha', content: 'alpha', local_embedding: vecAt(1) })];
+      const pair = [
+        makeCandidate({ summary: 'bravo', content: 'bravo' }),
+        makeCandidate({ summary: 'charlie', content: 'charlie' }),
+      ];
+      const { kept, skipped, merges } = deduplicateCandidates(
+        pair, x, new Map([[0, vecAt(0.8)], [1, vecAt(0.7)]]), BGE_POLICY
+      );
+      expect(merges.map((m) => m.candidate)).toEqual([pair[0]]);
+      expect(kept).toEqual([]);
+      expect(skipped).toBe(1);
+    });
+
+    it('skips a second candidate restating one that was itself skipped as a copy of an existing memory', () => {
+      // Potion: A at cos 0.93 to X is skipped; B at cos 0.90 to X would be kept,
+      // but sits at cos ~0.999 to A — it restates content X already holds.
+      const x = [makeMemory({ id: 'existing-x', summary: 'alpha', content: 'alpha', local_embedding: vecAt(1) })];
+      const pair = [
+        makeCandidate({ summary: 'bravo', content: 'bravo' }),
+        makeCandidate({ summary: 'charlie', content: 'charlie' }),
+      ];
+      const { kept, skipped, reused } = deduplicateCandidates(
+        pair, x, new Map([[0, vecAt(0.93)], [1, vecAt(0.9)]]), POTION_POLICY
+      );
+      expect(kept).toEqual([]);
+      expect(skipped).toBe(2);
+      expect(reused.map((m) => m.id)).toEqual(['existing-x']);
+    });
+  });
+
   describe('per-model calibration', () => {
     function vecAt(cosine: number): Float32Array {
       const v = new Float32Array(512);
@@ -689,6 +757,20 @@ describe('applyDedupMerges', () => {
     expect(result.merged).toBe(1);
     expect(result.fallbackInserted).toHaveLength(0);
     expect(getMemory(db, 'active-target')!.content).toContain('candidate content');
+    db.close();
+  });
+
+  it('keeps the target embedded: a merge leaves its summary, and so its vector, unchanged', () => {
+    const db = openDatabase(':memory:');
+    const vector = new Float32Array([0.6, 0.8, 0, 0]);
+    insertMemory(db, makeMemory({ id: 'embedded-target', local_embedding: vector }));
+
+    applyDedupMerges(db, [{ candidate, existingMemoryId: 'embedded-target' }], () => null, 'sess', gitContext);
+
+    const merged = getMemory(db, 'embedded-target')!;
+    expect(merged.content).toBe(`target content\n---\n${candidate.content}`);
+    expect(merged.summary).toBe('target summary');
+    expect(merged.local_embedding).toEqual(vector);
     db.close();
   });
 

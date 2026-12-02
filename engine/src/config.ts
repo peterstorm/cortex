@@ -265,8 +265,9 @@ export const LOCAL_EMBEDDING_DIMENSIONS = 512;
  *
  * Extraction merges an existing-memory match from 0.75 up to 0.85 and skips it
  * as a true duplicate from 0.85; remember refuses a match from 0.75; an
- * extraction candidate at or above 0.75 against an already-kept candidate of
- * the same batch is skipped whatever its existing-memory outcome, which is what
+ * extraction candidate at or above 0.75 against an earlier candidate of the
+ * same batch that was kept, merged or skipped as a copy is skipped whatever
+ * its existing-memory outcome, which is what
  * stops near-identical content landing twice inside one session (see
  * deduplicateCandidates). These numbers were first tuned on BGE cosine (where
  * same-domain memories about different aspects score 0.6-0.75) and have been
@@ -342,6 +343,39 @@ const BGE_SMALL_EN_V1_5: CosineCalibration = {
  *   graded rate falls (0.70-0.80 needed a shared rare tag), so it stops here.
  * - no edge bands: the relates_to bands were never measured on this model, so
  *   edges keep the Jaccard bands.
+ *
+ * ACROSS memory_types — measured 2026-12-02 on copies of the cortex (524
+ * active non-code memories with a current-model vector) and loom (3,057)
+ * project databases; the global copy held 117 such memories and no pair at
+ * or above 0.70. The type is part of the embedded text, so the same fact
+ * filed under two types scores lower than under one:
+ *
+ * - One summary embedded under its own type and under each other type (200
+ *   cortex memories x 6 types): min 0.845, p10 0.904, p50 0.949, p90 0.970.
+ *   A restatement pays that ~0.05 on top of its rewording.
+ * - Every cross-type pair at or above 0.80 was hand-graded (127 pairs, a
+ *   census, not a sample), and 40 drawn at random from the 185 at 0.75-0.80:
+ *
+ *     cosine       same fact
+ *     >= 0.90      11/11
+ *     0.88-0.90    12/12
+ *     0.86-0.88    15/15
+ *     0.84-0.86    19/21  misses: one session's event against the general
+ *                         rule; a design against a later clarification of it
+ *     0.80-0.84    65/68  misses: two related rules on one subject, a broader
+ *                         plan against one of its steps
+ *     0.75-0.80    33/40  misses: instance vs rule, two rules on one subject
+ *
+ *   Cross-type copies are common where they exist: one session's extraction
+ *   filed "Pi session ingestion is detached so shutdown does not block" as
+ *   progress, decision, architecture and pattern.
+ *
+ * What follows from it:
+ * - restatement (dedupe) supersedes across types from 0.86: 38/38 graded
+ *   pairs above it were one fact; 0.84-0.86 already held two that were not.
+ * - distinct recall hides across types from 0.80, the same-type bar: 65/68 at
+ *   0.80-0.84, better than the 13/15 the same-type bar was set on. Below it
+ *   the rate falls to 33/40, so it stops here.
  */
 const POTION_RETRIEVAL_32M: CosineCalibration = {
   dedup: {
@@ -350,8 +384,8 @@ const POTION_RETRIEVAL_32M: CosineCalibration = {
   },
   consolidationCandidate: 0.85,
   edgeBands: null,
-  restatement: 0.9,
-  distinctRecall: 0.8,
+  restatement: { sameType: 0.9, crossType: 0.86 },
+  distinctRecall: { sameType: 0.8, crossType: 0.8 },
 };
 
 /**

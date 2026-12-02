@@ -24,6 +24,7 @@ import { searchByKeywordOr, searchByKeywordAnd, getMemoriesWithEmbedding } from 
 import { embedLocal } from '../infra/local-embed.js';
 import { rankBySimilarity, STOP_WORDS, extractUnigrams } from '../core/similarity.js';
 import { distinctFacts } from '../core/restatement.js';
+import type { SameFactCosine } from '../core/calibration.js';
 import { buildQueryEmbeddingText } from './recall.js';
 import { sanitizeSurfaceText } from '../core/surface.js';
 import { admitAll, type MemoryAdmission } from '../core/admission.js';
@@ -142,7 +143,7 @@ export function mergePromptRecall(
   semantic: readonly Memory[],
   keyword: readonly Memory[],
   limit: number,
-  distinctThreshold: number | null = null,
+  distinctThreshold: SameFactCosine | null = null,
 ): readonly Memory[] {
   const seen = new Set<string>();
   const merged = [...semantic, ...keyword].filter((mem) => {

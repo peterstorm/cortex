@@ -35,7 +35,7 @@ export type DuplicateBands =
 export type DedupThresholds = Readonly<{
   /** A new memory against an existing one (extraction and remember). */
   existing: DuplicateBands;
-  /** A candidate against an already-kept candidate of the same extraction batch: skipped at or above. */
+  /** A candidate against an earlier candidate of the same extraction batch (kept, merged or skipped as a copy): skipped at or above. */
   intraBatch: number;
 }>;
 
@@ -47,6 +47,22 @@ export type CosineEdgeBands = Readonly<{
   relateFrom: number;
   suggestFrom: number;
   consolidateFrom: number;
+}>;
+
+/**
+ * The cosine at or above which two memories state the same fact, by whether
+ * they share a memory_type.
+ *
+ * The type is part of the embedded text (`[memory_type] [project:…] summary`),
+ * so one fact filed under two types scores lower than the same fact filed
+ * twice under one type; a single bar would either miss every cross-type copy
+ * or read same-type pairs too loosely.
+ */
+export type SameFactCosine = Readonly<{
+  /** Both memories have the same memory_type. */
+  sameType: number;
+  /** The memories have different memory_types. */
+  crossType: number;
 }>;
 
 /**
@@ -62,9 +78,9 @@ export type CosineCalibration = Readonly<{
   /** relates_to edge bands; null = edges are classified on Jaccard. */
   edgeBands: CosineEdgeBands | null;
   /** dedupe: an older memory at or above this cosine to a newer one restates it; null = dedupe is off. */
-  restatement: number | null;
+  restatement: SameFactCosine | null;
   /** recall: a hit at or above this cosine to a better-ranked one is the same fact; null = every hit is shown. */
-  distinctRecall: number | null;
+  distinctRecall: SameFactCosine | null;
 }>;
 
 /**

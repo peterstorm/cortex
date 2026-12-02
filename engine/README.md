@@ -162,7 +162,10 @@ SessionEnd hook (JSON stdin: {session_id, transcript_path, cwd})
            d. Route candidates by scope: global-scoped → global DB,
               everything else → project DB
            e. deduplicateCandidates() [pure] → skip / merge into an existing
-              memory / keep; insert the kept ones
+              memory / keep; insert the kept ones. A later candidate
+              restating an earlier one the batch kept, merged or skipped
+              as a copy is skipped. A merge appends content only: the
+              summary, and so the stored vector, is unchanged
            f. computeSimilarityAndCreateEdges():
               - hybrid similarity (local cosine if both embedded, else Jaccard)
               - classify with per-space bands (Jaccard: 0.1/0.4/0.5,
@@ -329,12 +332,13 @@ type DuplicateBands =
   | { kind: 'skip-only'; skipFrom }              // no merge band can exist
   | { kind: 'merge-then-skip'; mergeFrom; skipFrom };
 type DedupThresholds = { existing: DuplicateBands; intraBatch: number };
+type SameFactCosine = { sameType: number; crossType: number }; // by whether two memories share a memory_type
 type CosineCalibration = {
   dedup: DedupThresholds;
   consolidationCandidate: number;
-  edgeBands: CosineEdgeBands | null;   // null: edges stay on Jaccard
-  restatement: number | null;          // null: dedupe disabled
-  distinctRecall: number | null;       // null: distinct recall is a no-op
+  edgeBands: CosineEdgeBands | null;      // null: edges stay on Jaccard
+  restatement: SameFactCosine | null;     // null: dedupe disabled
+  distinctRecall: SameFactCosine | null;  // null: distinct recall is a no-op
 };
 cosineCalibrationFor(model): CosineCalibration | null   // null: uncalibrated → Jaccard everywhere
 ```
@@ -348,15 +352,16 @@ cosineCalibrationFor(model): CosineCalibration | null   // null: uncalibrated �
 | `remember` refusal (`duplicateFloor`) | 0.75 | 0.92 | 0.75 |
 | `consolidate` candidates | 0.5 | 0.85 | 0.8 |
 | edge bands | Jaccard bands | none | 0.6 / 0.75 / 0.82 |
-| `dedupe` restatement | — | 0.90 | — |
-| distinct recall | — | 0.80 | — |
+| `dedupe` restatement (same type / across types) | — | 0.90 / 0.86 | — |
+| distinct recall (same type / across types) | — | 0.80 / 0.80 | — |
 
-The measurement behind each record (corpus, graded pairs per band, failure modes) is the comment above it in `config.ts`.
+The measurement behind each record (corpus, graded pairs per band, failure modes) is the comment above it in `config.ts`. Restatement and distinct recall carry two bars because the memory_type is part of the embedded text: one summary embedded under two types scores a median 0.949 against itself, so a cross-type copy of a fact runs about 0.05 lower than a same-type one.
 
 ### Distinct facts and restatements (`core/restatement.ts`)
 
-- `distinctFacts(ranked, memoryOf, threshold)` — order-preserving: drops an item when an already-KEPT item of the same `memory_type` is at or above `threshold` cosine. Items without a current-model vector are kept; a null threshold returns the list unchanged. `recall` applies it to the merged project + global list before `limit` (over-fetching `limit × 5` while it is on); prompt-recall applies it to the semantic hits before their slot cut and to the merged semantic + strict-keyword list before its limit.
-- `planRestatements(memories, threshold)` — the `dedupe` plan, as data: per type, newest first (ties by id), each memory joins its most similar newer leader at or above `threshold` or becomes a leader. No chaining; pinned memories and merge products (`isMergeProduct`: content holds the extraction merge separator) lead but are never superseded; `code` and unembedded memories are left out. Planning over the survivors yields nothing (idempotent), and the plan does not depend on input order.
+- `distinctFacts(ranked, memoryOf, bars)` — order-preserving: drops an item when an already-KEPT item is at or above the bar for the pair (`bars.sameType` for one `memory_type`, `bars.crossType` for two). Items without a current-model vector are kept; null bars return the list unchanged. `recall` applies it to the merged project + global list before `limit` (over-fetching `limit × 5` while it is on); prompt-recall applies it to the semantic hits before their slot cut and to the merged semantic + strict-keyword list before its limit.
+- `planRestatements(memories, bars)` — the `dedupe` plan, as data: newest first (ties by id), each memory joins the newer leader it clears the pair's bar by the most (margin over `sameType` or `crossType`, since a cross-type cosine runs lower) or becomes a leader. No chaining; pinned memories lead but are never superseded; `code` and unembedded memories are left out. Planning over the survivors yields nothing (idempotent), and the plan does not depend on input order.
+- `absorb(kept, copy)` — what the kept memory takes over from a copy it supersedes: the copy's missing tags, the higher priority, and every segment an extraction merge appended to the copy (after its first `MERGED_CONTENT_SEPARATOR`) that the kept content lacks. So a merge product can be superseded without losing what its merges added; the kept summary, and so its vector, is untouched. Idempotent.
 
 ### Cosine Similarity (at search time)
 
@@ -449,7 +454,7 @@ Two modes, project DB only.
 
 ### dedupe
 
-Restatement cleanup. Args: `<cwd> [--dry-run]`. For the project and the global database separately (one transaction each) it plans with `planRestatements` at the active calibration's `restatement` cosine and supersedes each older memory by the newer one it restates (`supersedeMemory`); the kept memory takes over the copy's tags and the higher priority (`absorb`). `--dry-run` prints every pair (`cos`, kept and superseded id + summary) and writes nothing. A pair whose members are no longer both active when the transaction runs is skipped. Idempotent: a second run supersedes 0. Invalidates the surface cache when it superseded anything. With no restatement calibration it prints `Dedupe disabled: <model> has no restatement calibration` and touches nothing. Runs in every `maintenance` pass.
+Restatement cleanup. Args: `<cwd> [--dry-run]`. For the project and the global database separately (one transaction each) it plans with `planRestatements` at the active calibration's `restatement` bars and supersedes each older memory by the newer one it restates (`supersedeMemory`); the kept memory takes over the copy's tags, the higher priority and the content the copy's extraction merges appended (`absorb`). `--dry-run` prints every pair (`cos`, kept and superseded id + summary) and writes nothing. A pair whose members are no longer both active when the transaction runs is skipped. Idempotent: a second run supersedes 0. Invalidates the surface cache when it superseded anything. With no restatement calibration it prints `Dedupe disabled: <model> has no restatement calibration` and touches nothing. Runs in every `maintenance` pass.
 
 ### lifecycle
 

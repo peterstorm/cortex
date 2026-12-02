@@ -489,7 +489,7 @@ describe('mergePromptRecall', () => {
 
   test('with a distinct threshold, a keyword hit restating a semantic hit gives its slot to the next fact', () => {
     const at = (id: string, axis: number) => createTestMemory({ id, local_embedding: vecWithScore(0.7, axis) });
-    const merged = mergePromptRecall([at('s1', 1)], [at('k-restates-s1', 1), mem('k-unembedded'), at('k2', 2)], 3, 0.85);
+    const merged = mergePromptRecall([at('s1', 1)], [at('k-restates-s1', 1), mem('k-unembedded'), at('k2', 2)], 3, { sameType: 0.85, crossType: 0.8 });
     expect(merged.map(m => m.id)).toEqual(['s1', 'k-unembedded', 'k2']);
   });
 
@@ -739,8 +739,11 @@ describe('recallForPrompt — semantic-first', () => {
     seed('fact', 0.8, 1);
     seed('fact-reworded', 0.79, 1);
     seed('fact-reworded-again', 0.78, 1);
-    seed('same-direction-other-type', 0.77, 1, 'gotcha');
+    // The same fact filed under another type is a restatement too: it clears
+    // the cross-type bar.
+    seed('fact-filed-as-gotcha', 0.77, 1, 'gotcha');
     seed('other-fact', 0.75, 2);
+    seed('third-fact', 0.74, 3, 'gotcha');
     mockEmbedLocal.mockResolvedValue(queryVec());
 
     const results = await recalledMemories(projectDb, globalDb, {
@@ -748,7 +751,7 @@ describe('recallForPrompt — semantic-first', () => {
       surfaceContent: '',
     });
 
-    expect(results.map(r => r.id)).toEqual(['fact', 'same-direction-other-type', 'other-fact']);
+    expect(results.map(r => r.id)).toEqual(['fact', 'other-fact', 'third-fact']);
 
     projectDb.close();
     globalDb.close();
