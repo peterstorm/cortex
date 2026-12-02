@@ -435,7 +435,7 @@ type MemoryRow = {
  *
  * One corrupt cell must not abort every read that maps rows: the corrupt-row
  * precedent in this file is warn-with-row-identity and continue (see the
- * local_embedding guard in collectMemoriesWithEmbeddings). The row itself is
+ * local_embedding guard in getMemoriesWithEmbedding). The row itself is
  * still readable, so its list field falls back to none.
  *
  * Both corruption shapes warn, which is the whole point of sharing this: a
@@ -929,8 +929,9 @@ export function getArchivedMemories(db: Database): readonly Memory[] {
  * plausible-looking scores rather than an error — the failure mode is "semantic
  * search got a bit worse", which is invisible.
  *
- * Both read paths (all-rows and by-IDs) build their predicate here so the
- * guarantee cannot hold on one and silently lapse on the other.
+ * Recall's candidate read (getMemoriesWithEmbedding) and the embedding queue
+ * (getActiveMemoriesNeedingEmbedding, its exact complement) both build from
+ * this one predicate, so what recall skips is exactly what backfill re-embeds.
  */
 function embeddingPredicate(): {
   readonly sql: string;
@@ -981,6 +982,10 @@ export function getActiveMemoriesNeedingEmbedding(
  * Fetch all active memories that carry a usable embedding.
  * I/O only — returns raw candidates for pure ranking in core/similarity.ts.
  *
+ * A row whose local_embedding passes the SQL predicate but does not
+ * deserialize to a vector is skipped with a diagnostic (#9) instead of
+ * crashing the read.
+ *
  * @param db - Database instance
  * @returns Readonly array of {memory, embedding} pairs
  */
@@ -993,19 +998,6 @@ export function getMemoriesWithEmbedding(
   );
 
   const rows = stmt.all(...pred.params) as MemoryRow[];
-
-  return collectMemoriesWithEmbeddings(rows);
-}
-
-/**
- * Shared row loop for the two embedding read paths: map each row, skip rows
- * whose local_embedding cannot deserialize (with the #9 diagnostic), keep the
- * rest. Both paths must apply the same skip policy — a row skipped in one
- * path and returned in the other would rank differently by query shape.
- */
-function collectMemoriesWithEmbeddings(
-  rows: readonly MemoryRow[]
-): { memory: Memory; embedding: Float32Array }[] {
   const results: { memory: Memory; embedding: Float32Array }[] = [];
 
   for (const row of rows) {
@@ -1119,28 +1111,6 @@ function buildFts5Query(tokens: readonly string[], joiner: ' ' | ' OR '): string
     .filter(t => t.length > 0)
     .map(t => '"' + t.replace(/"/g, '""') + '"')
     .join(joiner);
-}
-
-/**
- * Fetch memories with embeddings filtered to a set of IDs.
- * Used by semantic pre-filter: FTS5 narrows candidates, then cosine ranks the subset.
- * I/O: Reads from database
- */
-export function getMemoriesWithEmbeddingByIds(
-  db: Database,
-  ids: readonly string[]
-): readonly { memory: Memory; embedding: Float32Array }[] {
-  if (ids.length === 0) return [];
-
-  const placeholders = ids.map(() => '?').join(',');
-  const pred = embeddingPredicate();
-  const stmt = db.prepare(`
-    SELECT * FROM memories WHERE id IN (${placeholders}) AND ${pred.sql} AND status = 'active'
-  `);
-
-  const rows = stmt.all(...ids, ...pred.params) as MemoryRow[];
-
-  return collectMemoriesWithEmbeddings(rows);
 }
 
 /**

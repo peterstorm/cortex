@@ -523,12 +523,6 @@ export const MAX_EDGES_PER_MEMORY = 3;
 export const VACUUM_RETENTION_DAYS = 90;
 
 /**
- * Max FTS5 candidates to pre-filter before cosine ranking in semantic recall.
- * Limits the O(n) cosine scan to a manageable subset.
- */
-export const SEMANTIC_PRE_FILTER_LIMIT = 100;
-
-/**
  * Minimum cosine similarity score for semantic search results.
  * Results below this threshold are noise and filtered out before ranking.
  *

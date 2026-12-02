@@ -622,6 +622,31 @@ describe('distinct facts (restatements do not take result slots)', () => {
     spy.mockRestore();
   });
 
+  test('REGRESSION: a memory that shares no word with the query is still ranked', async () => {
+    // The ranking used to see only the memories a keyword OR search returned,
+    // whenever that search found any: one sharing a generic word with the
+    // query shut out a paraphrase that matched it in meaning.
+    const { projectDb, globalDb } = setupTestDbs();
+    insertMemory(projectDb, createTestMemory({
+      id: 'paraphrase',
+      content: 'pgbouncer sits in front of postgres in production',
+      summary: 'pgbouncer in front of postgres',
+      local_embedding: vec(0.8, 1),
+    }));
+    insertMemory(projectDb, createTestMemory({
+      id: 'shares-a-word',
+      content: 'flaky connection to the CI runner',
+      summary: 'flaky CI connection',
+      local_embedding: vec(0.1, 2),
+    }));
+
+    const result = await executeRecall(projectDb, globalDb, { query: 'how is connection pooling set up' });
+
+    expect(result.success).toBe(true);
+    if (!result.success) return;
+    expect(result.result.results.map((r) => r.memory.id)).toEqual(['paraphrase']);
+  });
+
   test('a restatement in either database gives its slot to the next distinct fact', async () => {
     const { projectDb, globalDb } = setupTestDbs();
     const seed = (db: Database, id: string, score: number, axis: number, scope: 'project' | 'global' = 'project') =>
