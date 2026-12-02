@@ -930,8 +930,11 @@ export function getArchivedMemories(db: Database): readonly Memory[] {
  * search got a bit worse", which is invisible.
  *
  * Recall's candidate read (getMemoriesWithEmbedding) and the embedding queue
- * (getActiveMemoriesNeedingEmbedding, its exact complement) both build from
- * this one predicate, so what recall skips is exactly what backfill re-embeds.
+ * (getActiveMemoriesNeedingEmbedding, which negates it and excludes `code`
+ * memories) both build from this one predicate, so a row with a missing or
+ * stale-model vector is both skipped by recall and queued for backfill. Not
+ * every row recall skips is queued: a vector that passes the predicate but
+ * does not deserialize is skipped with a warning and never re-embedded.
  */
 function embeddingPredicate(): {
   readonly sql: string;
@@ -948,11 +951,11 @@ function embeddingPredicate(): {
  * model other than the current one (e.g. legacy vectors stored with a NULL
  * model from before local_embedding_model existed).
  *
- * This is the exact complement of `embeddingPredicate()` — whatever recall
- * skips is what backfill must (re)embed. Keying backfill on "vector is NULL"
- * instead strands stale-model rows forever: they hold a vector so backfill
- * skips them, and recall filters them out. `code` memories are unembedded by
- * design (FR-053) and excluded.
+ * This is the complement of `embeddingPredicate()` among active, non-`code`
+ * memories: a row recall skips for its vector is one backfill must (re)embed.
+ * Keying backfill on "vector is NULL" instead strands stale-model rows
+ * forever: they hold a vector so backfill skips them, and recall filters them
+ * out. `code` memories are unembedded by design (FR-053) and excluded.
  *
  * The one definition of the embedding queue: `backfill` embeds what this
  * returns, and `inspect` reports its length as `embedding_queue_size`.

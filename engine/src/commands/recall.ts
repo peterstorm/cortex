@@ -18,6 +18,7 @@ import {
 import { rankByFusedSimilarity, tokenize, extractUnigrams } from '../core/similarity.js';
 import { mergeResults } from '../core/ranking.js';
 import { distinctFacts } from '../core/restatement.js';
+import { buildQueryEmbeddingText } from '../core/extraction.js';
 import { ACTIVE_COSINE_CALIBRATION, MIN_COSINE_SCORE } from '../config.js';
 import { traverseGraph } from '../core/graph.js';
 
@@ -43,27 +44,6 @@ export type RecallError =
   | { type: 'empty_query' }
   | { type: 'embedding_failed'; message: string }
   | { type: 'search_failed'; message: string };
-
-/**
- * The text a recall query is embedded as: the query itself, trimmed, with
- * nothing added. Shared by /recall and prompt recall so both rank in one space.
- *
- * Stored memories are embedded with a `[memory_type] [project:name]` prefix
- * (buildEmbeddingText), and queries used to carry a matching
- * `[query] [project:name]` one (FR-039). The model is static: it averages its
- * token vectors, so the shared prefix tokens added the same similarity to
- * every memory of the project whatever the query said. Measured 2026-12-02 on
- * copies of the cortex and loom databases: the prefix alone, with no query,
- * scored 0.648 against a real memory; "summarize what you changed" scored
- * 0.586 and was injected with three unrelated memories. Over 145 real prompts,
- * 39 of 42 hand-graded irrelevant ones cleared the 0.50 injection floor. With
- * the bare query the graded prompts separate (AUC 0.897, against 0.738 with
- * the prefix, and 0.872 keeping only `[query]`). The floors that read this
- * space are SEMANTIC_COSINE_FLOOR (prompt-recall.ts) and MIN_COSINE_SCORE.
- */
-export function buildQueryEmbeddingText(query: string): string {
-  return query.trim();
-}
 
 /**
  * Filter search results by branch

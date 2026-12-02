@@ -507,3 +507,17 @@ export function buildEmbeddingText(
   const prefix = memory.scope === 'global' ? 'global' : projectName;
   return `[${memory.memory_type}] [project:${prefix}] ${memory.summary}`;
 }
+
+/**
+ * The text a recall query is embedded as: the query itself, trimmed, with
+ * nothing added. Shared by /recall and prompt recall so both rank in one space.
+ *
+ * Unlike buildEmbeddingText it carries no `[type] [project:name]` prefix. The
+ * model is static: it averages its token vectors, so prefix tokens shared with
+ * every memory of the project lift every score whatever the query says. The
+ * measurement is on SEMANTIC_COSINE_FLOOR in config.ts, beside MIN_COSINE_SCORE:
+ * both floors were calibrated on bare queries.
+ */
+export function buildQueryEmbeddingText(query: string): string {
+  return query.trim();
+}

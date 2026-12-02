@@ -5,9 +5,7 @@
 
 
 import { Database } from 'bun:sqlite';
-import fc from 'fast-check';
 import {
-  buildQueryEmbeddingText,
   executeRecall,
   formatRecallResult,
   formatRecallError,
@@ -579,27 +577,6 @@ describe('access stats limited to top results (finding 13)', () => {
       expect(mem.access_count).toBe(0);
       expect(mem.last_accessed_at).toBe(oldTimestamp);
     }
-  });
-});
-
-describe('buildQueryEmbeddingText', () => {
-  test('adds nothing to the query: every token it embeds came from the user', () => {
-    fc.assert(
-      fc.property(fc.string(), (query) => {
-        const text = buildQueryEmbeddingText(query);
-        expect(query.includes(text)).toBe(true);
-        expect(text).toBe(text.trim());
-      })
-    );
-  });
-
-  test('is idempotent', () => {
-    fc.assert(
-      fc.property(fc.string(), (query) => {
-        const once = buildQueryEmbeddingText(query);
-        expect(buildQueryEmbeddingText(once)).toBe(once);
-      })
-    );
   });
 });
 

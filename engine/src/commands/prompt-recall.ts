@@ -6,11 +6,16 @@
  *
  * Ranking is semantic-first: embed the prompt, score every active memory in
  * both DBs by cosine, keep hits above a floor and within a band of the best
- * hit. Strict keyword AND matches (every prompt keyword present) supplement
- * it, unless their own embedding disagrees. Broad keyword OR search is NOT used on the healthy path — it matches on
- * any single generic word, ignores score, and injected unrelated memories.
- * OR survives only as the degraded path when embedding fails.
- * Results already in the static surface are deduplicated away before ranking.
+ * hit. Results already in the static surface are deduplicated away before
+ * ranking.
+ *
+ * Strict keyword AND matches (every prompt keyword present) supplement the
+ * semantic hits, unless their own embedding scores below MIN_COSINE_SCORE
+ * against the prompt.
+ *
+ * Broad keyword OR search is NOT used on the healthy path: it matches on any
+ * single generic word, ignores score, and injected unrelated memories. OR
+ * survives only as the degraded path when embedding fails.
  *
  * Design: Pure functions (extractUnigrams, extractKeywords, keywordHitStands,
  * selectSemanticHits, mergePromptRecall, formatPromptRecall) + sync I/O boundary
@@ -24,12 +29,13 @@ import { searchByKeywordOr, searchByKeywordAnd, getMemoriesWithEmbedding } from 
 import { embedLocal } from '../infra/local-embed.js';
 import { cosineSimilarity, rankBySimilarity, STOP_WORDS, extractUnigrams } from '../core/similarity.js';
 import { distinctFacts } from '../core/restatement.js';
-import { buildQueryEmbeddingText } from './recall.js';
+import { buildQueryEmbeddingText } from '../core/extraction.js';
 import { sanitizeSurfaceText } from '../core/surface.js';
 import { admitAll, type MemoryAdmission } from '../core/admission.js';
 import {
   ACTIVE_COSINE_CALIBRATION,
   MIN_COSINE_SCORE,
+  SEMANTIC_COSINE_FLOOR,
   RECALL_MAX_BLOCK_BYTES,
   SUMMARY_MAX_CHARS,
   UNTRUSTED_MEMORY_WARNING,
@@ -52,30 +58,6 @@ export const PROMPT_RECALL_LIMIT = 5;
 
 /** Minimum unigram count required to run the semantic path (below this a prompt is "ok do it"-grade noise) */
 export const SEMANTIC_MIN_UNIGRAMS = 2;
-
-/**
- * Cosine floor for prompt injection, stricter than MIN_COSINE_SCORE (0.35):
- * a hit injected on every turn costs context, a /recall hit was asked for.
- *
- * Measured 2026-12-02 on the bare prompt (buildQueryEmbeddingText) over 145
- * prompts a user really typed in the cortex and loom repositories, each
- * ranked against a copy of its own project database plus the global one
- * (641 and 3,291 memories). The best hit of 68 prompts was hand-graded:
- *
- *   floor   relevant kept   irrelevant injected
- *   0.45    23 / 26         11 / 42
- *   0.48    21 / 26          7 / 42
- *   0.50    19 / 26          7 / 42
- *
- * 0.48 keeps two more relevant hits than 0.50 for no more noise; below it
- * the noise climbs faster than the hits. Conversational turns ("yes go
- * ahead", "you do it") score 0.20-0.44. Most of what still gets through is a
- * stale status memory ("PR #170 status: CI green…") matching a request to
- * merge: a memory-quality problem, not a floor one. The previous 0.50 was set
- * on 34 memories with the `[query] [project:name]` prefix, which lifted every
- * score: 39 of the 42 irrelevant prompts cleared it.
- */
-export const SEMANTIC_COSINE_FLOOR = 0.48;
 
 /**
  * Keep only hits within this cosine distance of the best hit. A strong match
@@ -140,8 +122,11 @@ export function isInSurface(memory: Memory, surfaceContent: string): boolean {
  * prompts are made of words every status memory contains ("fix", "merge",
  * "worktree", "review"). The hit's own embedding settles it, and one scoring
  * below `floor` against the prompt is dropped. A hit with no embedding, or
- * one in another model's dimension, has nothing to judge it by and stands on
- * its keywords.
+ * one in another dimension, has nothing to judge it by and stands on its
+ * keywords. So does a hit whose stored vector came from another model or
+ * carries no model tag, even at the same dimension: the row parser
+ * (rowToMemory) fills `local_embedding` only from a vector tagged with the
+ * current model, so such a hit arrives here with none.
  */
 export function keywordHitStands(memory: Memory, queryEmbedding: Float32Array, floor: number): boolean {
   const embedding = memory.local_embedding;
@@ -368,7 +353,6 @@ export async function recallForPrompt(
   let semantic: readonly Memory[];
   let queryEmbedding: Float32Array;
   try {
-    // The bare prompt, as /recall embeds its query: see buildQueryEmbeddingText.
     queryEmbedding = await embedLocal(buildQueryEmbeddingText(options.prompt));
     const candidates = [
       ...(projectDb ? getMemoriesWithEmbedding(projectDb) : []),
