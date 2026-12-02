@@ -92,23 +92,17 @@ describe('recall command', () => {
     expect(localEmbed.embedLocal).toHaveBeenCalledTimes(1);
   });
 
-  test('prefixes query with project name for aligned search (FR-039)', async () => {
+  test('embeds the bare query, with no metadata prefix', async () => {
     const { projectDb, globalDb } = setupTestDbs();
 
     const mem = createTestMemory({ summary: 'Test memory' });
     insertMemory(projectDb, mem);
 
-    const options: RecallOptions = {
-      query: 'test query',
-      projectName: 'my-project',
-    };
+    await executeRecall(projectDb, globalDb, { query: '  test query  ' });
 
-    await executeRecall(projectDb, globalDb, options);
-
-    // the embedder should receive the prefixed query
-    expect(localEmbed.embedLocal).toHaveBeenCalledWith(
-      '[query] [project:my-project] test query'
-    );
+    // A prefix shared with every stored memory ([project:<name>]) scored any
+    // query, even an empty one, against every memory: see buildQueryEmbeddingText.
+    expect(localEmbed.embedLocal).toHaveBeenCalledWith('test query');
   });
 
   test('keyword search fallback when forced', async () => {
@@ -603,6 +597,31 @@ describe('distinct facts (restatements do not take result slots)', () => {
 
   afterEach(() => {
     spy.mockRestore();
+  });
+
+  test('REGRESSION: a memory that shares no word with the query is still ranked', async () => {
+    // The ranking used to see only the memories a keyword OR search returned,
+    // whenever that search found any: one sharing a generic word with the
+    // query shut out a paraphrase that matched it in meaning.
+    const { projectDb, globalDb } = setupTestDbs();
+    insertMemory(projectDb, createTestMemory({
+      id: 'paraphrase',
+      content: 'pgbouncer sits in front of postgres in production',
+      summary: 'pgbouncer in front of postgres',
+      local_embedding: vec(0.8, 1),
+    }));
+    insertMemory(projectDb, createTestMemory({
+      id: 'shares-a-word',
+      content: 'flaky connection to the CI runner',
+      summary: 'flaky CI connection',
+      local_embedding: vec(0.1, 2),
+    }));
+
+    const result = await executeRecall(projectDb, globalDb, { query: 'how is connection pooling set up' });
+
+    expect(result.success).toBe(true);
+    if (!result.success) return;
+    expect(result.result.results.map((r) => r.memory.id)).toEqual(['paraphrase']);
   });
 
   test('a restatement in either database gives its slot to the next distinct fact', async () => {

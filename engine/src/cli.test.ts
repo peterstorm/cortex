@@ -219,9 +219,6 @@ describe('cli - parseRecallArgs', () => {
       // Type system should enforce readonly, but verify returned object structure
       expect(result.options).toHaveProperty('query');
       expect(result.options).toHaveProperty('limit');
-      // The project name is the located repository's, added by the handler;
-      // the cwd argument alone cannot know it.
-      expect(result.options).not.toHaveProperty('projectName');
     }
   });
 });

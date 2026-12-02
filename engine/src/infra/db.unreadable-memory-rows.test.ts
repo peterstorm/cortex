@@ -23,7 +23,6 @@ import {
   getActiveMemoriesNeedingEmbedding,
   getActiveProseMemoriesByFilePath,
   getMemoriesWithEmbedding,
-  getMemoriesWithEmbeddingByIds,
   searchByKeyword,
   countActiveMemoryRows,
 } from './db.js';
@@ -114,7 +113,6 @@ describe('an unreadable memory row is skipped, named and left alone', () => {
     expect(getMemory(db, 'mem-ok')?.id).toBe('mem-ok');
     expect(getMemoriesByIds(db, ['mem-bad', 'mem-ok'], 'any').map((m) => m.id)).toEqual(['mem-ok']);
     expect(getMemoriesWithEmbedding(db).map((r) => r.memory.id)).toEqual(['mem-ok']);
-    expect(getMemoriesWithEmbeddingByIds(db, ['mem-bad', 'mem-ok']).map((r) => r.memory.id)).toEqual(['mem-ok']);
 
     expect(warn).toHaveBeenCalledWith(`[cortex:db] Skipping memory mem-bad: ${corruption.diagnostic}`);
     // Skipping is a read decision. The row is someone's data: it is reported,

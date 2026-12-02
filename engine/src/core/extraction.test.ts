@@ -10,6 +10,7 @@ import {
   buildExtractionPrompt,
   parseExtractionResponse,
   buildEmbeddingText,
+  buildQueryEmbeddingText,
   stripInjectedMemorySurface,
 } from "./extraction";
 import type { MemoryCandidate, GitContext, MemoryType } from "./types";
@@ -1033,6 +1034,27 @@ describe("buildEmbeddingText", () => {
         })
       );
     });
+  });
+});
+
+describe("buildQueryEmbeddingText", () => {
+  it("adds nothing to the query: every token it embeds came from the user", () => {
+    fc.assert(
+      fc.property(fc.string(), (query) => {
+        const text = buildQueryEmbeddingText(query);
+        expect(query.includes(text)).toBe(true);
+        expect(text).toBe(text.trim());
+      })
+    );
+  });
+
+  it("is idempotent", () => {
+    fc.assert(
+      fc.property(fc.string(), (query) => {
+        const once = buildQueryEmbeddingText(query);
+        expect(buildQueryEmbeddingText(once)).toBe(once);
+      })
+    );
   });
 });
 
