@@ -12,7 +12,7 @@ Strict **Functional Core / Imperative Shell** separation:
 engine/src/
 ├── core/           ← Pure functions. No I/O. 100% unit-testable without mocks.
 │   ├── types.ts        Factory functions + domain types with invariant validation
-│   ├── extraction.ts   Prompt building, response parsing, transcript truncation
+│   ├── extraction.ts   Prompt building, response parsing, transcript truncation, embedding text (memory and query)
 │   ├── similarity.ts   Jaccard, cosine, pre-filter classification
 │   ├── calibration.ts  Per-model cosine calibration types, dedup verdicts per space
 │   ├── restatement.ts  distinctFacts (recall) + planRestatements (dedupe)
@@ -402,12 +402,7 @@ Every absolute cosine cutoff comes from the active model's calibration (see [Per
 
 `buildEmbeddingText` takes `name` from the memory's scope: `global` for a global-scoped memory, the project's name otherwise. The text is therefore a function of the memory alone, and every embedding path stores the same vector for it.
 
-For queries:
-```
-[query] [project:name] user query text
-```
-
-Prefix alignment ensures type-aware and project-aware similarity.
+Queries (`/recall` and prompt recall, through `buildQueryEmbeddingText` in `core/extraction.ts`, beside `buildEmbeddingText`) are embedded as typed, trimmed, with no prefix. They used to carry `[query] [project:name]` to mirror the memory prefix. The model is static: it averages its token vectors, so tokens every memory of the project shares added the same similarity to all of them whatever the query said. The cutoffs that read this space (`MIN_COSINE_SCORE` 0.35 for `/recall`, `SEMANTIC_COSINE_FLOOR` 0.48 for prompt recall) were measured on bare queries; the measurements, including what the prefix did, are the comments above them in `config.ts`.
 
 ### Backfill
 

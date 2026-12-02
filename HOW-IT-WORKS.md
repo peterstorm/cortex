@@ -41,7 +41,7 @@ Claude Code loads this file as context. The surface targets ~1500 tokens (hard m
 
 ### 2. During Session
 
-**Every prompt** triggers two `UserPromptSubmit` hooks: one pipes the surface file into context (reloading it first when a `git switch` since it was written left it naming another branch; Pi does the same before each agent start), and one (`prompt-recall.sh`) runs recall against your prompt. It is semantic-first: the prompt is embedded, memories from both databases that are not already in the surface are ranked by cosine, and only hits at or above 0.50 and within 0.15 of the best are kept (max 3). Strict keyword AND matches (every prompt keyword present) supplement them. Broad keyword OR search is not used on the healthy path — it matched any single generic word and injected unrelated memories every turn — and survives only as the degraded path when the embedder fails.
+**Every prompt** triggers two `UserPromptSubmit` hooks: one pipes the surface file into context (reloading it first when a `git switch` since it was written left it naming another branch; Pi does the same before each agent start), and one (`prompt-recall.sh`) runs recall against your prompt. It is semantic-first: the prompt is embedded, memories from both databases that are not already in the surface are ranked by cosine, and only hits at or above 0.48 and within 0.15 of the best are kept (max 3). Strict keyword AND matches (every prompt keyword present) supplement them, unless their own embedding scores under 0.35 against the prompt: conversational prompts ("fix them all in a worktree") contain every keyword of many unrelated status memories. Broad keyword OR search is not used on the healthy path — it matched any single generic word and injected unrelated memories every turn — and survives only as the degraded path when the embedder fails.
 
 A degraded recall still injects a block, so from inside the session it looks like a healthy one that found worse memories, and it exits 0, so neither harness keeps its stderr (Claude Code drops a hook's stderr; Pi's extension pipes it and keeps it only on failure). The CLI therefore appends each of its own warnings — `prompt-recall fell back to keyword search: <why>`, a database that would not open, malformed hook input — timestamped, to `${CORTEX_LOG_DIR:-${XDG_STATE_HOME:-~/.local/state}/cortex}/prompt-recall.log` (`engine/src/infra/prompt-recall-log.ts`; past 1 MiB it moves to `prompt-recall.log.1`). A CLI that crashes cannot, so the Claude Code shim logs a non-zero exit's stderr there and Pi's extension logs a failed run there. A healthy recall writes nothing, so an empty or missing log means every prompt, under either harness, took the semantic path.
 
@@ -248,9 +248,9 @@ On top of decay, an AI prune pass has the LLM review active memories in batches 
 
 ### Semantic (default, always available)
 1. Embed the query with the local static model (`minishlab/potion-retrieval-32M`)
-2. Query is prefixed: `[query] [project:name] <your query>`
+2. The query is embedded as typed, with no prefix. A shared `[project:name]` prefix would add the same similarity to every memory of the project whatever the query said
 3. Memories are prefixed: `[memory_type] [project:name] <summary>`, where `name` is `global` for a global-scoped memory — the text depends only on the memory, so every path that embeds it (extraction, remember, backfill) writes the same vector
-4. Cosine similarity search against stored embeddings in both DBs (archived and superseded memories are excluded)
+4. Every embedded memory in both DBs is scored by cosine, with no keyword pre-filter: a paraphrase that shares no word with the query still ranks (archived and superseded memories are excluded); hits under 0.35 are dropped
 5. Results merged (project first), enriched with graph-traversed related memories
 
 ### Keyword (fallback, or `--keyword` flag)

@@ -357,8 +357,6 @@ export function parseRecallArgs(
     }
   }
 
-  // Construct immutable RecallOptions. The project name is added by the
-  // handler once the project is located: it is the repository's, not cwd's.
   const options: RecallOptions = {
     query,
     limit: limit ?? DEFAULT_SEARCH_LIMIT,
@@ -382,8 +380,8 @@ async function handleRecall(args: string[]): Promise<CommandResult> {
     };
   }
 
-  return withProjectSession(parsed.cwd, 'Recall', async ({ project, projectDb, globalDb }) => {
-    const result = await executeRecall(projectDb, globalDb, { ...parsed.options, projectName: project.name });
+  return withProjectSession(parsed.cwd, 'Recall', async ({ projectDb, globalDb }) => {
+    const result = await executeRecall(projectDb, globalDb, parsed.options);
     return {
       kind: 'succeeded',
       output: formatRecallResult(result),
@@ -1165,11 +1163,7 @@ async function handlePromptRecall(): Promise<CommandResult> {
     const globalDb = hasGlobalDb ? openPromptRecallDatabase(globalDbPath) : null;
 
     try {
-      const recalled = await recallForPrompt(projectDb, globalDb, {
-        prompt,
-        surfaceContent,
-        projectName: project.name,
-      });
+      const recalled = await recallForPrompt(projectDb, globalDb, { prompt, surfaceContent });
       const warning = degradedRecallWarning(recalled);
       if (warning !== null) warnPromptRecall(warning);
       const output = formatPromptRecall(recalled.memories);
@@ -1373,7 +1367,6 @@ async function handleEvalAnswer(
       ? openSnapshotContext({
           snapshotDir: runPaths.snapshot,
           sources: manifest.memory.sources,
-          projectName: manifest.project,
           branch: manifest.memory.branch,
           asOf: new Date(manifest.createdAt),
           admit,

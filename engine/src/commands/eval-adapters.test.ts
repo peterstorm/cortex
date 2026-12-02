@@ -82,7 +82,6 @@ async function injected(sources: SnapshotSources, question: string, admitting: M
   const memory = openSnapshotContext({
     snapshotDir,
     sources,
-    projectName: 'project',
     branch: 'main',
     asOf: new Date('2026-11-09T00:00:00Z'),
     admit: admitting,
