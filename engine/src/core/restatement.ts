@@ -91,22 +91,43 @@ function dot(a: Float32Array, b: Float32Array): number {
 type Leader = Readonly<{ memory: Memory; vector: Float32Array }>;
 
 /**
+ * The leader a candidate restates: of the leaders whose bar for the pair's
+ * types it reaches, the one it clears that bar by the most, with their cosine.
+ * Null when it reaches none, or when it is pinned (a pinned memory is never
+ * superseded). The first leader wins a tie.
+ */
+function bestLeader(
+  candidate: Leader,
+  leaders: readonly Leader[],
+  bars: SameFactCosine
+): Readonly<{ leader: Leader; similarity: number }> | null {
+  if (candidate.memory.pinned) return null;
+  return leaders.reduce<Readonly<{ leader: Leader; similarity: number; margin: number }> | null>((best, leader) => {
+    if (leader.vector.length !== candidate.vector.length) return best;
+    const similarity = dot(candidate.vector, leader.vector);
+    const margin = similarity - barFor(candidate.memory, leader.memory, bars);
+    return margin >= 0 && (best === null || margin > best.margin) ? { leader, similarity, margin } : best;
+  }, null);
+}
+
+/**
  * Plan which memories of one database restate a newer one.
  *
  * Newest-anchored leader clustering: walking from the newest memory to the
  * oldest, a memory becomes a leader unless its cosine to an already-chosen
  * leader reaches the bar for the pair's types (`bars.sameType` or
  * `bars.crossType`); then it restates the leader it clears that bar by the
- * most. Margins, not raw cosines, pick the leader, because a cross-type
- * cosine runs lower for the same closeness of meaning. Only leaders absorb,
- * so nothing chains: an old memory close to a superseded one but not to its
- * leader stays.
+ * most (bestLeader). Margins, not raw cosines, pick the leader, because a
+ * cross-type cosine runs lower for the same closeness of meaning. Only leaders
+ * absorb, so nothing chains: an old memory close to a superseded one but not
+ * to its leader stays.
  *
  * Never superseded: pinned memories (pinning protects the memory itself, so a
  * pinned memory is a leader and may supersede an older unpinned copy), `code`
  * memories, and memories without a current-model embedding (neither leaders
- * nor superseded). A merge product is superseded like any other copy; the
- * shell carries what its merges appended over to the kept memory (absorb).
+ * nor superseded). A merge product is superseded like any other copy;
+ * applyPlan (commands/dedupe.ts) then carries what its merges appended over to
+ * the kept memory via absorb.
  *
  * @param memories - The active memories of ONE database.
  * @returns The plan, newest restatement first. Applying it and planning again
@@ -128,16 +149,7 @@ export function planRestatements(
   const plan: Restatement[] = [];
 
   for (const candidate of comparable) {
-    let best: Readonly<{ leader: Leader; similarity: number; margin: number }> | null = null;
-    if (!candidate.memory.pinned) {
-      for (const leader of leaders) {
-        if (leader.vector.length !== candidate.vector.length) continue;
-        const similarity = dot(candidate.vector, leader.vector);
-        const margin = similarity - barFor(candidate.memory, leader.memory, bars);
-        if (margin >= 0 && (best === null || margin > best.margin)) best = { leader, similarity, margin };
-      }
-    }
-
+    const best = bestLeader(candidate, leaders, bars);
     if (best === null) leaders.push(candidate);
     else plan.push({ kept: best.leader.memory.id, superseded: candidate.memory.id, similarity: best.similarity });
   }

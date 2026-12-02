@@ -21,8 +21,12 @@ import { insertMemory, routeToDatabase, getActiveMemories, supersedeMemory } fro
 import { tokenize } from '../core/similarity.js';
 import { compareForDedup, duplicateFloor, type DedupPolicy } from '../core/calibration.js';
 import { carryForward, parseReplacementTag, replacedBy, type ReplacementTag } from '../core/replacement.js';
-import { copyCheckAgainst, otherDatabaseScope } from '../core/cross-database.js';
-import { buildEmbeddingText } from '../core/extraction.js';
+import {
+  copyCheckAgainst,
+  embeddingTextsFor,
+  otherDatabaseScope,
+  type CandidateVectors,
+} from '../core/cross-database.js';
 import { ACTIVE_DEDUP_POLICY } from '../config.js';
 import { invalidateSurfaceCache } from './generate.js';
 
@@ -428,36 +432,37 @@ type DuplicateCheck =
   | Readonly<{ kind: 'held-elsewhere'; database: MemoryScope; summary: string }>
   | Readonly<{ kind: 'failed'; message: string }>;
 
-/** The new memory's vectors: as its own database stores it, and as the other one would. */
-type CandidateVectors = Readonly<{ own: Float32Array | null; asOtherDatabase: Float32Array | null }>;
-
 /**
- * Embed the new memory for cosine dedup, under its own scope and under the
- * other database's (I/O). Degrades to no vectors (Jaccard-only) when the
- * embedder is absent or fails. Whether cosine dedup is safe at all is a
- * deployment decision, made at the composition root (cli.ts), which supplies
- * embedFn only when the active local model has a dedup calibration: a hit
- * DROPS the new memory, and an uncalibrated space produces hits on unrelated
- * content.
+ * Embed the new memory for cosine dedup from its embeddingTextsFor texts (I/O):
+ * under its own scope, and as the other database would store it. The two
+ * embeds degrade independently: no embedder, or a failed own embed, gives no
+ * vectors (Jaccard-only); a failed other-database embed keeps the own vector,
+ * and only the cross-database check scores on Jaccard. Whether cosine dedup is
+ * safe at all is a deployment decision, made at the composition root (cli.ts),
+ * which supplies embedFn only when the active local model has a dedup
+ * calibration: a hit DROPS the new memory, and an uncalibrated space produces
+ * hits on unrelated content.
  */
-async function embedCandidate(memory: Memory, options: RememberOptions): Promise<CandidateVectors> {
+async function embedCandidate(memory: Memory, options: RememberOptions): Promise<CandidateVectors | null> {
   const embedFn = options.embedFn ?? null;
-  if (embedFn === null) return { own: null, asOtherDatabase: null };
-  const projectName = options.projectName ?? 'unknown';
-  try {
-    return {
-      own: await embedFn(buildEmbeddingText(memory, projectName)),
-      asOtherDatabase: await embedFn(
-        buildEmbeddingText({ ...memory, scope: otherDatabaseScope(memory.scope) }, projectName)
-      ),
-    };
-  } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    process.stderr.write(
-      `[cortex:remember] WARN: candidate embedding failed, dedup degrades to Jaccard: ${message}\n`
-    );
-    return { own: null, asOtherDatabase: null };
-  }
+  if (embedFn === null) return null;
+  const embedOrNull = async (text: string, consequence: string): Promise<Float32Array | null> => {
+    try {
+      return await embedFn(text);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      process.stderr.write(`[cortex:remember] WARN: ${consequence}: ${message}\n`);
+      return null;
+    }
+  };
+  const texts = embeddingTextsFor(memory, options.projectName ?? 'unknown');
+  const own = await embedOrNull(texts.own, 'candidate embedding failed, dedup degrades to Jaccard');
+  if (own === null) return null;
+  const asOtherDatabase = await embedOrNull(
+    texts.asOtherDatabase,
+    'other-database embedding failed, the cross-database check degrades to Jaccard'
+  );
+  return { own, asOtherDatabase };
 }
 
 /**
@@ -479,12 +484,12 @@ async function findDuplicateIn(
   const vectors = await embedCandidate(memory, options);
 
   try {
-    const duplicateOf = findDuplicate(memory.content, memory.summary, getActiveMemories(targetDb), vectors.own);
+    const duplicateOf = findDuplicate(memory.content, memory.summary, getActiveMemories(targetDb), vectors?.own ?? null);
     if (duplicateOf !== null) return { kind: 'duplicate', summary: duplicateOf };
 
     const heldCopy = copyCheckAgainst(getActiveMemories(otherDb), ACTIVE_DEDUP_POLICY)(
       tokenize(`${memory.summary} ${memory.content}`),
-      vectors.asOtherDatabase
+      vectors?.asOtherDatabase ?? null
     );
     return heldCopy === null
       ? { kind: 'unique' }

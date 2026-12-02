@@ -22,6 +22,7 @@ import {
   isInSurface,
 } from './prompt-recall.js';
 import { RECALL_MAX_BLOCK_BYTES } from '../config.js';
+import { sameFactCosine } from '../core/calibration.js';
 
 /** The memories recallForPrompt injects, without the path that produced them. */
 const recalledMemories = async (...args: Parameters<typeof recallForPrompt>) =>
@@ -487,13 +488,13 @@ describe('mergePromptRecall', () => {
     expect(merged.map(m => m.id)).toEqual(['a', 'b', 'c']);
   });
 
-  test('with a distinct threshold, a keyword hit restating a semantic hit gives its slot to the next fact', () => {
+  test('with distinct-recall bars, a keyword hit restating a semantic hit gives its slot to the next fact', () => {
     const at = (id: string, axis: number) => createTestMemory({ id, local_embedding: vecWithScore(0.7, axis) });
-    const merged = mergePromptRecall([at('s1', 1)], [at('k-restates-s1', 1), mem('k-unembedded'), at('k2', 2)], 3, { sameType: 0.85, crossType: 0.8 });
+    const merged = mergePromptRecall([at('s1', 1)], [at('k-restates-s1', 1), mem('k-unembedded'), at('k2', 2)], 3, sameFactCosine(0.85, 0.8));
     expect(merged.map(m => m.id)).toEqual(['s1', 'k-unembedded', 'k2']);
   });
 
-  test('a null distinct threshold leaves restatements in', () => {
+  test('null distinct-recall bars leave restatements in', () => {
     const at = (id: string) => createTestMemory({ id, local_embedding: vecWithScore(0.7) });
     expect(mergePromptRecall([at('a')], [at('b')], 3, null).map(m => m.id)).toEqual(['a', 'b']);
   });

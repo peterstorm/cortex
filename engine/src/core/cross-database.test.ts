@@ -1,9 +1,9 @@
 import { describe, it, expect } from 'vitest';
 import * as fc from 'fast-check';
-import { copyCheckAgainst, otherDatabaseScope } from './cross-database.js';
+import { copyCheckAgainst, embeddingTextsFor, otherDatabaseScope } from './cross-database.js';
 import { dedupVerdict, type DedupPolicy } from './calibration.js';
 import { cosineSimilarity, jaccardSimilarity, tokenize } from './similarity.js';
-import { createMemory, type Memory } from './types.js';
+import { createMemory, MEMORY_TYPES, type Memory, type MemoryScope } from './types.js';
 import { cosineCalibrationFor, dedupPolicyFor } from '../config.js';
 
 const POTION: DedupPolicy = dedupPolicyFor(cosineCalibrationFor('minishlab/potion-retrieval-32M'));
@@ -36,6 +36,40 @@ describe('otherDatabaseScope', () => {
   it('names the scope the memories of the other database are embedded under', () => {
     expect(otherDatabaseScope('project')).toBe('global');
     expect(otherDatabaseScope('global')).toBe('project');
+  });
+});
+
+describe('embeddingTextsFor', () => {
+  const memory = (scope: MemoryScope) => ({ memory_type: 'decision' as const, summary: 'Prefer small pull requests', scope });
+
+  it('embeds a project memory under its project prefix, and as the global database would store it', () => {
+    expect(embeddingTextsFor(memory('project'), 'cortex')).toEqual({
+      own: '[decision] [project:cortex] Prefer small pull requests',
+      asOtherDatabase: '[decision] [project:global] Prefer small pull requests',
+    });
+  });
+
+  it('embeds a global memory under the global prefix, and as the project database would store it', () => {
+    expect(embeddingTextsFor(memory('global'), 'cortex')).toEqual({
+      own: '[decision] [project:global] Prefer small pull requests',
+      asOtherDatabase: '[decision] [project:cortex] Prefer small pull requests',
+    });
+  });
+
+  it('property: filing the memory under the other scope swaps the two texts', () => {
+    fc.assert(
+      fc.property(
+        fc.constantFrom<MemoryScope>('project', 'global'),
+        fc.constantFrom(...MEMORY_TYPES),
+        fc.string(),
+        fc.stringMatching(/^[a-z][a-z0-9-]*$/),
+        (scope, memory_type, summary, projectName) => {
+          const texts = embeddingTextsFor({ memory_type, summary, scope }, projectName);
+          const flipped = embeddingTextsFor({ memory_type, summary, scope: otherDatabaseScope(scope) }, projectName);
+          expect(flipped).toEqual({ own: texts.asOtherDatabase, asOtherDatabase: texts.own });
+        }
+      )
+    );
   });
 });
 

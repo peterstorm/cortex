@@ -67,7 +67,7 @@ function describePlan(plan: readonly Restatement[], memories: readonly Memory[])
  * make a retired memory a replacement.
  *
  * The kept memory absorbs each copy's tags, priority and merged content
- * (absorb). Both are read fresh per pair, so a leader that absorbs several
+ * (absorb). Each is read fresh per pair, so a leader that absorbs several
  * copies in one plan accumulates all of them.
  */
 function applyPlan(db: Database, pairs: readonly DedupePair[]): readonly DedupePair[] {
@@ -95,20 +95,20 @@ function applyPlan(db: Database, pairs: readonly DedupePair[]): readonly DedupeP
  * Plan, and unless `dryRun` apply, the restatement cleanup of each database.
  *
  * @param targets - The databases to dedupe (project and global).
- * @param threshold - The active model's restatement cosines, or null when it
- *   has none (then nothing is compared).
+ * @param bars - The active model's restatement bars (same-type and
+ *   cross-type cosines), or null when it has none (then nothing is compared).
  * @param dryRun - Report the plan without writing.
  */
 export function executeDedupe(
   targets: readonly DedupeTarget[],
-  threshold: SameFactCosine | null,
+  bars: SameFactCosine | null,
   dryRun: boolean
 ): DedupeOutcome {
-  if (threshold === null) return { kind: 'disabled', model: LOCAL_EMBED_MODEL };
+  if (bars === null) return { kind: 'disabled', model: LOCAL_EMBED_MODEL };
 
   const databases = targets.map(({ label, db }) => {
     const memories = getActiveMemories(db);
-    const pairs = describePlan(planRestatements(memories, threshold), memories);
+    const pairs = describePlan(planRestatements(memories, bars), memories);
     return { label, pairs: dryRun ? pairs : applyPlan(db, pairs) };
   });
   return dryRun ? { kind: 'planned', databases } : { kind: 'applied', databases };

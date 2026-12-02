@@ -703,6 +703,43 @@ describe('Remember Command', () => {
       expect(getMemory(projectDb, result.memory_id)).not.toBeNull();
     });
 
+    it('a failed other-database embed costs only the cross-database cosine: the own vector still catches the paraphrase', async () => {
+      insertExistingWithEmbedding(new Float32Array([0.8, 0.1, 0.05, 0.05]));
+      // The memory is project-scoped: its other-database text is the global one.
+      const embedFn = async (text: string): Promise<Float32Array> => {
+        if (text.includes('[project:global]')) throw new Error('embed failed');
+        return new Float32Array([0.79, 0.11, 0.05, 0.05]);
+      };
+
+      const result = await executeRemember(
+        [paraphrasedContent], sessionId, projectDb, globalDb, { embedFn, projectName: 'test-project' }
+      );
+
+      expect(result.success).toBe(false);
+      if (result.success) return;
+      expect(result.error).toContain('near-duplicate');
+    });
+
+    it('a failed other-database embed leaves the cross-database check on Jaccard: a cosine-only copy there is stored', async () => {
+      // The global database holds the paraphrase on cosine only; with no
+      // global-prefix vector the check scores Jaccard, which does not flag it.
+      insertMemory(globalDb, createMemory({
+        id: 'global-cosine-copy', content: existingContent, summary: existingContent, memory_type: 'context',
+        scope: 'global', confidence: 0.9, priority: 5, source_type: 'extraction', source_session: 'older-session',
+        source_context: '{}', local_embedding: new Float32Array([0.8, 0.1, 0.05, 0.05]),
+      }));
+      const embedFn = async (text: string): Promise<Float32Array> => {
+        if (text.includes('[project:global]')) throw new Error('embed failed');
+        return new Float32Array([0.05, 0.05, 0.1, 0.8]);
+      };
+
+      const result = await executeRemember(
+        [paraphrasedContent], sessionId, projectDb, globalDb, { embedFn, projectName: 'test-project' }
+      );
+
+      expect(result.success).toBe(true);
+    });
+
     it('refuses a global memory restated from another project: the embed text does not carry the calling project', async () => {
       // Deterministic fake embedder: identical text -> identical vector,
       // different text -> an unrelated one. The flush mirrors cli.ts, which

@@ -20,23 +20,59 @@
  * does not score 1 against itself. Measured 2026-12-02 on 200 memories per
  * project: cortex p10 0.907, p50 0.933, 52/200 under the 0.92 skip floor; loom
  * p10 0.930, p50 0.954, 7/200 under it. So the caller embeds the new memory as
- * the other database would store it (otherDatabaseScope) and passes that
+ * the other database would store it (embeddingTextsFor) and passes that
  * vector here; a verbatim copy then scores 1.
  *
  * Pure.
  */
 
-import type { Memory, MemoryScope } from './types.js';
+import type { Memory, MemoryCandidate, MemoryScope } from './types.js';
 import { compareForDedup, dedupVerdict, type DedupPolicy } from './calibration.js';
+import { buildEmbeddingText } from './extraction.js';
 import { tokenize } from './similarity.js';
 
-/**
- * The scope of the memories in the other database: embed a new memory under
- * this scope to compare it with them.
- */
+/** The database a memory of `scope` is NOT stored in, named by its scope. */
 export function otherDatabaseScope(scope: MemoryScope): MemoryScope {
   return scope === 'global' ? 'project' : 'global';
 }
+
+/** The two texts a new memory is embedded from. */
+export type EmbeddingTexts = Readonly<{
+  /** Under its own scope: the text its database stores and compares. */
+  own: string;
+  /** As the other database would store it: compared with that database only. */
+  asOtherDatabase: string;
+}>;
+
+/**
+ * The texts to embed a new memory from: buildEmbeddingText under its own
+ * scope, and under the other database's scope, so its vectors are comparable
+ * with both databases' stored ones.
+ */
+export function embeddingTextsFor(
+  memory: Pick<MemoryCandidate, 'memory_type' | 'summary' | 'scope'>,
+  projectName: string
+): EmbeddingTexts {
+  return {
+    own: buildEmbeddingText(memory, projectName),
+    asOtherDatabase: buildEmbeddingText({ ...memory, scope: otherDatabaseScope(memory.scope) }, projectName),
+  };
+}
+
+/**
+ * A new memory's vectors, embedded from its EmbeddingTexts. A memory whose own
+ * embed failed has no record at all: with no vector its database can store,
+ * it is compared on Jaccard everywhere.
+ */
+export type CandidateVectors = Readonly<{
+  /** The vector its database stores and compares. */
+  own: Float32Array;
+  /**
+   * The vector compared with the other database; null when there is no other
+   * database or this embed failed, and then that check scores on Jaccard.
+   */
+  asOtherDatabase: Float32Array | null;
+}>;
 
 /**
  * Whether the other database holds a new memory: the first held memory it
