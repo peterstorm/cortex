@@ -11,7 +11,7 @@ import { fileURLToPath } from "node:url";
 import { existsSync } from "node:fs";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { shouldRunShutdownPipeline, isCortexShutdownReason } from "./shutdown-policy.js";
-import { isExtractionChild } from "./extraction-child.js";
+import { sessionRoleOf } from "../engine/src/core/extraction-marker.js";
 import { showSurface } from "../engine/src/commands/show-surface.js";
 import { assertNever } from "./assert-never.js";
 import { nodeCliRunner, type CliRunner } from "./cli-runner.js";
@@ -76,7 +76,7 @@ export default function (
   pi.on("before_agent_start", async (event, ctx) => {
     // Cortex's own `pi -p` call: its prompt is a transcript to extract from,
     // not a question, and memory in it is noise. Leave the start untouched.
-    if (isExtractionChild(process.env.CORTEX_EXTRACTING)) return;
+    if (sessionRoleOf(process.env) === "extraction-child") return;
     const cwd = ctx.cwd;
 
     // 1. Resolve ${CLAUDE_PLUGIN_ROOT} for cortex commands
@@ -143,7 +143,7 @@ export default function (
   // ─── Session Start: Load cached surface ─────────────────────────────
   pi.on("session_start", async (_event, ctx) => {
     // Cortex's own `pi -p` call injects nothing, so it needs no surface.
-    if (isExtractionChild(process.env.CORTEX_EXTRACTING)) return;
+    if (sessionRoleOf(process.env) === "extraction-child") return;
     sessionFile = ctx.sessionManager.getSessionFile();
     sessionId = ctx.sessionManager.getSessionId();
     activeModel = ctx.model
@@ -182,17 +182,15 @@ export default function (
       );
       return;
     }
-    if (!shouldRunShutdownPipeline(
-      event.reason,
-      process.env.CORTEX_EXTRACTING,
-    )) {
+    const role = sessionRoleOf(process.env);
+    if (!shouldRunShutdownPipeline(event.reason, role)) {
       // Say why. Its sibling guards above and below both log their skip, and a
       // pipeline that silently does nothing is indistinguishable from one that
       // ran and found nothing — the exact ambiguity that makes "extraction
       // stopped happening" hard to diagnose from a transcript.
       process.stderr.write(
         `[cortex] Shutdown pipeline skipped (reason='${event.reason}'` +
-          `${isExtractionChild(process.env.CORTEX_EXTRACTING) ? ", nested extraction child" : ""})\n`
+          `${role === "extraction-child" ? ", nested extraction child" : ""})\n`
       );
       return;
     }

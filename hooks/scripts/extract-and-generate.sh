@@ -17,14 +17,14 @@
 
 set -euo pipefail
 
-# Guard: prevent recursive hook storm — claude -p spawned by extraction
-# inherits CORTEX_EXTRACTING=1, so its SessionEnd hook exits immediately
-if [[ "${CORTEX_EXTRACTING:-}" == "1" ]]; then
-  exit 0
-fi
+# An extraction child (the `claude -p` extraction spawns) starts no extraction of
+# its own: that would be a recursive hook storm.
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=lib/extraction-child.sh
+source "${SCRIPT_DIR}/lib/extraction-child.sh"
+is_extraction_child && exit 0
 
 # Resolve plugin root (this script is in hooks/scripts/)
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PLUGIN_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 CLI_PATH="${PLUGIN_ROOT}/engine/src/cli.ts"
 

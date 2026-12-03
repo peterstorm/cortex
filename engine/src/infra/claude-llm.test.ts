@@ -20,6 +20,7 @@ import {
   type MemoryPair,
 } from './claude-llm.js';
 import { resetServedModelCheck } from './llm-client.js';
+import { EXTRACTION_MARKER, sessionRoleOf } from '../core/extraction-marker.js';
 
 describe('buildLlmInvocation', () => {
   it('uses the cheap supported Codex model for an active Codex session', () => {
@@ -240,7 +241,7 @@ describe('thinkingLevelFor', () => {
 describe('subprocess fallback thinking level', () => {
   const ENV = ['PATH', 'HOME', 'PI_CODING_AGENT', 'CORTEX_LLM_API_URL', 'CORTEX_LLM_API_KEY', 'CORTEX_LLM_MODEL',
     'CORTEX_LLM_PROVIDER', 'CORTEX_PI_PROVIDER', 'CORTEX_PI_MODEL', 'PI_PROVIDER', 'PI_MODEL',
-    'CORTEX_LLM_REASONING_EFFORT'];
+    'CORTEX_LLM_REASONING_EFFORT', EXTRACTION_MARKER.name, 'CLAUDECODE'];
   const saved = new Map<string, string | undefined>();
   let scratch = '';
   let argsFile = '';
@@ -373,6 +374,29 @@ describe('subprocess fallback thinking level', () => {
       name: 'Error',
       message: expect.stringContaining('Extraction LLM CLI exited with code 1: Connection error.'),
     });
+  });
+
+  it('marks its child as an extraction child, and not as a session nested in Claude Code', async () => {
+    // The marker is what keeps every cortex hook in the child from injecting
+    // memory into cortex's own prompt or starting another pipeline.
+    const envFile = nodePath.join(scratch, 'pi-env');
+    fs.writeFileSync(
+      nodePath.join(scratch, 'pi'),
+      `#!/bin/sh\nprintf '%s\\n%s\\n' "\${${EXTRACTION_MARKER.name}-unset}" "\${CLAUDECODE-unset}" > "${envFile}"\ncat > /dev/null\nprintf '{"memories":[]}'\n`,
+      { mode: 0o755 },
+    );
+    delete Bun.env[EXTRACTION_MARKER.name];
+    Bun.env.CLAUDECODE = '1';
+    const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    try {
+      await runLlmPrompt('extract', 10_000);
+    } finally {
+      stderr.mockRestore();
+    }
+
+    const [marker, nested] = fs.readFileSync(envFile, 'utf8').trim().split('\n');
+    expect(sessionRoleOf({ [EXTRACTION_MARKER.name]: marker })).toBe('extraction-child');
+    expect(nested).toBe('unset');
   });
 });
 

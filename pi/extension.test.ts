@@ -285,6 +285,29 @@ describe('Cortex Pi extension in an extraction child', () => {
     expect(cli.detached).toHaveLength(0);
   });
 
+  it('records no session at start: a later shutdown has no transcript of it to ingest', async () => {
+    // Pins the guard ahead of the state session_start records. Were the
+    // transcript recorded first, this shutdown (whose context names none, as
+    // after a teardown) would find it and start ingestion.
+    const cwd = tempProject();
+    const transcriptPath = join(cwd, 'pi-session.jsonl');
+    writeFileSync(transcriptPath, '{"type":"session"}\n');
+    const cli = fakeCli();
+    const handlers = registerHandlers(cli.runner);
+    process.env.CORTEX_EXTRACTING = '1';
+    await handlers.get('session_start')?.({}, sessionContext(cwd, { transcriptPath, sessionId: 'child' }));
+
+    delete process.env.CORTEX_EXTRACTING;
+    const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    try {
+      await handlers.get('session_shutdown')?.({ reason: 'quit' }, sessionContext(cwd));
+      expect(cli.detached).toHaveLength(0);
+      expect(stderr).toHaveBeenCalledWith(expect.stringContaining('No persisted Pi session transcript'));
+    } finally {
+      stderr.mockRestore();
+    }
+  });
+
   it('a user session still gets both', async () => {
     const cwd = tempProject();
     mkdirSync(join(cwd, '.claude'), { recursive: true });
