@@ -1,0 +1,48 @@
+{"id":"r01","split":"practice","kind":"exact","prompt":"what exactly goes in the X-Harbor-Signature header? writing a little client to fake a Bluefin webhook"}
+{"id":"r02","split":"practice","kind":"exact","prompt":"CI blew up on my PR with ERR_PNPM_OUTDATED_LOCKFILE, what's going on"}
+{"id":"r03","split":"practice","kind":"exact","prompt":"should the dashboard read REACT_APP_API_URL or VITE_API_BASE_URL for the backend url?"}
+{"id":"r04","split":"practice","kind":"exact","prompt":"do I need pgm.noTransaction() in the migration that adds an index on shipments(created_at)?"}
+{"id":"r05","split":"held_out","kind":"exact","prompt":"harbor-tracking-worker lag alert just fired, what's the paging threshold again"}
+{"id":"r06","split":"practice","kind":"exact","prompt":"prod pods are crashlooping and the logs complain about SHIPMENT_RETENTION_DAYS"}
+{"id":"r07","split":"held_out","kind":"exact","prompt":"should the migrate job get DATABASE_URL or DATABASE_URL_DIRECT?"}
+{"id":"r08","split":"practice","kind":"paraphrase","prompt":"the courier that sends us spreadsheets over file transfer — why do some town names come through as garbled symbols?"}
+{"id":"r09","split":"practice","kind":"paraphrase","prompt":"when a pod gets told to shut down, how long does the background event processor have to wrap up what it's chewing on?"}
+{"id":"r10","split":"held_out","kind":"paraphrase","prompt":"a parcel was already handed to the recipient and then the courier sends a 'moving between hubs' update. what does our code do with that?"}
+{"id":"r11","split":"practice","kind":"paraphrase","prompt":"how do we keep ordinary staff away from the privileged endpoints?"}
+{"id":"r12","split":"held_out","kind":"paraphrase","prompt":"the polling courier's times look several hours off for some hubs, like the offset is just ignored"}
+{"id":"r13","split":"practice","kind":"paraphrase","prompt":"where are we with letting people attach bills of lading and other paperwork?"}
+{"id":"r14","split":"practice","kind":"paraphrase","prompt":"couriers sometimes resend an identical update — will the timeline show it twice?"}
+{"id":"r15","split":"held_out","kind":"paraphrase","prompt":"who actually mails the recipient when their package moves, and why isn't that done right inside the event handler?"}
+{"id":"r16","split":"practice","kind":"several","prompt":"walk me through what happens to a poison message in the worker and how I push it back through once the bug is fixed"}
+{"id":"r17","split":"practice","kind":"several","prompt":"I need to add a NOT NULL column to shipments. what's the migration process here end to end?"}
+{"id":"r18","split":"held_out","kind":"several","prompt":"explain the dashboard login flow, from Keycloak all the way to the API checking the token"}
+{"id":"r19","split":"practice","kind":"several","prompt":"give me the overview of how carrier updates actually get into harbor, per integration"}
+{"id":"r20","split":"practice","kind":"several","prompt":"what do I need to know about health probes and graceful shutdown for our pods in k8s?"}
+{"id":"r21","split":"held_out","kind":"several","prompt":"a request trace is missing its http spans and I can't line the logs up with it either, where do I look"}
+{"id":"r22","split":"practice","kind":"several","prompt":"what protects the public tracking endpoint under heavy load, caching and throttling wise?"}
+{"id":"r23","split":"practice","kind":"distractor","prompt":"can you fix the e2e test that keeps failing on the map markers? probably some timing error"}
+{"id":"r24","split":"held_out","kind":"distractor","prompt":"what's configured as required before I'm allowed to merge into main? review requirements, checks etc"}
+{"id":"r25","split":"practice","kind":"distractor","prompt":"typecheck error in the config package, type instantiation is excessively deep. can you fix it"}
+{"id":"r26","split":"practice","kind":"distractor","prompt":"I changed a rule in the eslint config but the lint error still shows up, fix?"}
+{"id":"r27","split":"held_out","kind":"distractor","prompt":"can I still deploy a fix to prod this week or are we frozen?"}
+{"id":"r28","split":"practice","kind":"distractor","prompt":"resolve the merge conflict in the lockfile and rerun the tests"}
+{"id":"r29","split":"practice","kind":"changed","prompt":"which node version does CI run on?"}
+{"id":"r30","split":"held_out","kind":"changed","prompt":"how many partitions does shipment-events have now?"}
+{"id":"r31","split":"practice","kind":"changed","prompt":"how long do dashboard access tokens last before they need refreshing?"}
+{"id":"r32","split":"practice","kind":"changed","prompt":"what's the redis TTL on cached tracking lookups"}
+{"id":"r33","split":"held_out","kind":"changed","prompt":"how often are we polling NorthPost these days?"}
+{"id":"r34","split":"practice","kind":"changed","prompt":"is the dashboard still using redux to fetch shipments?"}
+{"id":"r35","split":"practice","kind":"cross_scope","prompt":"added scripts/seed-harbor.ts and referenced it in flake.nix, but nix develop says the path does not exist"}
+{"id":"r36","split":"held_out","kind":"cross_scope","prompt":"made a worktree for the harbor DLQ fix and now vitest isn't found"}
+{"id":"r37","split":"practice","kind":"cross_scope","prompt":"the harbor image I built on my mac crashloops in staging with exec format error"}
+{"id":"r38","split":"practice","kind":"cross_scope","prompt":"psql'd into the staging harbor db and select * from shipments wraps into an unreadable mess"}
+{"id":"r39","split":"held_out","kind":"cross_scope","prompt":"harbor's release script uses sed -i and dies on my macbook with invalid command code"}
+{"id":"r40","split":"practice","kind":"nothing","prompt":"ok do it"}
+{"id":"r41","split":"practice","kind":"nothing","prompt":"thanks, looks good"}
+{"id":"r42","split":"held_out","kind":"nothing","prompt":"yes merge it"}
+{"id":"r43","split":"practice","kind":"nothing","prompt":"fix them all in a worktree"}
+{"id":"r44","split":"practice","kind":"nothing","prompt":"sounds good, go ahead and push and open the PR"}
+{"id":"r45","split":"held_out","kind":"nothing","prompt":"lgtm, review done, ship it"}
+{"id":"r46","split":"practice","kind":"nothing","prompt":"what's a good water to rice ratio for a rice cooker?"}
+{"id":"r47","split":"held_out","kind":"nothing","prompt":"in Haskell how do I pattern match on a Maybe inside a do block?"}
+{"id":"r48","split":"practice","kind":"nothing","prompt":"nice, run the tests again and fix whatever error comes up"}

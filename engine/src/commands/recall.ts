@@ -185,8 +185,14 @@ function assignPositionScores(
   }));
 }
 
+/** What recall answers: the ranked results, or why it could not rank. */
+export type RecallResponse =
+  | Readonly<{ success: true; result: RecallResult }>
+  | Readonly<{ success: false; error: RecallError }>;
+
 /**
- * Execute recall command
+ * Execute recall command: rank (rankRecall), then follow each result's edges
+ * and record the top results as accessed.
  * Imperative shell - orchestrates I/O with pure search logic
  *
  * @param projectDb - Project database instance
@@ -198,120 +204,10 @@ export async function executeRecall(
   projectDb: Database,
   globalDb: Database,
   options: RecallOptions
-): Promise<{ success: true; result: RecallResult } | { success: false; error: RecallError }> {
-  const query = options.query.trim();
-  const limit = options.limit ?? 10;
-  const forceKeyword = options.keyword ?? false;
-  const distinctThreshold = ACTIVE_COSINE_CALIBRATION?.distinctRecall ?? null;
-  // When a branch filter or the distinct-fact filter will discard results
-  // post-ranking, over-fetch so the filtered pool can still fill `limit`.
-  const fetchLimit = options.branch || distinctThreshold !== null ? limit * 5 : limit;
-
-  // Validate query
-  if (query === '') {
-    return Promise.resolve({
-      success: false,
-      error: { type: 'empty_query' },
-    });
-  }
-
-  let projectSearchResults: SearchResult[];
-  let globalSearchResults: SearchResult[];
-  let searchMethod: 'semantic' | 'keyword';
-
-  // Semantic search is always available now that the embedder is local and
-  // static: there is no API key to be missing and no network call to fail.
-  const useSemantic = !forceKeyword;
-
-  if (useSemantic) {
-    process.stderr.write(`[cortex:recall] INFO: Using local semantic search\n`);
-    try {
-      // I/O: Embed the query locally. The same function embeds stored
-      // memories — a static model has no query/document asymmetry to respect.
-      const queryEmbedding = await embedLocal(buildQueryEmbeddingText(query));
-
-      // Rank every embedded memory. A keyword pre-filter used to pick the
-      // candidates whenever it found any, so a memory that matched the query
-      // in meaning but shared none of its words was never scored once another
-      // shared one generic word with it. Prompt recall scans in full on every
-      // turn; a whole /recall over 3,174 embedded memories took 50-150 ms.
-      const projectCandidates = getMemoriesWithEmbedding(projectDb);
-      const globalCandidates = getMemoriesWithEmbedding(globalDb);
-
-      const fusedQueryTokens = tokenize(query);
-      const projectEmbedResults = rankByFusedSimilarity(projectCandidates, queryEmbedding, fusedQueryTokens, fetchLimit, MIN_COSINE_SCORE);
-      const globalEmbedResults = rankByFusedSimilarity(globalCandidates, queryEmbedding, fusedQueryTokens, fetchLimit, MIN_COSINE_SCORE);
-
-      projectSearchResults = projectEmbedResults.map(({ memory, score }) => ({
-        memory,
-        score,
-        source: 'project' as const,
-        related: [],
-      }));
-
-      globalSearchResults = globalEmbedResults.map(({ memory, score }) => ({
-        memory,
-        score,
-        source: 'global' as const,
-        related: [],
-      }));
-
-      searchMethod = 'semantic';
-    } catch (error) {
-      // #8: Fallback to keyword search on semantic failure instead of returning error
-      const message = error instanceof Error ? error.message : 'Unknown error';
-      process.stderr.write(`[cortex:recall] WARN: Semantic search failed (${message}) — falling back to keyword\n`);
-      try {
-        const projectKw = tieredKeywordSearch(projectDb, query, fetchLimit);
-        const globalKw = tieredKeywordSearch(globalDb, query, fetchLimit);
-        projectSearchResults = assignPositionScores(projectKw, 'project');
-        globalSearchResults = assignPositionScores(globalKw, 'global');
-        searchMethod = 'keyword';
-      } catch (kwError) {
-        const kwMessage = kwError instanceof Error ? kwError.message : 'Unknown error';
-        return { success: false, error: { type: 'search_failed', message: kwMessage } };
-      }
-    }
-  } else {
-    // Keyword search via FTS5
-    const reason = forceKeyword ? 'forced via --keyword flag' : 'local embedding unavailable';
-    process.stderr.write(`[cortex:recall] INFO: Using keyword search (${reason})\n`);
-    try {
-      const projectKw = tieredKeywordSearch(projectDb, query, fetchLimit);
-      const globalKw = tieredKeywordSearch(globalDb, query, fetchLimit);
-      projectSearchResults = assignPositionScores(projectKw, 'project');
-      globalSearchResults = assignPositionScores(globalKw, 'global');
-      searchMethod = 'keyword';
-    } catch (error) {
-      const message =
-        error instanceof Error ? error.message : 'Unknown error';
-      return Promise.resolve({
-        success: false,
-        error: { type: 'search_failed', message },
-      });
-    }
-  }
-
-  // Branch filter BEFORE merging/truncating to limit — filtering after the
-  // cut would drop branch matches that ranked just below it and return
-  // fewer than `limit` results even when more matches existed.
-  if (options.branch) {
-    projectSearchResults = [...filterByBranch(projectSearchResults, options.branch)];
-    globalSearchResults = [...filterByBranch(globalSearchResults, options.branch)];
-  }
-
-  // Restatements of a better-ranked hit are dropped BEFORE the cut to
-  // `limit`, so the slot goes to the next distinct hit (the over-fetch above
-  // supplies it).
-  const mergedResults = distinctFacts(
-    mergeResults(
-      projectSearchResults,
-      globalSearchResults,
-      projectSearchResults.length + globalSearchResults.length
-    ),
-    (result) => result.memory,
-    distinctThreshold
-  ).slice(0, limit);
+): Promise<RecallResponse> {
+  const ranked = await rankRecall(projectDb, globalDb, options);
+  if (!ranked.success) return ranked;
+  const { results: mergedResults, method: searchMethod } = ranked.result;
 
   // Pre-fetch all edges once per DB (avoid per-result queries).
   // NOTE: Loads entire edge table into memory — acceptable for current scale,
@@ -363,22 +259,154 @@ export async function executeRecall(
     updateAccessStats(globalDb, globalMemories);
   }
 
-  return Promise.resolve({
+  return {
     success: true,
     result: {
       results: enrichedResults,
       method: searchMethod,
     },
-  });
+  };
+}
+
+/**
+ * The results /recall ranks, best first, with no related memories attached.
+ * Reads only: no edge traversal and no access-stat write, so the recall eval
+ * can rank a read-only snapshot exactly as /recall would.
+ *
+ * @param projectDb - Project database instance
+ * @param globalDb - Global database instance
+ * @param options - Command options
+ * @param log - Where the search method and any fallback are reported (stderr for /recall)
+ * @returns Either error or the ranked results and the method that ranked them
+ */
+export async function rankRecall(
+  projectDb: Database,
+  globalDb: Database,
+  options: RecallOptions,
+  log: (line: string) => void = (line) => process.stderr.write(`${line}\n`)
+): Promise<RecallResponse> {
+  const query = options.query.trim();
+  const limit = options.limit ?? 10;
+  const forceKeyword = options.keyword ?? false;
+  const distinctThreshold = ACTIVE_COSINE_CALIBRATION?.distinctRecall ?? null;
+  // When a branch filter or the distinct-fact filter will discard results
+  // post-ranking, over-fetch so the filtered pool can still fill `limit`.
+  const fetchLimit = options.branch || distinctThreshold !== null ? limit * 5 : limit;
+
+  // Validate query
+  if (query === '') {
+    return Promise.resolve({
+      success: false,
+      error: { type: 'empty_query' },
+    });
+  }
+
+  let projectSearchResults: SearchResult[];
+  let globalSearchResults: SearchResult[];
+  let searchMethod: 'semantic' | 'keyword';
+
+  // Semantic search is always available now that the embedder is local and
+  // static: there is no API key to be missing and no network call to fail.
+  const useSemantic = !forceKeyword;
+
+  if (useSemantic) {
+    log(`[cortex:recall] INFO: Using local semantic search`);
+    try {
+      // I/O: Embed the query locally. The same function embeds stored
+      // memories — a static model has no query/document asymmetry to respect.
+      const queryEmbedding = await embedLocal(buildQueryEmbeddingText(query));
+
+      // Rank every embedded memory. A keyword pre-filter used to pick the
+      // candidates whenever it found any, so a memory that matched the query
+      // in meaning but shared none of its words was never scored once another
+      // shared one generic word with it. Prompt recall scans in full on every
+      // turn; a whole /recall over 3,174 embedded memories took 50-150 ms.
+      const projectCandidates = getMemoriesWithEmbedding(projectDb);
+      const globalCandidates = getMemoriesWithEmbedding(globalDb);
+
+      const fusedQueryTokens = tokenize(query);
+      const projectEmbedResults = rankByFusedSimilarity(projectCandidates, queryEmbedding, fusedQueryTokens, fetchLimit, MIN_COSINE_SCORE);
+      const globalEmbedResults = rankByFusedSimilarity(globalCandidates, queryEmbedding, fusedQueryTokens, fetchLimit, MIN_COSINE_SCORE);
+
+      projectSearchResults = projectEmbedResults.map(({ memory, score }) => ({
+        memory,
+        score,
+        source: 'project' as const,
+        related: [],
+      }));
+
+      globalSearchResults = globalEmbedResults.map(({ memory, score }) => ({
+        memory,
+        score,
+        source: 'global' as const,
+        related: [],
+      }));
+
+      searchMethod = 'semantic';
+    } catch (error) {
+      // #8: Fallback to keyword search on semantic failure instead of returning error
+      const message = error instanceof Error ? error.message : 'Unknown error';
+      log(`[cortex:recall] WARN: Semantic search failed (${message}) — falling back to keyword`);
+      try {
+        const projectKw = tieredKeywordSearch(projectDb, query, fetchLimit);
+        const globalKw = tieredKeywordSearch(globalDb, query, fetchLimit);
+        projectSearchResults = assignPositionScores(projectKw, 'project');
+        globalSearchResults = assignPositionScores(globalKw, 'global');
+        searchMethod = 'keyword';
+      } catch (kwError) {
+        const kwMessage = kwError instanceof Error ? kwError.message : 'Unknown error';
+        return { success: false, error: { type: 'search_failed', message: kwMessage } };
+      }
+    }
+  } else {
+    // Keyword search via FTS5
+    const reason = forceKeyword ? 'forced via --keyword flag' : 'local embedding unavailable';
+    log(`[cortex:recall] INFO: Using keyword search (${reason})`);
+    try {
+      const projectKw = tieredKeywordSearch(projectDb, query, fetchLimit);
+      const globalKw = tieredKeywordSearch(globalDb, query, fetchLimit);
+      projectSearchResults = assignPositionScores(projectKw, 'project');
+      globalSearchResults = assignPositionScores(globalKw, 'global');
+      searchMethod = 'keyword';
+    } catch (error) {
+      const message =
+        error instanceof Error ? error.message : 'Unknown error';
+      return Promise.resolve({
+        success: false,
+        error: { type: 'search_failed', message },
+      });
+    }
+  }
+
+  // Branch filter BEFORE merging/truncating to limit — filtering after the
+  // cut would drop branch matches that ranked just below it and return
+  // fewer than `limit` results even when more matches existed.
+  if (options.branch) {
+    projectSearchResults = [...filterByBranch(projectSearchResults, options.branch)];
+    globalSearchResults = [...filterByBranch(globalSearchResults, options.branch)];
+  }
+
+  // Restatements of a better-ranked hit are dropped BEFORE the cut to
+  // `limit`, so the slot goes to the next distinct hit (the over-fetch above
+  // supplies it).
+  const mergedResults = distinctFacts(
+    mergeResults(
+      projectSearchResults,
+      globalSearchResults,
+      projectSearchResults.length + globalSearchResults.length
+    ),
+    (result) => result.memory,
+    distinctThreshold
+  ).slice(0, limit);
+
+  return { success: true, result: { results: mergedResults, method: searchMethod } };
 }
 
 /**
  * Format recall result as human-readable markdown
  * Pure function - formats data for output
  */
-export function formatRecallResult(
-  response: { success: true; result: RecallResult } | { success: false; error: RecallError }
-): string {
+export function formatRecallResult(response: RecallResponse): string {
   if (!response.success) {
     return formatRecallError(response.error);
   }

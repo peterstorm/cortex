@@ -18,18 +18,21 @@
  * survives only as the degraded path when embedding fails.
  *
  * Design: Pure functions (extractUnigrams, extractKeywords, keywordHitStands,
- * selectSemanticHits, mergePromptRecall, formatPromptRecall) + sync I/O boundary
- * (executePromptRecall, keyword only) + async I/O (recallForPrompt). Never
- * throws: a failed embed degrades to keyword search and returns its reason.
+ * selectSemanticHits, mergePromptRecall, selectPromptRecall, formatPromptRecall)
+ * + sync I/O boundary (executePromptRecall, keyword only) + async I/O
+ * (gatherPromptRecall, recallForPrompt). Never throws: a failed embed degrades
+ * to keyword search and returns its reason.
  */
 
 import type { Database } from 'bun:sqlite';
+import { match } from 'ts-pattern';
 import type { Memory, RecallPath } from '../core/types.js';
 import { searchByKeywordOr, searchByKeywordAnd, getMemoriesWithEmbedding } from '../infra/db.js';
 import { embedLocal } from '../infra/local-embed.js';
 import { cosineSimilarity, rankBySimilarity, STOP_WORDS, extractUnigrams } from '../core/similarity.js';
 import { distinctFacts } from '../core/restatement.js';
 import type { SameFactCosine } from '../core/calibration.js';
+import type { PromptRecallTuning } from '../core/prompt-recall-tuning.js';
 import { buildQueryEmbeddingText } from '../core/extraction.js';
 import { sanitizeSurfaceText } from '../core/surface.js';
 import { admitAll, type MemoryAdmission } from '../core/admission.js';
@@ -326,17 +329,127 @@ export function executePromptRecall(
   return merged;
 }
 
+/** The tuning the hook selects under: config.ts and the constants above. */
+export const DEFAULT_PROMPT_RECALL_TUNING: PromptRecallTuning = {
+  floor: SEMANTIC_COSINE_FLOOR,
+  band: SEMANTIC_RELATIVE_BAND,
+  semanticLimit: SEMANTIC_LIMIT,
+  keywordFloor: MIN_COSINE_SCORE,
+  distinct: ACTIVE_COSINE_CALIBRATION?.distinctRecall ?? null,
+};
+
+/** Everything the semantic path selects from, gathered once per prompt. */
+export type PromptRecallInputs = Readonly<{
+  queryEmbedding: Float32Array;
+  /** Every embedded active memory of both databases, before any filter. */
+  candidates: readonly { readonly memory: Memory; readonly embedding: Float32Array }[];
+  /** Strict keyword AND hits, before any filter. */
+  strictHits: readonly Memory[];
+  unigrams: readonly string[];
+  surfaceContent: string;
+  admit: MemoryAdmission;
+  limit: number;
+}>;
+
+/**
+ * The semantic path's choice, best first: candidates that are admitted and
+ * not already in the surface, ranked by cosine, kept above `floor` and within
+ * `band` of the best, restatements of a better hit dropped, THEN cut to
+ * `semanticLimit` (a slot a copy of one fact would have taken goes to the
+ * next distinct hit); then strict keyword hits that are admitted, not in the
+ * surface, not tag-only and not refuted by their own embedding.
+ */
+export function selectPromptRecall(inputs: PromptRecallInputs, tuning: PromptRecallTuning): readonly Memory[] {
+  const { queryEmbedding, unigrams, surfaceContent, admit } = inputs;
+  const eligible = (memory: Memory) => admit(memory) && !isInSurface(memory, surfaceContent);
+  const candidates = inputs.candidates.filter(({ memory }) => eligible(memory));
+
+  const semantic = distinctFacts(
+    selectSemanticHits(
+      rankBySimilarity(candidates, queryEmbedding, candidates.length, tuning.floor),
+      tuning.band,
+    ),
+    (mem) => mem,
+    tuning.distinct,
+  ).slice(0, tuning.semanticLimit);
+
+  const strict = inputs.strictHits.filter(
+    (mem) =>
+      eligible(mem) &&
+      !isTagOnlyMatch(mem, unigrams) &&
+      keywordHitStands(mem, queryEmbedding, tuning.keywordFloor),
+  );
+
+  return mergePromptRecall(semantic, strict, inputs.limit, tuning.distinct);
+}
+
+/**
+ * What prompt recall has to select from: nothing (too short a prompt), the
+ * semantic path's inputs, or, when the embedder or a database read fails,
+ * the keyword-only answer and why it degraded.
+ */
+export type GatheredPromptRecall =
+  | Readonly<{ path: 'not-run' }>
+  | Readonly<{ path: 'semantic'; inputs: PromptRecallInputs }>
+  | Readonly<{ path: 'keyword-fallback'; memories: readonly Memory[]; reason: string }>;
+
+/**
+ * Gather what prompt recall selects from. I/O: embeds the prompt and reads
+ * both databases.
+ *
+ * @param projectDb - Project-scoped database (or null if unavailable)
+ * @param globalDb - Global database (or null if unavailable)
+ * @param options - Prompt text, surface content for dedup, optional limit
+ */
+export async function gatherPromptRecall(
+  projectDb: Database | null,
+  globalDb: Database | null,
+  options: PromptRecallOptions,
+): Promise<GatheredPromptRecall> {
+  const unigrams = extractUnigrams(options.prompt);
+  if (unigrams.length < SEMANTIC_MIN_UNIGRAMS) return { path: 'not-run' };
+
+  const limit = options.limit ?? PROMPT_RECALL_LIMIT;
+  let queryEmbedding: Float32Array;
+  let candidates: PromptRecallInputs['candidates'];
+  try {
+    queryEmbedding = await embedLocal(buildQueryEmbeddingText(options.prompt));
+    candidates = [
+      ...(projectDb ? getMemoriesWithEmbedding(projectDb) : []),
+      ...(globalDb ? getMemoriesWithEmbedding(globalDb) : []),
+    ];
+  } catch (error) {
+    // Best-effort: embedder/DB failure degrades to keyword-only recall, and
+    // says why so the caller can record it.
+    return {
+      path: 'keyword-fallback',
+      reason: error instanceof Error ? error.message : String(error),
+      memories: executePromptRecall(projectDb, globalDb, options),
+    };
+  }
+
+  return {
+    path: 'semantic',
+    inputs: {
+      queryEmbedding,
+      candidates,
+      strictHits: searchStrictKeyword(projectDb, globalDb, unigrams, limit),
+      unigrams,
+      surfaceContent: options.surfaceContent,
+      admit: options.admit ?? admitAll,
+      limit,
+    },
+  };
+}
+
 /**
  * Async prompt recall: semantic-first, keyword-AND supplemented, keyword-only
  * when the embedder fails.
  *
  * 1. Fewer than SEMANTIC_MIN_UNIGRAMS unigrams → nothing ("ok do it" prompts).
- * 2. Embed the prompt; rank active memories from both DBs that are NOT already
- *    in the surface; keep hits above SEMANTIC_COSINE_FLOOR and within
- *    SEMANTIC_RELATIVE_BAND of the best.
- * 3. Add strict keyword AND hits (tag-only matches, surface repeats, and hits
- *    whose embedding scores below MIN_COSINE_SCORE dropped).
- * 4. Embedding/ranking failure → degrade to keyword-only executePromptRecall.
+ * 2. Embed the prompt and select under DEFAULT_PROMPT_RECALL_TUNING
+ *    (selectPromptRecall).
+ * 3. Embedding/read failure → degrade to keyword-only executePromptRecall.
  *
  * @param projectDb - Project-scoped database (or null if unavailable)
  * @param globalDb - Global database (or null if unavailable)
@@ -348,55 +461,14 @@ export async function recallForPrompt(
   globalDb: Database | null,
   options: PromptRecallOptions,
 ): Promise<PromptRecall> {
-  const unigrams = extractUnigrams(options.prompt);
-  if (unigrams.length < SEMANTIC_MIN_UNIGRAMS) {
-    return { path: 'not-run', memories: [] };
-  }
-
-  const limit = options.limit ?? PROMPT_RECALL_LIMIT;
-  const admit = options.admit ?? admitAll;
-  const bars = ACTIVE_COSINE_CALIBRATION?.distinctRecall ?? null;
-
-  let semantic: readonly Memory[];
-  let queryEmbedding: Float32Array;
-  try {
-    queryEmbedding = await embedLocal(buildQueryEmbeddingText(options.prompt));
-    const candidates = [
-      ...(projectDb ? getMemoriesWithEmbedding(projectDb) : []),
-      ...(globalDb ? getMemoriesWithEmbedding(globalDb) : []),
-    ].filter(({ memory }) => admit(memory) && !isInSurface(memory, options.surfaceContent));
-
-    // Rank every candidate, drop restatements of a better hit, THEN cut to
-    // SEMANTIC_LIMIT: a slot a copy of one fact would have taken goes to the
-    // next distinct hit instead of being lost.
-    semantic = distinctFacts(
-      selectSemanticHits(
-        rankBySimilarity(candidates, queryEmbedding, candidates.length, SEMANTIC_COSINE_FLOOR),
-        SEMANTIC_RELATIVE_BAND,
-      ),
-      (mem) => mem,
-      bars,
-    ).slice(0, SEMANTIC_LIMIT);
-  } catch (error) {
-    // Best-effort: embedder/DB failure degrades to keyword-only recall, and
-    // says why so the caller can record it.
-    return {
-      path: 'keyword-fallback',
-      reason: error instanceof Error ? error.message : String(error),
-      memories: executePromptRecall(projectDb, globalDb, options),
-    };
-  }
-
-  // A keyword hit is judged against MIN_COSINE_SCORE, the score under which
-  // even an explicit /recall shows nothing, not SEMANTIC_COSINE_FLOOR: matching
-  // every keyword is evidence of its own, the embedding only must not refute it.
-  const strict = searchStrictKeyword(projectDb, globalDb, unigrams, limit).filter(
-    (mem) =>
-      admit(mem) &&
-      !isTagOnlyMatch(mem, unigrams) &&
-      !isInSurface(mem, options.surfaceContent) &&
-      keywordHitStands(mem, queryEmbedding, MIN_COSINE_SCORE),
-  );
-
-  return { path: 'semantic', memories: mergePromptRecall(semantic, strict, limit, bars) };
+  const gathered = await gatherPromptRecall(projectDb, globalDb, options);
+  return match(gathered)
+    .returnType<PromptRecall>()
+    .with({ path: 'not-run' }, () => ({ path: 'not-run', memories: [] }))
+    .with({ path: 'keyword-fallback' }, (fallback) => fallback)
+    .with({ path: 'semantic' }, ({ inputs }) => ({
+      path: 'semantic',
+      memories: selectPromptRecall(inputs, DEFAULT_PROMPT_RECALL_TUNING),
+    }))
+    .exhaustive();
 }

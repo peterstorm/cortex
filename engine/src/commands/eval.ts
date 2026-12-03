@@ -22,26 +22,22 @@
  *   runs/<run>/scores.jsonl   one line per judgement, keyed by the judge prompt
  */
 
-import { createHash } from 'node:crypto';
-import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync } from 'node:fs';
 import path from 'node:path';
 import { match } from 'ts-pattern';
 import {
-  formatParseErrors,
   parseAnswers,
   parseCases,
   parseEvalSettings,
   parseIsoDate,
   parseLabels,
   parseRunName,
-  splitTornTail,
   type Answer,
   type CaseId,
   type EvalCase,
   type EvalSettings,
   type IsoDate,
   type Label,
-  type ParseResult,
   type RunName,
 } from '../core/eval-set.js';
 import {
@@ -73,6 +69,7 @@ import {
   type RunManifest,
   type SnapshotSources,
 } from '../core/eval-run.js';
+import { appendRows, completeRows, readOptional, readParsed, repairAppendedFile, sha256, writeAtomic } from './eval-files.js';
 
 // ============================================================================
 // EVAL DIRECTORY
@@ -114,55 +111,6 @@ export function evalPaths(dir: string): EvalPaths {
     },
   };
 }
-
-/** Parse a required file; every parse error becomes one thrown message. */
-function readParsed<T>(file: string, parse: (text: string) => ParseResult<T>): T {
-  if (!existsSync(file)) throw new Error(`${file} does not exist`);
-  const result = parse(readFileSync(file, 'utf8'));
-  if (result.kind === 'err') throw new Error(formatParseErrors(file, result.errors));
-  return result.value;
-}
-
-function readOptional<T>(file: string, parse: (text: string) => ParseResult<T>, absent: T): T {
-  return existsSync(file) ? readParsed(file, parse) : absent;
-}
-
-/**
- * Parse a file this command appends to. A write interrupted mid-line leaves
- * a torn last line; it is not a row, so the rows before it still read.
- */
-const completeRows =
-  <T>(parse: (text: string) => ParseResult<T>) =>
-  (text: string): ParseResult<T> =>
-    parse(splitTornTail(text).complete);
-
-const appendRow = (file: string, row: Record<string, unknown>): void =>
-  appendFileSync(file, `${JSON.stringify(row)}\n`, 'utf8');
-
-function writeAtomic(file: string, text: string): void {
-  const tmp = `${file}.tmp-${process.pid}`;
-  writeFileSync(tmp, text, 'utf8');
-  renameSync(tmp, file);
-}
-
-/**
- * Make a file safe to append a row to: drop a torn last line (an earlier
- * write that was interrupted), and end the last row with a newline. Without
- * this the next row would be glued onto the torn one and both would be lost.
- */
-function repairAppendedFile(file: string, log: (line: string) => void): void {
-  if (!existsSync(file)) return;
-  const text = readFileSync(file, 'utf8');
-  const { complete, torn } = splitTornTail(text);
-  if (torn !== null) {
-    writeAtomic(file, complete);
-    log(`${file}: dropped an incomplete last line left by an interrupted write`);
-  } else if (text !== '' && !text.endsWith('\n')) {
-    appendFileSync(file, '\n', 'utf8');
-  }
-}
-
-export const sha256 = (text: string): string => createHash('sha256').update(text).digest('hex');
 
 export type EvalSet = Readonly<{ cases: readonly EvalCase[]; settings: EvalSettings }>;
 
@@ -279,7 +227,7 @@ export async function answerCases(deps: {
     try {
       const memory = await context(evalCase.question);
       const reply = await llm(buildAnswerPrompt(evalCase.question, memory.text, manifest.project, today));
-      appendRow(paths.answers, {
+      appendRows(paths.answers, [{
         id: evalCase.id,
         answer: reply.content,
         prompt_tokens: reply.promptTokens,
@@ -287,7 +235,7 @@ export async function answerCases(deps: {
         context_chars: memory.text.length,
         recall: memory.recall,
         answered_at: new Date().toISOString(),
-      });
+      }]);
       answered++;
       log(`${evalCase.id}: answered (${reply.promptTokens ?? '?'} prompt tokens)`);
     } catch (err) {
@@ -417,7 +365,7 @@ export async function scoreRuns(deps: {
         log(`${loaded.run}/${evalCase.id}: ${judgement}`);
         continue;
       }
-      appendRow(loaded.paths.scores, judgementToRow(judgement));
+      appendRows(loaded.paths.scores, [judgementToRow(judgement)]);
       scored.push({ evalCase, answer: plan.answer, judgement });
       log(`${loaded.run}/${evalCase.id}: judged`);
     }
