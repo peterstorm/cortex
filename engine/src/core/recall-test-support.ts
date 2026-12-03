@@ -76,12 +76,15 @@ export const DEFAULT_SETTINGS: RetrievalSettings = present(
     band: 0.05,
     semantic_limit: 20,
     keyword_floor: 0.3,
-    distinct: { same_type: 0.9, cross_type: 0.95 },
+    distinct: { same_type: 0.95, cross_type: 0.9 },
     inject_limit: 5,
     ranked_limit: 10,
   }),
   'settings',
 );
+
+/** A sha256 digest as run.json records it. */
+export const digestArb = fc.stringMatching(/^[0-9a-f]{64}$/);
 
 export const recallManifest = (overrides: Partial<RecallRunManifest> = {}): RecallRunManifest => ({
   run: runName('before'),
@@ -176,14 +179,22 @@ export const pairedRunsArb = fc
     after: pairs.map(({ recallCase: c, labels, after }) => scoreCase(c, after, labels)),
   }));
 
+/** A cosine as JSON carries it: in [-1, 1], no -0. */
+const cosineArb = fc.double({ min: -1, max: 1, noNaN: true }).map((x) => (x === 0 ? 0 : x));
+/** A pair of distinct-recall bars: 0 < cross_type <= same_type <= 1. */
+const distinctBarsArb = fc
+  .tuple(fc.double({ min: 0.01, max: 1, noNaN: true }), fc.double({ min: 0.01, max: 1, noNaN: true }))
+  .map(([a, b]) => ({ same_type: Math.max(a, b), cross_type: Math.min(a, b) }));
+
+/** Settings a run.json can hold: every threshold in its range. */
 export const settingsArb: fc.Arbitrary<RetrievalSettings> = fc
   .record({
-    floor: finiteArb,
-    band: finiteArb,
-    semantic_limit: fc.nat({ max: 100 }),
-    keyword_floor: finiteArb,
-    distinct: fc.option(fc.record({ same_type: finiteArb, cross_type: finiteArb }), { nil: null }),
-    inject_limit: fc.nat({ max: 20 }),
-    ranked_limit: fc.nat({ max: 100 }),
+    floor: cosineArb,
+    band: fc.double({ min: 0, max: 2, noNaN: true }).map((x) => (x === 0 ? 0 : x)),
+    semantic_limit: fc.integer({ min: 1, max: 100 }),
+    keyword_floor: cosineArb,
+    distinct: fc.option(distinctBarsArb, { nil: null }),
+    inject_limit: fc.integer({ min: 1, max: 20 }),
+    ranked_limit: fc.integer({ min: 1, max: 100 }),
   })
   .map((row) => present(parseSettings(row), 'settings'));

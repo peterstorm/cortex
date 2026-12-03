@@ -15,7 +15,8 @@ import { getCurrentBranch } from '../infra/git-context.js';
 import { locate, mergeStrayProjectDbs } from '../project-session.js';
 import { defaultEvalDir } from './eval.js';
 import { endpointLlm, resolveEvalEndpoint, snapshotMemory } from './eval-adapters.js';
-import { baselineOf, regressions } from '../core/recall-bench.js';
+import { benchVerdict, renderVerdict, type BenchVerdict } from '../core/recall-bench.js';
+import { renderSweep } from '../core/recall-report.js';
 import { benchMemory, loadBench, readBaseline, renderBench, runBench, writeBaseline } from './recall-bench.js';
 import {
   describeLoadedSet,
@@ -230,16 +231,29 @@ async function handleJudge(
     : { kind: 'failed', output, error: 'some cases could not be judged; run the same command again to retry them' };
 }
 
+/** How a benchmark verdict ends the command: held or written succeed, anything else fails with the report. */
+export function benchResult(verdict: BenchVerdict, report: string): CommandResult {
+  const output = [report, '', renderVerdict(verdict)].join('\n');
+  return match(verdict)
+    .returnType<CommandResult>()
+    .with({ kind: 'held' }, { kind: 'accepted' }, () => ({ kind: 'succeeded', output }))
+    .with({ kind: 'regressed' }, () => ({ kind: 'failed', output, error: 'the recall benchmark regressed' }))
+    .with({ kind: 'degraded' }, () => ({
+      kind: 'failed',
+      output,
+      error: 'the recall benchmark run is degraded: the baseline was neither checked nor written',
+    }))
+    .exhaustive();
+}
+
 async function handleBench(command: Extract<EvalRecallCommand, { kind: 'bench' }>): Promise<CommandResult> {
   const bench = loadBench();
   const memory = await benchMemory(bench);
   try {
     const scored = await runBench(bench, memory);
-    const current = baselineOf(scored.metrics);
-    if (command.writeBaseline) writeBaseline(current);
-    const regressed = command.writeBaseline ? [] : regressions(readBaseline(), current);
-    const output = [renderBench(scored), '', regressed.length === 0 ? 'baseline: held' : `baseline: REGRESSED\n${regressed.map((r) => `  ${r}`).join('\n')}`].join('\n');
-    return regressed.length === 0 ? { kind: 'succeeded', output } : { kind: 'failed', output, error: 'the recall benchmark regressed' };
+    const verdict = benchVerdict(scored, command.writeBaseline ? { kind: 'write' } : { kind: 'check', baseline: readBaseline() });
+    if (verdict.kind === 'accepted') writeBaseline(verdict.baseline);
+    return benchResult(verdict, renderBench(scored));
   } finally {
     memory.dbs.close();
   }
@@ -268,7 +282,7 @@ export async function handleEvalRecall(args: string[]): Promise<CommandResult> {
       })
       .with({ kind: 'sweep' }, async (c) => {
         const paths = pathsOf(c);
-        return { kind: 'succeeded', output: await sweepRun(paths, loadRecallSet(paths), loadRun(paths, c.run), c.split) };
+        return { kind: 'succeeded', output: renderSweep(await sweepRun(paths, loadRecallSet(paths), loadRun(paths, c.run), c.split)) };
       })
       .exhaustive();
   } catch (err) {

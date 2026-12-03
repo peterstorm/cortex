@@ -32,6 +32,7 @@ import { embedLocal } from '../infra/local-embed.js';
 import { cosineSimilarity, rankBySimilarity, STOP_WORDS, extractUnigrams } from '../core/similarity.js';
 import { distinctFacts } from '../core/restatement.js';
 import type { SameFactCosine } from '../core/calibration.js';
+import type { PromptRecallTuning } from '../core/prompt-recall-tuning.js';
 import { buildQueryEmbeddingText } from '../core/extraction.js';
 import { sanitizeSurfaceText } from '../core/surface.js';
 import { admitAll, type MemoryAdmission } from '../core/admission.js';
@@ -328,30 +329,7 @@ export function executePromptRecall(
   return merged;
 }
 
-/**
- * The thresholds the semantic path selects by. The hook always uses
- * DEFAULT_PROMPT_RECALL_TUNING (config.ts and the constants above); the
- * recall eval's sweep re-selects one gathered prompt under many of them, so
- * a threshold change is measured before it is made.
- */
-export type PromptRecallTuning = Readonly<{
-  /** Cosine a semantic hit must reach. */
-  floor: number;
-  /** Semantic hits are kept within this cosine of the best one. */
-  band: number;
-  /** At most this many semantic hits. */
-  semanticLimit: number;
-  /**
-   * A strict keyword hit whose own embedding scores under this is dropped.
-   * MIN_COSINE_SCORE, the score under which even an explicit /recall shows
-   * nothing, not the semantic floor: matching every keyword is evidence of
-   * its own, the embedding only must not refute it.
-   */
-  keywordFloor: number;
-  /** The restatement bars distinct recall drops copies of a hit by; null = off. */
-  distinct: SameFactCosine | null;
-}>;
-
+/** The tuning the hook selects under: config.ts and the constants above. */
 export const DEFAULT_PROMPT_RECALL_TUNING: PromptRecallTuning = {
   floor: SEMANTIC_COSINE_FLOOR,
   band: SEMANTIC_RELATIVE_BAND,

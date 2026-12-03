@@ -8,7 +8,8 @@ import { describe, expect, test } from 'vitest';
 import * as fc from 'fast-check';
 import { admitAll } from '../core/admission.js';
 import { createMemory, type Memory } from '../core/types.js';
-import { selectPromptRecall, type PromptRecallInputs, type PromptRecallTuning } from './prompt-recall.js';
+import type { PromptRecallTuning } from '../core/prompt-recall-tuning.js';
+import { selectPromptRecall, type PromptRecallInputs } from './prompt-recall.js';
 
 const DIMS = 6;
 

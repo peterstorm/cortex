@@ -2,21 +2,24 @@ import { describe, expect, test } from 'bun:test';
 import * as fc from 'fast-check';
 import {
   activeSuccessor,
+  currentJudgements,
+  DEFAULT_POOL_DEPTH,
   describeRecallSet,
   gainOf,
   isRelevant,
   judgedLabelToRow,
   latestJudgements,
+  MAX_POOL_DEPTH,
   mergeLabelSources,
   parseHumanLabelRow,
   parseJudgedLabelRow,
   parseJudgedLabels,
+  parsePoolDepth,
   parseRecallCaseRow,
   RECALL_CASE_KINDS,
   RELEVANCES,
   resolveLabels,
   type JudgedLabel,
-  type LabelledMemory,
   type MemoryStanding,
   type Relevance,
 } from './recall-eval.js';
@@ -370,34 +373,106 @@ describe('mergeLabelSources', () => {
     labelled.map((l, i) => judged(judgedRow({ ...l, key: `k${i}` }))),
   );
 
-  test('a person label always wins over the judge for the same memory (property)', () => {
+  test('where a person label lands, it stands, whatever the judge said anywhere (property)', () => {
     fc.assert(
-      fc.property(humanArb, judgedArb, (human, judgedLabels) => {
-        const merged = mergeLabelSources(human, judgedLabels);
-        for (const h of human) expect(merged.filter((m) => m.memory === h.memory)).toEqual([{ memory: h.memory, relevance: h.relevance }]);
+      fc.property(standingArb, humanArb, judgedArb, (standing, human, judgedLabels) => {
+        const merged = mergeLabelSources(human, judgedLabels, standing, 'pooled');
+        const fromHuman = resolveLabels(human, standing, 'pooled').labels;
+        for (const [id, relevance] of fromHuman) expect(merged.labels.get(id)).toBe(relevance);
       }),
     );
   });
 
-  test('the judge fills in every memory no person labelled (property)', () => {
+  test('the judge fills in exactly the active memories no person label reaches (property)', () => {
     fc.assert(
-      fc.property(humanArb, judgedArb, (human, judgedLabels) => {
-        const merged = mergeLabelSources(human, judgedLabels);
+      fc.property(standingArb, humanArb, judgedArb, (standing, human, judgedLabels) => {
+        const merged = mergeLabelSources(human, judgedLabels, standing, 'complete');
         const byPerson = new Set(human.map((h) => h.memory));
-        for (const j of judgedLabels.filter((l) => !byPerson.has(l.memory))) {
-          expect(merged.filter((m) => m.memory === j.memory)).toEqual([{ memory: j.memory, relevance: j.relevance }]);
-        }
-        expect(new Set(merged.map((m) => m.memory))).toEqual(new Set([...byPerson, ...judgedLabels.map((l) => l.memory)]));
+        const fromHuman = resolveLabels(human, standing, 'complete').labels;
+        const fromJudge = resolveLabels(judgedLabels.filter((l) => !byPerson.has(l.memory)), standing, 'complete').labels;
+        for (const [id, relevance] of fromJudge) if (!fromHuman.has(id)) expect(merged.labels.get(id)).toBe(relevance);
+        expect(new Set(merged.labels.keys())).toEqual(new Set([...fromHuman.keys(), ...fromJudge.keys()]));
+        expect(merged.completeness).toBe('complete');
       }),
     );
   });
 
-  test('a person calling a memory irrelevant overrules the judge calling it an answer, through resolution too', () => {
-    const merged: readonly LabelledMemory[] = mergeLabelSources(
+  test('a person calling a memory irrelevant overrules the judge calling it an answer', () => {
+    const merged = mergeLabelSources(
       [{ case: caseId('c1'), memory: 'm1', relevance: 'irrelevant' }],
       [judged(judgedRow({ memory: 'm1', relevance: 'answers' }))],
+      ALL_ACTIVE,
+      'pooled',
     );
-    expect(resolveLabels(merged, ALL_ACTIVE, 'pooled').labels).toEqual(new Map([['m1', 'irrelevant']]));
+    expect(merged.labels).toEqual(new Map([['m1', 'irrelevant']]));
+  });
+
+  test("a judge label on a superseded memory does not outrank a person's label on its replacement", () => {
+    const merged = mergeLabelSources(
+      [{ case: caseId('c1'), memory: 'new', relevance: 'irrelevant' }],
+      [judged(judgedRow({ memory: 'old', relevance: 'answers' }))],
+      standingOf({ old: 'new', new: 'active' }),
+      'pooled',
+    );
+    expect(merged).toEqual({ completeness: 'pooled', labels: new Map([['new', 'irrelevant']]), gone: [] });
+  });
+
+  test('labels that resolve to nothing are listed as gone, from either source', () => {
+    const merged = mergeLabelSources(
+      [{ case: caseId('c1'), memory: 'archived', relevance: 'answers' }],
+      [judged(judgedRow({ memory: 'pruned', relevance: 'related' }))],
+      standingOf({}),
+      'pooled',
+    );
+    expect(merged).toEqual({ completeness: 'pooled', labels: new Map(), gone: ['archived', 'pruned'] });
+  });
+});
+
+describe('currentJudgements', () => {
+  const judgementsArb = fc
+    .uniqueArray(judgedRowArb, { selector: (r) => Date.parse(r.judged_at), maxLength: 12 })
+    .map((rows) => rows.map(judged));
+  /** Today's key per memory: one of the keys the rows use, or unreadable. */
+  const keyTodayArb = fc
+    .array(fc.constantFrom<string | null>('k1', 'k2', 'k3', null), { minLength: MEMORY_IDS.length, maxLength: MEMORY_IDS.length })
+    .map((keys) => (memory: string) => keys[MEMORY_IDS.indexOf(memory)] ?? null);
+
+  test("keeps the case's latest judgement under each key, and only those under today's key (property)", () => {
+    fc.assert(
+      fc.property(judgementsArb, keyTodayArb, (all, keyToday) => {
+        const current = currentJudgements(all, caseId('c1'), keyToday);
+        const latest = latestJudgements(all.filter((l) => l.case === 'c1'));
+        expect(current).toEqual(latest.filter((l) => l.key === keyToday(l.memory)));
+        for (const l of current) expect(l.case).toBe(caseId('c1'));
+      }),
+    );
+  });
+
+  test('a memory that cannot be read has no current judgement', () => {
+    const label = judged(judgedRow({ memory: 'm1', key: 'k1' }));
+    expect(currentJudgements([label], caseId('c1'), () => null)).toEqual([]);
+  });
+
+  test('a judgement under a key the prompt or memory has since moved on from is not current', () => {
+    const label = judged(judgedRow({ memory: 'm1', key: 'k1' }));
+    expect(currentJudgements([label], caseId('c1'), () => 'k2')).toEqual([]);
+    expect(currentJudgements([label], caseId('c1'), () => 'k1')).toEqual([label]);
+  });
+});
+
+describe('parsePoolDepth', () => {
+  test('takes exactly the whole numbers from 1 to the maximum (property)', () => {
+    fc.assert(
+      fc.property(fc.oneof(fc.integer({ min: -5, max: MAX_POOL_DEPTH + 5 }), fc.double({ noNaN: false })), (raw) => {
+        const valid = Number.isInteger(raw) && raw >= 1 && raw <= MAX_POOL_DEPTH;
+        expect(parsePoolDepth(raw) === null).toBe(!valid);
+        if (valid) expect(Number(parsePoolDepth(raw))).toBe(raw);
+      }),
+    );
+  });
+
+  test('the default depth is a valid depth', () => {
+    expect(parsePoolDepth(DEFAULT_POOL_DEPTH)).toBe(DEFAULT_POOL_DEPTH);
   });
 });
 

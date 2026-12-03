@@ -31,24 +31,10 @@ import {
 // DOMAIN TYPES
 // ============================================================================
 
+export const RECALL_CASE_KINDS = ['exact', 'paraphrase', 'several', 'distractor', 'changed', 'cross_scope', 'nothing'] as const;
+
 /** What a case probes. `nothing` cases expect no memory at all. */
-export type RecallCaseKind =
-  | 'exact'
-  | 'paraphrase'
-  | 'several'
-  | 'distractor'
-  | 'changed'
-  | 'cross_scope'
-  | 'nothing';
-export const RECALL_CASE_KINDS: readonly RecallCaseKind[] = [
-  'exact',
-  'paraphrase',
-  'several',
-  'distractor',
-  'changed',
-  'cross_scope',
-  'nothing',
-] as const;
+export type RecallCaseKind = (typeof RECALL_CASE_KINDS)[number];
 
 export type RecallCase = Readonly<{
   id: CaseId;
@@ -57,8 +43,9 @@ export type RecallCase = Readonly<{
   prompt: string;
 }>;
 
-export type Relevance = 'answers' | 'related' | 'stale' | 'irrelevant';
-export const RELEVANCES: readonly Relevance[] = ['answers', 'related', 'stale', 'irrelevant'] as const;
+export const RELEVANCES = ['answers', 'related', 'stale', 'irrelevant'] as const;
+
+export type Relevance = (typeof RELEVANCES)[number];
 
 /** Graded gain for nDCG: answering counts double; stale and irrelevant count nothing. */
 export function gainOf(relevance: Relevance): number {
@@ -226,6 +213,20 @@ export function latestJudgements(judged: readonly JudgedLabel[]): readonly Judge
   return [...latest.values()];
 }
 
+/**
+ * The judge's labels that still apply to one case: the latest judgement
+ * under each key, kept only while its key is the one the judge would be asked
+ * under today (`keyToday`: null for a memory that cannot be read). A key
+ * holds the memory's text, so at most one judgement per memory is current.
+ */
+export function currentJudgements(
+  judged: readonly JudgedLabel[],
+  recallCase: CaseId,
+  keyToday: (memory: string) => string | null,
+): readonly JudgedLabel[] {
+  return latestJudgements(judged.filter((l) => l.case === recallCase)).filter((l) => l.key === keyToday(l.memory));
+}
+
 // ============================================================================
 // LABEL RESOLUTION
 // ============================================================================
@@ -287,21 +288,48 @@ export function resolveLabels(
 }
 
 /**
- * A case's labels from both sources: every human label, then the judge's
- * label for any memory a person did not label. `judged` holds only the
- * judge's current labels: the shell keeps a judgement only while its key
- * matches the prompt it would ask today.
+ * A case's labels from both sources, by the active memory each speaks for.
+ * A person's label always wins: the judge's label on a memory a person
+ * labelled is dropped, and each source is resolved through supersession on
+ * its own, so a judge label on a predecessor cannot outrank a person's label
+ * on the memory that replaced it. `judged` is the judge's current labels
+ * (currentJudgements).
  */
 export function mergeLabelSources(
   human: readonly HumanLabel[],
   judged: readonly JudgedLabel[],
-): readonly LabelledMemory[] {
+  standing: (id: string) => MemoryStanding,
+  completeness: Completeness,
+): CaseLabels {
   const byHuman = new Set(human.map((l) => l.memory));
-  return [
-    ...human.map(({ memory, relevance }) => ({ memory, relevance })),
-    ...judged.filter((l) => !byHuman.has(l.memory)).map(({ memory, relevance }) => ({ memory, relevance })),
-  ];
+  const fromHuman = resolveLabels(human, standing, completeness);
+  const fromJudge = resolveLabels(
+    judged.filter((l) => !byHuman.has(l.memory)),
+    standing,
+    completeness,
+  );
+  return {
+    completeness,
+    labels: new Map([...fromJudge.labels, ...fromHuman.labels]),
+    gone: [...fromHuman.gone, ...fromJudge.gone],
+  };
 }
+
+// ============================================================================
+// POOLING
+// ============================================================================
+
+/** How deep into /recall's ranking a pool reaches: a whole number from 1 to MAX_POOL_DEPTH. */
+export type PoolDepth = number & { readonly __brand: 'PoolDepth' };
+
+export const MAX_POOL_DEPTH = 50;
+
+export function parsePoolDepth(raw: number): PoolDepth | null {
+  return Number.isInteger(raw) && raw >= 1 && raw <= MAX_POOL_DEPTH ? (raw as PoolDepth) : null;
+}
+
+/** /recall's default listing: what a person would have read. */
+export const DEFAULT_POOL_DEPTH = 10 as PoolDepth;
 
 // ============================================================================
 // DESCRIPTION

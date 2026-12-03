@@ -11,67 +11,92 @@
  * Pure functional core — no I/O.
  */
 
+import { parseSameFactCosine } from './calibration.js';
 import { parseCaseId, parseJsonl, parseJsonObject, parseRunName, type CaseId, type ParseResult, type Row, type RunName } from './eval-set.js';
 import type { SnapshotSources } from './eval-run.js';
+import type { PromptRecallTuning } from './prompt-recall-tuning.js';
 import { isRecallPath, type RecallPath } from './types.js';
 
 // ============================================================================
 // SETTINGS
 // ============================================================================
 
-/** The retrieval thresholds a run used: the code's defaults, or a sweep point. */
-export type RetrievalSettings = Readonly<{
-  floor: number;
-  band: number;
-  semanticLimit: number;
-  keywordFloor: number;
-  /** Restatement bars of distinct recall, or null when off. */
-  distinct: Readonly<{ sameType: number; crossType: number }> | null;
-  injectLimit: number;
-  rankedLimit: number;
-}>;
+/**
+ * The retrieval settings a run used: prompt recall's tuning (the code's
+ * defaults, or a sweep point), how many memories the hook injects at most,
+ * and how deep /recall's ranking is read.
+ */
+export type RetrievalSettings = PromptRecallTuning & Readonly<{ injectLimit: number; rankedLimit: number }>;
+
+/** The settings that are one number each: every setting but the distinct-recall bars. */
+export type NumericSetting = Exclude<keyof RetrievalSettings, 'distinct'>;
+
+const isNumber = (raw: unknown): raw is number => typeof raw === 'number' && Number.isFinite(raw);
+
+type NumericField = Readonly<{ row: string; valid: (n: number) => boolean; rule: string }>;
+
+const cosineBar: Omit<NumericField, 'row'> = { valid: (n) => n >= -1 && n <= 1, rule: 'a cosine in [-1, 1]' };
+const count: Omit<NumericField, 'row'> = { valid: (n) => Number.isInteger(n) && n >= 1, rule: 'a whole number of at least 1' };
+
+/**
+ * Every numeric setting: its run.json name and the values it may take. A
+ * Record over NumericSetting, so a setting added to RetrievalSettings does not
+ * compile until it has a row name and a rule; serialising, parsing and
+ * diffing all read this one table.
+ */
+export const NUMERIC_SETTINGS: Readonly<Record<NumericSetting, NumericField>> = {
+  floor: { row: 'floor', ...cosineBar },
+  band: { row: 'band', valid: (n) => n >= 0, rule: 'a cosine distance of at least 0' },
+  semanticLimit: { row: 'semantic_limit', ...count },
+  keywordFloor: { row: 'keyword_floor', ...cosineBar },
+  injectLimit: { row: 'inject_limit', ...count },
+  rankedLimit: { row: 'ranked_limit', ...count },
+};
+
+const NUMERIC_SETTING_NAMES = Object.keys(NUMERIC_SETTINGS) as readonly NumericSetting[];
+
+/** run.json's name for the distinct-recall bars. */
+const DISTINCT_ROW = 'distinct';
 
 export function settingsToRow(s: RetrievalSettings): Record<string, unknown> {
   return {
-    floor: s.floor,
-    band: s.band,
-    semantic_limit: s.semanticLimit,
-    keyword_floor: s.keywordFloor,
-    distinct: s.distinct === null ? null : { same_type: s.distinct.sameType, cross_type: s.distinct.crossType },
-    inject_limit: s.injectLimit,
-    ranked_limit: s.rankedLimit,
+    ...Object.fromEntries(NUMERIC_SETTING_NAMES.map((name) => [NUMERIC_SETTINGS[name].row, s[name]])),
+    [DISTINCT_ROW]: s.distinct === null ? null : { same_type: s.distinct.sameType, cross_type: s.distinct.crossType },
   };
 }
-
-const isNumber = (raw: unknown): raw is number => typeof raw === 'number' && Number.isFinite(raw);
 
 function parseDistinct(raw: unknown): RetrievalSettings['distinct'] | undefined {
   if (raw === null) return null;
   if (typeof raw !== 'object') return undefined;
   const row = raw as Row;
-  return isNumber(row.same_type) && isNumber(row.cross_type)
-    ? { sameType: row.same_type, crossType: row.cross_type }
-    : undefined;
+  if (!isNumber(row.same_type) || !isNumber(row.cross_type)) return undefined;
+  const bars = parseSameFactCosine(row.same_type, row.cross_type);
+  return bars.ok ? bars.value : undefined;
 }
 
+/** Every numeric setting of a run.json row, or null when one is missing or out of range. */
+function parseNumericSettings(row: Row): Readonly<Record<NumericSetting, number>> | null {
+  const values = new Map<NumericSetting, number>();
+  for (const name of NUMERIC_SETTING_NAMES) {
+    const { row: key, valid } = NUMERIC_SETTINGS[name];
+    const value = row[key];
+    if (!isNumber(value) || !valid(value)) return null;
+    values.set(name, value);
+  }
+  // The loop set every NumericSetting or returned.
+  return Object.fromEntries(values) as Record<NumericSetting, number>;
+}
+
+/** run.json's settings, each in its range, the distinct bars a valid SameFactCosine; null otherwise. */
 export function parseSettings(raw: unknown): RetrievalSettings | null {
   if (typeof raw !== 'object' || raw === null) return null;
   const row = raw as Row;
-  const distinct = parseDistinct(row.distinct);
-  const numbers = [row.floor, row.band, row.semantic_limit, row.keyword_floor, row.inject_limit, row.ranked_limit];
-  if (!numbers.every(isNumber) || distinct === undefined) return null;
-  return {
-    floor: row.floor as number,
-    band: row.band as number,
-    semanticLimit: row.semantic_limit as number,
-    keywordFloor: row.keyword_floor as number,
-    distinct,
-    injectLimit: row.inject_limit as number,
-    rankedLimit: row.ranked_limit as number,
-  };
+  const numbers = parseNumericSettings(row);
+  const distinct = parseDistinct(row[DISTINCT_ROW]);
+  return numbers === null || distinct === undefined ? null : { ...numbers, distinct };
 }
 
-/** Which settings differ between two runs, by name; [] when none. */
+/** Which settings differ between two runs, by run.json name; [] when none. */
 export function differingSettings(a: RetrievalSettings, b: RetrievalSettings): readonly string[] {
   const rowA = settingsToRow(a);
   const rowB = settingsToRow(b);
@@ -129,6 +154,13 @@ export function recallManifestToRow(m: RecallRunManifest): Record<string, unknow
 const optionalString = (raw: unknown): string | null | undefined =>
   raw === null ? null : typeof raw === 'string' ? raw : undefined;
 
+/** A snapshot digest as run.json records it: a sha256, in lowercase hex. */
+const isDigest = (raw: unknown): raw is string => typeof raw === 'string' && /^[0-9a-f]{64}$/.test(raw);
+
+const optionalDigest = (raw: unknown): string | null | undefined => (raw === null ? null : isDigest(raw) ? raw : undefined);
+
+const isTimestamp = (raw: unknown): raw is string => typeof raw === 'string' && !Number.isNaN(Date.parse(raw));
+
 function parseRecallRunMemory(raw: unknown): RecallRunMemory | null {
   if (typeof raw !== 'object' || raw === null) return null;
   const row = raw as Row;
@@ -136,11 +168,13 @@ function parseRecallRunMemory(raw: unknown): RecallRunMemory | null {
   const digests = (row.digests ?? null) as Row | null;
   if (sources === null || digests === null || typeof row.branch !== 'string') return null;
   const global = optionalString(sources.global);
-  const globalDigest = optionalString(digests.global);
+  const globalDigest = optionalDigest(digests.global);
   const copiedFrom = row.copied_from === null ? null : parseRunName(row.copied_from);
   const sessions = row.excluded_sessions;
   if (typeof sources.project !== 'string' || global === undefined) return null;
-  if (typeof digests.project !== 'string' || globalDigest === undefined) return null;
+  if (!isDigest(digests.project) || globalDigest === undefined) return null;
+  // A global digest exactly when a global database was snapshotted.
+  if ((global === null) !== (globalDigest === null)) return null;
   if (copiedFrom === null && row.copied_from !== null) return null;
   if (!isNumber(row.excluded_memories) || !Array.isArray(sessions) || !sessions.every((s) => typeof s === 'string')) {
     return null;
@@ -168,21 +202,11 @@ export function parseRecallManifest(text: string): ParseResult<RecallRunManifest
   if (!memory) return fail('memory must describe the snapshot the run read');
   if (!settings) return fail('settings must hold every retrieval threshold');
   if (commit === undefined) return fail('cortex_commit must be a string or null');
-  for (const key of ['project', 'embedding_model', 'created_at'] as const) {
-    if (typeof row[key] !== 'string') return fail(`${key} must be a string`);
-  }
-  return {
-    kind: 'ok',
-    value: {
-      run,
-      project: row.project as string,
-      memory,
-      settings,
-      embeddingModel: row.embedding_model as string,
-      cortexCommit: commit,
-      createdAt: row.created_at as string,
-    },
-  };
+  const { project, embedding_model: embeddingModel, created_at: createdAt } = row;
+  if (typeof project !== 'string') return fail('project must be a string');
+  if (typeof embeddingModel !== 'string') return fail('embedding_model must be a string');
+  if (!isTimestamp(createdAt)) return fail('created_at must be a timestamp');
+  return { kind: 'ok', value: { run, project, memory, settings, embeddingModel, cortexCommit: commit, createdAt } };
 }
 
 // ============================================================================
@@ -191,12 +215,21 @@ export function parseRecallManifest(text: string): ParseResult<RecallRunManifest
 
 export type RankedMemory = Readonly<{ id: string; score: number }>;
 
+/**
+ * What the hook injected for one case, and the path that chose it. A
+ * keyword-fallback injection carries why prompt recall degraded (the
+ * embedder's or database's error): the only trace of what broke.
+ */
+export type InjectResult =
+  | Readonly<{ path: Exclude<RecallPath, 'keyword-fallback'>; memories: readonly string[] }>
+  | Readonly<{ path: 'keyword-fallback'; memories: readonly string[]; reason: string }>;
+
 /** What one case retrieved in a run. */
 export type CaseResult = Readonly<{
   id: CaseId;
   /** The prompt as the run asked it: a case edited since the run no longer matches it. */
   prompt: string;
-  inject: Readonly<{ path: RecallPath; memories: readonly string[] }>;
+  inject: InjectResult;
   ranked: Readonly<{ method: 'semantic' | 'keyword'; memories: readonly RankedMemory[] }>;
   redundant: number;
 }>;
@@ -205,10 +238,21 @@ export function caseResultToRow(r: CaseResult): Record<string, unknown> {
   return {
     id: r.id,
     prompt: r.prompt,
-    inject: { path: r.inject.path, memories: [...r.inject.memories] },
+    inject: { ...r.inject, memories: [...r.inject.memories] },
     ranked: { method: r.ranked.method, memories: r.ranked.memories.map(({ id, score }) => ({ id, score })) },
     redundant: r.redundant,
   };
+}
+
+/** results.jsonl's inject object: a path and memory ids, and a reason exactly on keyword-fallback. */
+function parseInject(raw: unknown): InjectResult | null {
+  if (typeof raw !== 'object' || raw === null) return null;
+  const row = raw as Row;
+  const { path, reason } = row;
+  const memories = stringList(row.memories);
+  if (memories === null || !isRecallPath(path)) return null;
+  if (path === 'keyword-fallback') return typeof reason === 'string' ? { path, memories, reason } : null;
+  return reason === undefined ? { path, memories } : null;
 }
 
 const stringList = (raw: unknown): readonly string[] | null =>
@@ -233,16 +277,15 @@ export function parseCaseResultRow(row: Row): CaseResult | string {
   const id = parseCaseId(row.id);
   if (!id) return 'id must be a case id';
   if (typeof row.prompt !== 'string') return `${id}: prompt must be a string`;
-  const inject = (row.inject ?? null) as Row | null;
-  const injected = inject === null ? null : stringList(inject.memories);
-  if (inject === null || !isRecallPath(inject.path) || injected === null) return `${id}: inject must hold a path and memory ids`;
+  const inject = parseInject(row.inject);
+  if (inject === null) return `${id}: inject must hold a path and memory ids, and a reason exactly on keyword-fallback`;
   const ranked = parseRanked(row.ranked);
   if (ranked === null) return `${id}: ranked must hold a method and scored memory ids`;
   if (!isNumber(row.redundant)) return `${id}: redundant must be a number`;
   // Retrieval never repeats a memory; a repeated id would count one relevant memory twice (recall above 1).
-  if (hasRepeat(injected)) return `${id}: inject lists a memory twice`;
+  if (hasRepeat(inject.memories)) return `${id}: inject lists a memory twice`;
   if (hasRepeat(ranked.memories.map((m) => m.id))) return `${id}: ranked lists a memory twice`;
-  return { id, prompt: row.prompt, inject: { path: inject.path, memories: injected }, ranked, redundant: row.redundant };
+  return { id, prompt: row.prompt, inject, ranked, redundant: row.redundant };
 }
 
 const hasRepeat = (ids: readonly string[]): boolean => new Set(ids).size !== ids.length;

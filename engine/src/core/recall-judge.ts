@@ -53,8 +53,11 @@ export function memoryJudgeText(memory: JudgedMemory): string {
   return `${fence(memory.summary)}\n${fence(memory.content)}`;
 }
 
-const byAge = (a: JudgedMemory, b: JudgedMemory) =>
-  a.createdAt === b.createdAt ? (a.id < b.id ? -1 : 1) : a.createdAt < b.createdAt ? -1 : 1;
+/** -1, 0 or 1 as `a` sorts before, with or after `b`. */
+const compare = (a: string, b: string): number => Number(a > b) - Number(a < b);
+
+/** Oldest first; ids break ties, so the order (and every alias) is total. */
+const byAge = (a: JudgedMemory, b: JudgedMemory): number => compare(a.createdAt, b.createdAt) || compare(a.id, b.id);
 
 /** Short stable aliases (M1, M2, …) keep long memory ids out of the prompt. */
 export function aliasMemories(memories: readonly JudgedMemory[]): readonly (readonly [string, JudgedMemory])[] {

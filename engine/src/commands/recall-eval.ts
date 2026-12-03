@@ -22,14 +22,13 @@ import { LOCAL_EMBED_MODEL } from '../config.js';
 import { parseEvalSettings, type CaseId, type EvalSettings, type RunName, type Split } from '../core/eval-set.js';
 import type { Llm, SnapshotSources } from '../core/eval-run.js';
 import {
+  currentJudgements,
   describeRecallSet,
   judgedLabelToRow,
-  latestJudgements,
   mergeLabelSources,
   parseHumanLabels,
   parseJudgedLabels,
   parseRecallCases,
-  resolveLabels,
   type CaseLabels,
   type HumanLabel,
   type JudgedLabel,
@@ -49,12 +48,13 @@ import {
 import { aliasMemories, buildRelevancePrompt, judgeKeyText, parseRelevanceReply, type JudgedMemory } from '../core/recall-judge.js';
 import { scoreCase, summarize } from '../core/recall-metrics.js';
 import {
+  pairResults,
   renderComparison,
   renderRunReport,
-  renderSweep,
   scoreRun,
   withAxis,
   type ScoredRun,
+  type Sweep,
   type SweepAxis,
   type SweepPoint,
 } from '../core/recall-report.js';
@@ -64,7 +64,7 @@ import { excludeSessions } from './eval-adapters.js';
 import {
   copySnapshot,
   currentSettings,
-  gatherFor,
+  gatherAll,
   injectedFrom,
   memoryLookup,
   memoryStanding,
@@ -250,24 +250,23 @@ const currentKey = (text: MemoryText, prompt: string, memory: string): string | 
 };
 
 /**
- * A case's labels in a run's memory: yours, then the judge's labels still
- * keyed by today's prompt and memory text, each resolved through supersession.
+ * A case's labels in a run's memory: yours, and the judge's labels still
+ * keyed by today's prompt and memory text, each resolved through supersession
+ * with yours winning (mergeLabelSources).
  */
 export function labelsIn(set: RecallSet, memory: RunMemory): (recallCase: RecallCase) => CaseLabels {
   const text = memoryLookup(memory.dbs);
-  const lookup = (id: string) => text(id)?.memory ?? null;
   const standing = memoryStanding(memory.dbs, (id) => {
-    const m = lookup(id);
+    const m = text(id)?.memory ?? null;
     return m !== null && memory.admit(m);
   });
-  const judged = latestJudgements(set.judged);
-  return (recallCase) => {
-    const current = judged.filter(
-      (l) => l.case === recallCase.id && l.key === currentKey(text, recallCase.prompt, l.memory),
+  return (recallCase) =>
+    mergeLabelSources(
+      set.human.filter((l) => l.case === recallCase.id),
+      currentJudgements(set.judged, recallCase.id, (id) => currentKey(text, recallCase.prompt, id)),
+      standing,
+      'pooled',
     );
-    const human = set.human.filter((l) => l.case === recallCase.id);
-    return resolveLabels(mergeLabelSources(human, current), standing, 'pooled');
-  };
 }
 
 /** Score a loaded run against today's labels. */
@@ -427,36 +426,48 @@ const SWEEP_AXES: readonly SweepAxis[] = [
 /**
  * Re-select each case's injected memories under each threshold, one axis at
  * a time, from one gathering per case. Only `split`'s cases (or all) are
- * swept: tuning against held_out leaves nothing to confirm it on.
+ * swept: tuning against held_out leaves nothing to confirm it on. A case
+ * edited since the run, or missing from it, is left out: its ranking answers
+ * another prompt, or there is none. A case whose gathering fell back to
+ * keyword search is named: no threshold moves it.
  */
 export async function sweepRun(
   paths: RecallEvalPaths,
   set: RecallSet,
   loaded: LoadedRun,
   split: Split | 'all',
-): Promise<string> {
+): Promise<Sweep> {
   const memory = openLoadedRun(paths, loaded);
   try {
     const labelsFor = labelsIn(set, memory);
-    const cases = set.cases.filter((c) => split === 'all' || c.split === split);
-    const ranked = new Map(loaded.results.map((r) => [r.id, r.ranked.memories.map((m) => m.id)]));
+    const { paired, edited, missing } = pairResults(
+      set.cases.filter((c) => split === 'all' || c.split === split),
+      loaded.results,
+    );
     const current = loaded.manifest.settings;
-    const gathered = await Promise.all(cases.map(async (c) => [c, await gatherFor(memory, c.prompt, current)] as const));
+    const gathered = await gatherAll(memory, paired.map(([c]) => c.prompt), current);
+    const swept = paired.map(([recallCase, result], i) => ({
+      recallCase,
+      gathered: gathered[i],
+      ranked: result.ranked.memories.map((m) => m.id),
+      labels: labelsFor(recallCase),
+    }));
     const scoreAt = (settings: RetrievalSettings): SweepPoint['summary'] =>
       summarize(
-        gathered.map(([c, g]) => {
-          const injected = injectedFrom(g, settings);
-          return scoreCase(
-            c,
-            { injected: injected.memories, ranked: ranked.get(c.id) ?? [], surface: loaded.surface, redundant: injected.redundant },
-            labelsFor(c),
-          );
+        swept.map((s) => {
+          const injected = injectedFrom(s.gathered, settings);
+          const retrieval = { injected: injected.memories, ranked: s.ranked, surface: loaded.surface, redundant: injected.redundant };
+          return scoreCase(s.recallCase, retrieval, s.labels);
         }),
       );
     const axes = SWEEP_AXES.map(
       (axis) => [axis, axis.values.map((value) => ({ value, summary: scoreAt(withAxis(current, axis.name, value)) }))] as const,
     );
-    return renderSweep(current, axes, split, cases.length);
+    const fallback = swept.flatMap((s) =>
+      s.gathered.path === 'keyword-fallback' ? [{ id: s.recallCase.id, reason: s.gathered.reason }] : [],
+    );
+    const goneLabels = swept.reduce((n, s) => n + s.labels.gone.length, 0);
+    return { current, split, swept: swept.length, axes, notes: { fallback, edited, missing, goneLabels } };
   } finally {
     memory.dbs.close();
   }

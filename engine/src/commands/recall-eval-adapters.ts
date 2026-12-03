@@ -14,13 +14,14 @@ import type { Database } from 'bun:sqlite';
 import { createHash } from 'node:crypto';
 import { copyFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
 import path from 'node:path';
+import { match } from 'ts-pattern';
 import { ACTIVE_COSINE_CALIBRATION } from '../config.js';
 import type { MemoryAdmission } from '../core/admission.js';
-import { sameFactCosine, type SameFactCosine } from '../core/calibration.js';
+import type { SameFactCosine } from '../core/calibration.js';
 import type { SnapshotSources } from '../core/eval-run.js';
 import type { CaseId } from '../core/eval-set.js';
 import type { MemoryStanding } from '../core/recall-eval.js';
-import type { CaseResult, RetrievalSettings, SnapshotDigests } from '../core/recall-eval-run.js';
+import type { CaseResult, InjectResult, RetrievalSettings, SnapshotDigests } from '../core/recall-eval-run.js';
 import type { JudgedMemory } from '../core/recall-judge.js';
 import { distinctFacts } from '../core/restatement.js';
 import { wrapInMarkers } from '../core/surface.js';
@@ -35,7 +36,6 @@ import {
   PROMPT_RECALL_LIMIT,
   selectPromptRecall,
   type GatheredPromptRecall,
-  type PromptRecallTuning,
 } from './prompt-recall.js';
 import { rankRecall } from './recall.js';
 
@@ -51,27 +51,7 @@ const RANKED_LIMIT = 10;
 
 /** The settings the hook and /recall use today. */
 export function currentSettings(): RetrievalSettings {
-  const t = DEFAULT_PROMPT_RECALL_TUNING;
-  return {
-    floor: t.floor,
-    band: t.band,
-    semanticLimit: t.semanticLimit,
-    keywordFloor: t.keywordFloor,
-    distinct: t.distinct === null ? null : { sameType: t.distinct.sameType, crossType: t.distinct.crossType },
-    injectLimit: PROMPT_RECALL_LIMIT,
-    rankedLimit: RANKED_LIMIT,
-  };
-}
-
-/** The prompt-recall tuning a settings record stands for. */
-function tuningOf(settings: RetrievalSettings): PromptRecallTuning {
-  return {
-    floor: settings.floor,
-    band: settings.band,
-    semanticLimit: settings.semanticLimit,
-    keywordFloor: settings.keywordFloor,
-    distinct: settings.distinct === null ? null : sameFactCosine(settings.distinct.sameType, settings.distinct.crossType),
-  };
+  return { ...DEFAULT_PROMPT_RECALL_TUNING, injectLimit: PROMPT_RECALL_LIMIT, rankedLimit: RANKED_LIMIT };
 }
 
 // ============================================================================
@@ -149,9 +129,14 @@ export function openRunMemory(options: {
   return runMemoryFrom(openSnapshot(options.snapshotDir, options.sources), options);
 }
 
-/** The bars a run counts injected restatements by: its own, else the model's calibration. */
+/**
+ * The bars a run counts injected restatements by: its own, else the model's
+ * calibration. A run with distinct recall off still has its restatements
+ * counted, by the bars that would have dropped them: that count is what
+ * tells whether turning it on would pay.
+ */
 const redundancyBars = (settings: RetrievalSettings): SameFactCosine | null =>
-  tuningOf(settings).distinct ?? ACTIVE_COSINE_CALIBRATION?.distinctRecall ?? null;
+  settings.distinct ?? ACTIVE_COSINE_CALIBRATION?.distinctRecall ?? null;
 
 /** Injected memories that restate an earlier injected one. */
 const countRedundant = (injected: readonly Memory[], bars: SameFactCosine | null): number =>
@@ -166,20 +151,28 @@ export const gatherFor = (memory: RunMemory, prompt: string, settings: Retrieval
     limit: settings.injectLimit,
   });
 
-function selectedFrom(gathered: GatheredPromptRecall, settings: RetrievalSettings): readonly Memory[] {
-  switch (gathered.path) {
-    case 'not-run':
-      return [];
-    case 'keyword-fallback':
-      return gathered.memories;
-    case 'semantic':
-      return selectPromptRecall(gathered.inputs, tuningOf(settings));
-    default: {
-      const unreachable: never = gathered;
-      return unreachable;
-    }
-  }
+/** Gather for every prompt in order, one after another: the embedder is one in-process model. */
+export async function gatherAll(
+  memory: RunMemory,
+  prompts: readonly string[],
+  settings: RetrievalSettings,
+): Promise<readonly GatheredPromptRecall[]> {
+  const gathered: GatheredPromptRecall[] = [];
+  for (const prompt of prompts) gathered.push(await gatherFor(memory, prompt, settings));
+  return gathered;
 }
+
+function selectedFrom(gathered: GatheredPromptRecall, settings: RetrievalSettings): readonly Memory[] {
+  return match(gathered)
+    .with({ path: 'not-run' }, () => [])
+    .with({ path: 'keyword-fallback' }, ({ memories }) => memories)
+    .with({ path: 'semantic' }, ({ inputs }) => selectPromptRecall(inputs, settings))
+    .exhaustive();
+}
+
+/** The path that chose what was injected, and why it degraded when it did. */
+const injectResult = (gathered: GatheredPromptRecall, memories: readonly string[]): InjectResult =>
+  gathered.path === 'keyword-fallback' ? { path: gathered.path, memories, reason: gathered.reason } : { path: gathered.path, memories };
 
 /** What the hook injects: the memory ids, and how many of them restate an earlier one. */
 export type Injected = Readonly<{ memories: readonly string[]; redundant: number }>;
@@ -205,7 +198,7 @@ async function retrieve(memory: RunMemory, prompt: string, settings: RetrievalSe
   const ranked = await rankRecall(memory.dbs.projectDb, memory.dbs.globalDb, { query: prompt, limit: settings.rankedLimit }, () => {});
   if (!ranked.success) throw new Error(`/recall failed: ${ranked.error.type}`);
   return {
-    inject: { path: gathered.path, memories: injected.memories },
+    inject: injectResult(gathered, injected.memories),
     ranked: {
       method: ranked.result.method,
       memories: ranked.result.results

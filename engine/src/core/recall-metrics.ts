@@ -37,6 +37,15 @@ export type CaseRetrieval = Readonly<{
 
 export type Judgement = Relevance | 'unjudged';
 
+/** A judgement that counts toward recall: answering or related, never unjudged. */
+export const isRelevantJudgement = (judgement: Judgement): boolean => judgement !== 'unjudged' && isRelevant(judgement);
+
+/**
+ * How close two means may sit and still be the same number: far below the
+ * 1e-4 grid baselines and reports round to, far above floating-point error.
+ */
+export const FLOAT_EPSILON = 1e-9;
+
 /** How a case's labels judge a memory: unlabelled is irrelevant in a complete set, unjudged in a pooled one. */
 export const judgeBy =
   (labels: CaseLabels) =>
@@ -99,7 +108,7 @@ export function ndcgAt(k: number, shown: readonly number[], allGains: readonly n
 /** 1 / rank of the first relevant memory, 0 when none is listed; null when none exists. */
 export function reciprocalRank(judged: readonly Judgement[], relevantCount: number): number | null {
   if (relevantCount === 0) return null;
-  const first = judged.findIndex((j) => j !== 'unjudged' && isRelevant(j));
+  const first = judged.findIndex(isRelevantJudgement);
   return first === -1 ? 0 : 1 / (first + 1);
 }
 
@@ -114,7 +123,7 @@ function staleFirst(judged: readonly Judgement[], labels: CaseLabels): boolean |
 function rankedMetrics(ranked: readonly string[], labels: CaseLabels, relevantCount: number): CaseMetrics['ranked'] {
   const judge = judgeBy(labels);
   const judged = ranked.map(judge);
-  const relevantIn = (k: number) => judged.slice(0, k).filter((j) => j !== 'unjudged' && isRelevant(j)).length;
+  const relevantIn = (k: number) => judged.slice(0, k).filter(isRelevantJudgement).length;
   const at = (f: (k: RankCutoff) => number | null) =>
     Object.fromEntries(RANK_CUTOFFS.map((k) => [k, f(k)])) as Record<RankCutoff, number | null>;
   const top5 = judged.slice(0, 5);
@@ -144,7 +153,7 @@ function injectMetrics(
 ): CaseMetrics['inject'] {
   const judged = retrieval.injected.map(judgeBy(labels));
   const countOf = (pred: (j: Judgement) => boolean) => judged.filter(pred).length;
-  const relevant = countOf((j) => j !== 'unjudged' && isRelevant(j));
+  const relevant = countOf(isRelevantJudgement);
   const unjudged = countOf((j) => j === 'unjudged');
   return {
     count: judged.length,
@@ -194,8 +203,8 @@ export function scoreCase(
 
 export type MetricGroup = 'inject' | 'context' | 'ranked' | 'labels';
 
-export type MetricDef = Readonly<{
-  id: string;
+type MetricOf<Id extends string> = Readonly<{
+  id: Id;
   group: MetricGroup;
   /** Whether a rise is an improvement. */
   better: 'higher' | 'lower';
@@ -204,31 +213,49 @@ export type MetricDef = Readonly<{
 
 const bool = (b: boolean | null): number | null => (b === null ? null : b ? 1 : 0);
 
-/** Every reported metric, in report order. Means are over the cases where a metric is not null. */
-export const METRICS: readonly MetricDef[] = [
-  { id: 'inject.precision', group: 'inject', better: 'higher', of: (m) => m.inject.precision },
-  { id: 'inject.recall', group: 'inject', better: 'higher', of: (m) => m.inject.recall },
-  { id: 'inject.answer_hit', group: 'inject', better: 'higher', of: (m) => bool(m.inject.answerHit) },
-  { id: 'inject.false_injection', group: 'inject', better: 'lower', of: (m) => bool(m.inject.falseInjection) },
-  { id: 'inject.noise', group: 'inject', better: 'lower', of: (m) => m.inject.irrelevant + m.inject.stale },
-  { id: 'inject.stale', group: 'inject', better: 'lower', of: (m) => m.inject.stale },
-  { id: 'inject.redundant', group: 'inject', better: 'lower', of: (m) => m.inject.redundant },
-  { id: 'inject.count', group: 'inject', better: 'lower', of: (m) => m.inject.count },
-  { id: 'context.recall', group: 'context', better: 'higher', of: (m) => m.context.recall },
-  { id: 'context.answer_hit', group: 'context', better: 'higher', of: (m) => bool(m.context.answerHit) },
-  { id: 'ranked.recall@5', group: 'ranked', better: 'higher', of: (m) => m.ranked.recallAt[5] },
-  { id: 'ranked.recall@10', group: 'ranked', better: 'higher', of: (m) => m.ranked.recallAt[10] },
-  { id: 'ranked.precision@5', group: 'ranked', better: 'higher', of: (m) => m.ranked.precisionAt[5] },
-  { id: 'ranked.mrr', group: 'ranked', better: 'higher', of: (m) => m.ranked.mrr },
-  { id: 'ranked.ndcg@10', group: 'ranked', better: 'higher', of: (m) => m.ranked.ndcg10 },
-  { id: 'ranked.stale_first', group: 'ranked', better: 'lower', of: (m) => bool(m.ranked.staleFirst) },
-  { id: 'labels.unjudged_injected', group: 'labels', better: 'lower', of: (m) => ratio(m.inject.unjudged, m.inject.count) },
-  { id: 'labels.unjudged_top5', group: 'labels', better: 'lower', of: (m) => m.ranked.unjudgedTop5 },
+/** One metric's definition, its id kept literal. */
+const metric = <const Id extends string>(def: MetricOf<Id>): MetricOf<Id> => def;
+
+/**
+ * Every reported metric, in report order. Means are over the cases where a
+ * metric is not null. The ids stay literal (MetricId): a report, a baseline or
+ * a sweep that names a metric this list does not hold fails to compile.
+ */
+export const METRICS = [
+  metric({ id: 'inject.precision', group: 'inject', better: 'higher', of: (m) => m.inject.precision }),
+  metric({ id: 'inject.recall', group: 'inject', better: 'higher', of: (m) => m.inject.recall }),
+  metric({ id: 'inject.answer_hit', group: 'inject', better: 'higher', of: (m) => bool(m.inject.answerHit) }),
+  metric({ id: 'inject.false_injection', group: 'inject', better: 'lower', of: (m) => bool(m.inject.falseInjection) }),
+  metric({ id: 'inject.noise', group: 'inject', better: 'lower', of: (m) => m.inject.irrelevant + m.inject.stale }),
+  metric({ id: 'inject.stale', group: 'inject', better: 'lower', of: (m) => m.inject.stale }),
+  metric({ id: 'inject.redundant', group: 'inject', better: 'lower', of: (m) => m.inject.redundant }),
+  metric({ id: 'inject.count', group: 'inject', better: 'lower', of: (m) => m.inject.count }),
+  metric({ id: 'context.recall', group: 'context', better: 'higher', of: (m) => m.context.recall }),
+  metric({ id: 'context.answer_hit', group: 'context', better: 'higher', of: (m) => bool(m.context.answerHit) }),
+  metric({ id: 'ranked.recall@5', group: 'ranked', better: 'higher', of: (m) => m.ranked.recallAt[5] }),
+  metric({ id: 'ranked.recall@10', group: 'ranked', better: 'higher', of: (m) => m.ranked.recallAt[10] }),
+  metric({ id: 'ranked.precision@5', group: 'ranked', better: 'higher', of: (m) => m.ranked.precisionAt[5] }),
+  metric({ id: 'ranked.mrr', group: 'ranked', better: 'higher', of: (m) => m.ranked.mrr }),
+  metric({ id: 'ranked.ndcg@10', group: 'ranked', better: 'higher', of: (m) => m.ranked.ndcg10 }),
+  metric({ id: 'ranked.stale_first', group: 'ranked', better: 'lower', of: (m) => bool(m.ranked.staleFirst) }),
+  metric({ id: 'labels.unjudged_injected', group: 'labels', better: 'lower', of: (m) => ratio(m.inject.unjudged, m.inject.count) }),
+  metric({ id: 'labels.unjudged_top5', group: 'labels', better: 'lower', of: (m) => m.ranked.unjudgedTop5 }),
 ] as const;
 
+/** The id of a reported metric. */
+export type MetricId = (typeof METRICS)[number]['id'];
+
+export type MetricDef = MetricOf<MetricId>;
+
+const METRIC_BY_ID: ReadonlyMap<string, MetricDef> = new Map(METRICS.map((m) => [m.id, m]));
+
+/** The metric a string names, or undefined: how a file's metric id is parsed. */
 export function metricById(id: string): MetricDef | undefined {
-  return METRICS.find((m) => m.id === id);
+  return METRIC_BY_ID.get(id);
 }
+
+/** How much a change of `delta` improved `metric`: positive is better, by the metric's own direction. */
+export const improvement = (metric: MetricDef, delta: number): number => (metric.better === 'higher' ? delta : -delta);
 
 // ============================================================================
 // AGGREGATION
@@ -242,8 +269,11 @@ export function meanOf(values: readonly (number | null)[]): Mean {
   return { mean: present.length === 0 ? null : present.reduce((a, b) => a + b, 0) / present.length, n: present.length };
 }
 
+/** Each metric's mean over a set of cases. */
+export type Summary = ReadonlyMap<MetricId, Mean>;
+
 /** Each metric's mean over `cases`. */
-export function summarize(cases: readonly CaseMetrics[]): ReadonlyMap<string, Mean> {
+export function summarize(cases: readonly CaseMetrics[]): Summary {
   return new Map(METRICS.map((metric) => [metric.id, meanOf(cases.map(metric.of))]));
 }
 
@@ -315,15 +345,15 @@ export function pairedChange(
     const va = a === undefined ? null : metric.of(a);
     if (vb !== null && va !== null) deltas.push(va - vb);
   }
-  const sign = metric.better === 'higher' ? 1 : -1;
   const interval = bootstrapInterval(deltas);
+  const gains = deltas.map((d) => improvement(metric, d));
   return {
     n: deltas.length,
     delta: meanOf(deltas).mean,
     low: interval?.low ?? null,
     high: interval?.high ?? null,
-    better: deltas.filter((d) => sign * d > 1e-9).length,
-    worse: deltas.filter((d) => sign * d < -1e-9).length,
-    same: deltas.filter((d) => Math.abs(d) <= 1e-9).length,
+    better: gains.filter((g) => g > FLOAT_EPSILON).length,
+    worse: gains.filter((g) => g < -FLOAT_EPSILON).length,
+    same: gains.filter((g) => Math.abs(g) <= FLOAT_EPSILON).length,
   };
 }

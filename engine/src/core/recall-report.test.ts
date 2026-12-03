@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 import * as fc from 'fast-check';
 import { RECALL_CASE_KINDS, resolveLabels, type CaseLabels, type MemoryStanding, type RecallCase } from './recall-eval.js';
-import { differingSettings, parseCaseResultRow, settingsToRow, type CaseResult } from './recall-eval-run.js';
+import { differingSettings, NUMERIC_SETTINGS, parseCaseResultRow, settingsToRow, type CaseResult } from './recall-eval-run.js';
 import { METRICS, scoreCase, type CaseMetrics } from './recall-metrics.js';
 import {
   describeManifest,
@@ -14,11 +14,14 @@ import {
   renderWorstCases,
   scoreRun,
   withAxis,
+  UNJUDGED_WARNING,
   type ReportNotes,
-  type SweepAxis,
+  type Sweep,
+  type SweepSetting,
 } from './recall-report.js';
 import { RECALL_PATHS, type RecallPath } from './types.js';
 import {
+  caseId,
   caseLabels,
   caseMetricsListArb,
   DEFAULT_SETTINGS,
@@ -85,7 +88,7 @@ describe('scoreRun', () => {
       fc.property(plannedRunArb, (plan) => {
         const cases = plan.map((p) => p.recallCase);
         const results = plan.flatMap((p) => {
-          const inject = { path: p.path, memories: p.injected };
+          const inject = p.path === 'keyword-fallback' ? { path: p.path, memories: p.injected, reason: `down for ${p.recallCase.id}` } : { path: p.path, memories: p.injected };
           if (p.fate === 'missing') return [];
           return [result(p.recallCase, { inject, prompt: p.fate === 'edited' ? `${p.recallCase.prompt} (edited)` : p.recallCase.prompt })];
         });
@@ -97,7 +100,7 @@ describe('scoreRun', () => {
         expect(notes).toEqual({
           missing: idsOf('missing'),
           edited: idsOf('edited'),
-          fallback: kept.filter((p) => p.path === 'keyword-fallback').map((p) => p.recallCase.id),
+          fallback: kept.filter((p) => p.path === 'keyword-fallback').map((p) => ({ id: p.recallCase.id, reason: `down for ${p.recallCase.id}` })),
           goneLabels: kept.length,
         });
       }),
@@ -171,6 +174,20 @@ describe('renderWorstCases', () => {
     expect(renderWorstCases(metrics, 8)).not.toContain('n8');
   });
 
+  test('lists the cases whose answer reached neither the injection nor the surface', () => {
+    const answered = caseLabels([{ memory: 'a', relevance: 'answers' }], 'complete');
+    const missed = scoreCase(recallCase('c1'), retrieval({ ranked: ['a'] }), answered);
+    const found = scoreCase(recallCase('c2'), retrieval({ injected: ['a'] }), answered);
+    expect(renderWorstCases([missed, found])).toContain('answer not in context:     c1\n');
+  });
+
+  test('lists the cases where /recall ranked a stale memory above the answer', () => {
+    const labels = caseLabels([{ memory: 'a', relevance: 'answers' }, { memory: 'old', relevance: 'stale' }], 'complete');
+    const staleFirst = scoreCase(recallCase('c1'), retrieval({ ranked: ['old', 'a'] }), labels);
+    const answerFirst = scoreCase(recallCase('c2'), retrieval({ ranked: ['a', 'old'] }), labels);
+    expect(renderWorstCases([staleFirst, answerFirst])).toContain('stale ranked above answer: c1');
+  });
+
   test('orders noisy injections noisiest first', () => {
     const labels = caseLabels([], 'complete');
     const noisy = (id: string, injected: readonly string[]) => scoreCase(recallCase(id), retrieval({ injected }), labels);
@@ -184,13 +201,38 @@ describe('renderFlags', () => {
     fc.assert(fc.property(completeRunArb, (metrics) => expect(renderFlags(metrics, NO_NOTES)).toEqual([])));
   });
 
-  test.each([
-    ['fallback', { fallback: ['c1'] }, 'recalled through keyword-fallback (embedder unavailable): c1'],
-    ['edited', { edited: ['c2'] }, 'edited since the run, left out: c2'],
-    ['missing', { missing: ['c3'] }, 'no result in the run, left out: c3'],
+  test.each<readonly [string, Partial<ReportNotes>, string]>([
+    ['fallback', { fallback: [{ id: caseId('c1'), reason: 'embedder down' }] }, 'recalled through keyword-fallback (embedder down): c1'],
+    ['edited', { edited: [caseId('c2')] }, 'edited since the run, left out: c2'],
+    ['missing', { missing: [caseId('c3')] }, 'no result in the run, left out: c3'],
     ['gone labels', { goneLabels: 4 }, '4 labelled memories are gone'],
   ])('flags %s', (_, patch, flag) => {
     expect(renderFlags([], { ...NO_NOTES, ...patch })).toEqual([expect.stringContaining(flag)]);
+  });
+
+  test('names each fallback reason once, with the cases it hit', () => {
+    const fallback = [
+      { id: caseId('c1'), reason: 'embedder down' },
+      { id: caseId('c2'), reason: 'database locked' },
+      { id: caseId('c3'), reason: 'embedder down' },
+    ];
+    expect(renderFlags([], { ...NO_NOTES, fallback })).toEqual([
+      '<- 2 case(s) recalled through keyword-fallback (embedder down): c1, c3',
+      '<- 1 case(s) recalled through keyword-fallback (database locked): c2',
+    ]);
+  });
+
+  /** `unjudged` of `total` cases inject one memory no label covers; the rest inject a labelled one. */
+  const unjudgedShare = (unjudged: number, total: number): readonly CaseMetrics[] =>
+    Array.from({ length: total }, (_, i) =>
+      scoreCase(recallCase(`c${i}`), retrieval({ injected: [i < unjudged ? 'x' : 'a'] }), caseLabels([{ memory: 'a', relevance: 'answers' }])),
+    );
+  const unjudgedFlags = (metrics: readonly CaseMetrics[]) => renderFlags(metrics, NO_NOTES).filter((f) => f.includes('injected memories are unjudged'));
+
+  test('an unjudged share at the warning is not flagged; just above it is', () => {
+    expect(UNJUDGED_WARNING).toBe(0.2);
+    expect(unjudgedFlags(unjudgedShare(1, 5))).toEqual([]);
+    expect(unjudgedFlags(unjudgedShare(2, 9))).toEqual([expect.stringContaining('22% of injected memories are unjudged')]);
   });
 
   test('flags a run whose injected memories and top five are mostly unjudged', () => {
@@ -205,7 +247,7 @@ describe('renderFlags', () => {
 describe('renderRunReport', () => {
   test('describes the run, then its tables, then its flags', () => {
     const manifest = recallManifest();
-    const report = renderRunReport(manifest, [falselyInjected('n1')], { ...NO_NOTES, missing: ['c9'] });
+    const report = renderRunReport(manifest, [falselyInjected('n1')], { ...NO_NOTES, missing: [caseId('c9')] });
     const at = (part: string) => report.indexOf(part);
     expect(report.startsWith(describeManifest(manifest))).toBe(true);
     expect(at('metric')).toBeLessThan(at('by kind:'));
@@ -230,7 +272,10 @@ describe('renderComparison', () => {
   /** Ten practice cases that inject `memory`: the answer, or an irrelevant one. */
   const injecting = (memory: string) =>
     Array.from({ length: 10 }, (_, i) => scoreCase(recallCase(`c${i}`), retrieval({ injected: [memory] }), labels));
-  const precisionRow = (text: string) => text.split('\n').find((l) => l.startsWith('inject.precision')) ?? '';
+  const rowOf = (id: string) => (text: string) => text.split('\n').find((l) => l.startsWith(`${id} `)) ?? '';
+  const precisionRow = rowOf('inject.precision');
+  /** A change-table row as its columns: metric, before, after, n, Δ, CI, +/-/=. */
+  const columns = (row: string) => row.split(/\s{2,}/);
 
   test('two runs of the same memory and code changed nothing, and say any change is noise', () => {
     const same = injecting('a');
@@ -254,6 +299,27 @@ describe('renderComparison', () => {
     expect(precisionRow(renderComparison(manifests, [injecting('a'), injecting('x')], difference))).toContain('-1.00 WORSE');
   });
 
+  test('marks a lower-is-better metric better when it falls and WORSE when it rises', () => {
+    const difference = { memory: false, code: ['setting band'] };
+    const countRow = rowOf('inject.count');
+    const injectingTwo = Array.from({ length: 10 }, (_, i) => scoreCase(recallCase(`c${i}`), retrieval({ injected: ['a', 'x'] }), labels));
+    expect(countRow(renderComparison(manifests, [injectingTwo, injecting('a')], difference))).toContain('-1.00 better');
+    expect(countRow(renderComparison(manifests, [injecting('a'), injectingTwo], difference))).toContain('+1.00 WORSE');
+  });
+
+  test('counts the paired cases behind each change', () => {
+    const text = renderComparison(manifests, [injecting('x'), injecting('a')], { memory: false, code: ['commit'] });
+    expect(columns(precisionRow(text))[3]).toBe('10');
+  });
+
+  test('names the cases only one run scored, and leaves them out of the change', () => {
+    const all = injecting('a');
+    const text = renderComparison(manifests, [all, all.slice(0, 8)], { memory: false, code: ['commit'] });
+    expect(text).toContain('<- scored in before only, left out of Δ: c8, c9');
+    expect(text).not.toContain('scored in after only');
+    expect(columns(precisionRow(text))[3]).toBe('8');
+  });
+
   test('compares each split on its own', () => {
     const heldOut = [scoreCase(recallCase('h1', { split: 'held_out' }), retrieval({ injected: ['a'] }), labels)];
     const text = renderComparison(manifests, [heldOut, heldOut], { memory: false, code: [] });
@@ -267,14 +333,7 @@ describe('renderComparison', () => {
 // SWEEP
 // ============================================================================
 
-const AXES: readonly SweepAxis['name'][] = ['floor', 'band', 'keywordFloor', 'semanticLimit'];
-/** run.json's name for each sweep axis. */
-const ROW_KEY: Readonly<Record<SweepAxis['name'], string>> = {
-  floor: 'floor',
-  band: 'band',
-  keywordFloor: 'keyword_floor',
-  semanticLimit: 'semantic_limit',
-};
+const AXES: readonly SweepSetting[] = ['floor', 'band', 'keywordFloor', 'semanticLimit'];
 const axisArb = fc.constantFrom(...AXES);
 /** Sweep values on a grid of hundredths: two values never sit within rounding of each other. */
 const gridArb = fc.integer({ min: 0, max: 100 }).map((n) => n / 100);
@@ -285,7 +344,7 @@ describe('withAxis', () => {
       fc.property(settingsArb, axisArb, gridArb, (s, axis, value) => {
         const moved = withAxis(s, axis, value);
         expect(moved[axis]).toBe(value);
-        expect(differingSettings(s, moved).every((key) => key === ROW_KEY[axis])).toBe(true);
+        expect(differingSettings(s, moved).every((key) => key === NUMERIC_SETTINGS[axis].row)).toBe(true);
       }),
     );
   });
@@ -298,25 +357,39 @@ describe('withAxis', () => {
 describe('renderSweep', () => {
   const markedRows = (text: string): readonly string[] => text.split('\n').filter((l) => /^\S+ \*(\s|$)/.test(l));
   const sweepArb = fc.tuple(axisArb, fc.uniqueArray(gridArb, { minLength: 1, maxLength: 6 }), gridArb);
+  const sweep = (overrides: Partial<Sweep>): Sweep => ({ current: DEFAULT_SETTINGS, split: 'practice', swept: 3, axes: [], notes: NO_NOTES, ...overrides });
 
   test("marks today's value once in its axis table when the sweep tried it, and never otherwise (property)", () => {
     fc.assert(
       fc.property(sweepArb, ([name, values, today]) => {
         const current = withAxis(DEFAULT_SETTINGS, name, today);
         const points = values.map((value) => ({ value, summary: new Map() }));
-        const text = renderSweep(current, [[{ name, values }, points]], 'practice', 3);
+        const text = renderSweep(sweep({ current, axes: [[{ name, values }, points]] }));
         expect(markedRows(text)).toEqual(values.includes(today) ? [expect.stringMatching(new RegExp(`^${today.toFixed(2)} \\*`))] : []);
       }),
     );
   });
 
   test('one table per axis, each naming the axis and the injection metrics', () => {
-    const point = { value: 0.5, summary: new Map([['inject.precision', { mean: 0.75, n: 4 }]]) };
-    const text = renderSweep(DEFAULT_SETTINGS, [[{ name: 'floor', values: [0.5] }, [point]], [{ name: 'band', values: [0.5] }, [point]]], 'practice', 4);
+    const point = { value: 0.5, summary: new Map([['inject.precision', { mean: 0.75, n: 4 }]] as const) };
+    const text = renderSweep(sweep({ swept: 4, axes: [[{ name: 'floor', values: [0.5] }, [point]], [{ name: 'band', values: [0.5] }, [point]]] }));
     expect(text).toContain('sweep over 4 practice case(s)');
     expect(text).toContain('floor (others as today):');
     expect(text).toContain('band (others as today):');
     expect(text.split('\n').filter((l) => l.includes('inject.precision')).length).toBe(2);
     expect(text).toContain('0.75');
+  });
+
+  test('names the cases it left out and those no threshold moves, after the tables', () => {
+    const notes = { ...NO_NOTES, edited: [caseId('c1')], missing: [caseId('c2')], fallback: [{ id: caseId('c3'), reason: 'embedder down' }] };
+    const text = renderSweep(sweep({ notes }));
+    expect(text).toContain('<- edited since the run, left out: c1');
+    expect(text).toContain('<- no result in the run, left out: c2');
+    expect(text).toContain('<- 1 case(s) recalled through keyword-fallback (embedder down): c3');
+    expect(text.indexOf('Tune on practice only')).toBeLessThan(text.indexOf('<- edited'));
+  });
+
+  test('a sweep with nothing left out raises no flag', () => {
+    expect(renderSweep(sweep({})).split('\n').filter((l) => l.startsWith('<-'))).toEqual([]);
   });
 });

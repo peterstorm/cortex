@@ -7,17 +7,23 @@
  * the files, embeds and retrieves.
  */
 
+import { match } from 'ts-pattern';
 import { parseJsonObject, type ParseResult, type Row } from './eval-set.js';
-import type { HumanLabel, RecallCase } from './recall-eval.js';
-import { METRICS, summarize, type CaseMetrics } from './recall-metrics.js';
+import type { HumanLabel, MemoryStanding, RecallCase } from './recall-eval.js';
+import { FLOAT_EPSILON, improvement, metricById, METRICS, summarize, type CaseMetrics, type MetricId } from './recall-metrics.js';
+import { hasNoNotes, renderNoteFlags, type ScoredRun } from './recall-report.js';
 import { isMemoryType, type MemoryType } from './types.js';
 
 // ============================================================================
 // THE CORPUS
 // ============================================================================
 
-/** A corpus memory is current, or was replaced by a named one, as `supersedeMemory` records it. */
-export type BenchStanding = Readonly<{ kind: 'active' }> | Readonly<{ kind: 'superseded'; by: string }>;
+/**
+ * A corpus memory is current, or was replaced by a named one, as
+ * `supersedeMemory` records it: a MemoryStanding that is never gone. One hop
+ * by design; danglingReferences refuses a successor that is not active.
+ */
+export type BenchStanding = Exclude<MemoryStanding, Readonly<{ kind: 'gone' }>>;
 
 export type BenchMemory = Readonly<{
   id: string;
@@ -99,13 +105,10 @@ export function danglingReferences(bench: Bench): readonly string[] {
 // ============================================================================
 
 /** Each metric's mean over every benchmark case, by metric id. */
-export type Baseline = ReadonlyMap<string, number>;
+export type Baseline = ReadonlyMap<MetricId, number>;
 
 /** How far a metric may move the wrong way before the benchmark fails. */
 export const BASELINE_TOLERANCE = 0.02;
-
-/** Far below the baseline's 1e-4 rounding, far above floating-point error. */
-const FLOAT_SLACK = 1e-9;
 
 /** Every metric's mean over all cases, rounded to four places so the file diffs cleanly. */
 export function baselineOf(metrics: readonly CaseMetrics[]): Baseline {
@@ -129,29 +132,72 @@ export function parseBaseline(text: string): ParseResult<Baseline> {
   if (typeof metrics !== 'object' || metrics === null || Array.isArray(metrics)) {
     return { kind: 'err', errors: [{ line: 1, message: 'metrics must be an object' }] };
   }
-  const known = new Set(METRICS.map((m) => m.id));
-  const entries = Object.entries(metrics);
-  const bad = entries.filter(([id, v]) => !known.has(id) || typeof v !== 'number' || !Number.isFinite(v));
-  if (bad.length > 0) {
-    return { kind: 'err', errors: bad.map(([id]) => ({ line: 1, message: `metrics.${id} is not a known metric with a number` })) };
+  const entries = Object.entries(metrics).map(([id, v]: [string, unknown]) => ({ id, metric: metricById(id), v }));
+  const good = entries.flatMap(({ metric, v }) =>
+    metric !== undefined && typeof v === 'number' && Number.isFinite(v) ? [[metric.id, v] as const] : [],
+  );
+  if (good.length < entries.length) {
+    const bad = entries.filter(({ metric, v }) => metric === undefined || typeof v !== 'number' || !Number.isFinite(v));
+    return { kind: 'err', errors: bad.map(({ id }) => ({ line: 1, message: `metrics.${id} is not a known metric with a number` })) };
   }
-  return { kind: 'ok', value: new Map(entries.flatMap(([id, v]) => (typeof v === 'number' ? [[id, v] as const] : []))) };
+  return { kind: 'ok', value: new Map(good) };
 }
 
 /**
  * Metrics that moved the wrong way by more than `tolerance`, one line each;
  * [] when none did. A metric the baseline holds and the run no longer
- * produces counts as moved.
+ * produces counts as moved; so does one the run produces and the baseline
+ * does not hold, which nothing would otherwise guard.
  */
 export function regressions(baseline: Baseline, current: Baseline, tolerance: number = BASELINE_TOLERANCE): readonly string[] {
   return METRICS.flatMap((metric) => {
     const before = baseline.get(metric.id);
     const now = current.get(metric.id);
-    if (before === undefined) return [];
+    if (before === undefined && now === undefined) return [];
+    if (before === undefined) return [`${metric.id}: no baseline value (accept with \`eval-recall bench --write-baseline\`)`];
     if (now === undefined) return [`${metric.id}: was ${before}, now has no value`];
-    const worse = metric.better === 'higher' ? before - now : now - before;
-    // Baselines sit on a 1e-4 grid; the slack keeps a move of exactly `tolerance`
+    // Baselines sit on a 1e-4 grid; the epsilon keeps a move of exactly `tolerance`
     // (0.5 -> 0.48 is 0.020000000000000018 in floating point) from counting.
-    return worse > tolerance + FLOAT_SLACK ? [`${metric.id}: ${before} -> ${now} (${metric.better} is better)`] : [];
+    return -improvement(metric, now - before) > tolerance + FLOAT_EPSILON
+      ? [`${metric.id}: ${before} -> ${now} (${metric.better} is better)`]
+      : [];
   });
+}
+
+// ============================================================================
+// THE VERDICT
+// ============================================================================
+
+/** What `eval-recall bench` was asked: check the run against the baseline, or accept it as the new one. */
+export type BenchRequest = Readonly<{ kind: 'check'; baseline: Baseline }> | Readonly<{ kind: 'write' }>;
+
+/**
+ * What one benchmark run decides. A run with any scoring note (a case
+ * recalled through keyword fallback, left out, or a label gone) measured
+ * something other than the corpus, so it is refused in both modes: it can
+ * neither pass the check nor become the baseline.
+ */
+export type BenchVerdict =
+  | Readonly<{ kind: 'held' }>
+  | Readonly<{ kind: 'regressed'; lines: readonly string[] }>
+  | Readonly<{ kind: 'accepted'; baseline: Baseline }>
+  | Readonly<{ kind: 'degraded'; reasons: readonly string[] }>;
+
+export function benchVerdict(scored: ScoredRun, request: BenchRequest): BenchVerdict {
+  if (!hasNoNotes(scored.notes)) return { kind: 'degraded', reasons: renderNoteFlags(scored.notes) };
+  const current = baselineOf(scored.metrics);
+  if (request.kind === 'write') return { kind: 'accepted', baseline: current };
+  const lines = regressions(request.baseline, current);
+  return lines.length === 0 ? { kind: 'held' } : { kind: 'regressed', lines };
+}
+
+/** The verdict as the report's last lines. */
+export function renderVerdict(verdict: BenchVerdict): string {
+  const indented = (lines: readonly string[]) => lines.map((l) => `  ${l}`).join('\n');
+  return match(verdict)
+    .with({ kind: 'held' }, () => 'baseline: held')
+    .with({ kind: 'accepted' }, () => 'baseline: written')
+    .with({ kind: 'regressed' }, ({ lines }) => `baseline: REGRESSED\n${indented(lines)}`)
+    .with({ kind: 'degraded' }, ({ reasons }) => `baseline: NOT CHECKED, the run is degraded\n${indented(reasons)}`)
+    .exhaustive();
 }

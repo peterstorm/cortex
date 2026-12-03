@@ -9,10 +9,12 @@ import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSyn
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import type { Llm, SnapshotSources } from '../core/eval-run.js';
-import { parseRunName, type RunName } from '../core/eval-set.js';
+import { parseRunName, type RunName, type Split } from '../core/eval-set.js';
 import { buildEmbeddingText } from '../core/extraction.js';
 import { parseJudgedLabels } from '../core/recall-eval.js';
 import { runDifference } from '../core/recall-eval-run.js';
+import { FLOAT_EPSILON, summarize } from '../core/recall-metrics.js';
+import { scoreRun } from '../core/recall-report.js';
 import { createMemory, type MemoryType } from '../core/types.js';
 import { insertEdge, insertMemory, openDatabase } from '../infra/db.js';
 import { embedLocal } from '../infra/local-embed.js';
@@ -279,10 +281,44 @@ describe('reports and the sweep', () => {
     expect(compared).toContain('the runs read the same memory with the same code');
   }, MODEL_LOAD_MS);
 
-  test('the sweep tries every threshold on the split asked for', async () => {
+  test('the sweep tries every threshold, over exactly the split asked for', async () => {
     await start('base');
     await judgeAll('base', fakeJudge('answers'));
-    const swept = await sweepRun(paths, loadRecallSet(paths), loadRun(paths, run('base')), 'practice');
-    for (const axis of ['floor', 'band', 'keywordFloor', 'semanticLimit']) expect(swept).toContain(axis);
+    const sweep = (split: Split | 'all') => sweepRun(paths, loadRecallSet(paths), loadRun(paths, run('base')), split);
+    const practice = await sweep('practice');
+    expect(practice.axes.map(([axis]) => axis.name)).toEqual(['floor', 'band', 'keywordFloor', 'semanticLimit']);
+    expect(practice.swept).toBe(CASES.filter((c) => c.split === 'practice').length);
+    expect((await sweep('held_out')).swept).toBe(CASES.filter((c) => c.split === 'held_out').length);
+    expect((await sweep('all')).swept).toBe(CASES.length);
+    expect(practice.notes).toEqual({ fallback: [], edited: [], missing: [], goneLabels: 0 });
+  }, MODEL_LOAD_MS);
+
+  test("at today's settings the sweep scores what the run recorded", async () => {
+    const loaded = await start('base');
+    await judgeAll('base', fakeJudge('answers'));
+    const set = loadRecallSet(paths);
+    const sweep = await sweepRun(paths, set, loaded, 'all');
+    const memory = openLoadedRun(paths, loaded);
+    const recorded = (() => {
+      try {
+        return summarize(scoreRun(set.cases, loaded.results, loaded.surface, labelsIn(set, memory)).metrics);
+      } finally {
+        memory.dbs.close();
+      }
+    })();
+    const atToday = sweep.axes.flatMap(([axis, points]) =>
+      points.filter((p) => Math.abs(p.value - sweep.current[axis.name]) <= FLOAT_EPSILON),
+    );
+    expect(atToday.length).toBeGreaterThan(0);
+    for (const point of atToday) expect(point.summary).toEqual(recorded);
+  }, MODEL_LOAD_MS);
+
+  test('a case edited since the run is left out of the sweep and named', async () => {
+    await start('base');
+    const edited = CASES.map((c) => (c.id === 'c1' ? { ...c, prompt: `${c.prompt} (edited)` } : c));
+    writeFileSync(paths.cases, edited.map((c) => JSON.stringify(c)).join('\n') + '\n');
+    const sweep = await sweepRun(paths, loadRecallSet(paths), loadRun(paths, run('base')), 'practice');
+    expect(sweep.notes.edited).toEqual(['c1']);
+    expect(sweep.swept).toBe(1);
   }, MODEL_LOAD_MS);
 });

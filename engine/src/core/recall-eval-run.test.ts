@@ -11,13 +11,18 @@ import {
   recallManifestToRow,
   runDifference,
   settingsToRow,
+  NUMERIC_SETTINGS,
   type CaseResult,
+  type NumericSetting,
   type RecallRunManifest,
+  type RetrievalSettings,
 } from './recall-eval-run.js';
 import { RECALL_PATHS } from './types.js';
 import {
   DEFAULT_SETTINGS,
+  digestArb,
   finiteArb,
+  isoTimestampArb,
   jsonl,
   memoryIdArb,
   parsed,
@@ -33,7 +38,11 @@ const omit = (row: Readonly<Record<string, unknown>>, key: string): Record<strin
 // SETTINGS
 // ============================================================================
 
-const SETTING_KEYS = ['floor', 'band', 'semantic_limit', 'keyword_floor', 'distinct', 'inject_limit', 'ranked_limit'] as const;
+/** Every setting, and the run.json name differingSettings reports it by. */
+const SETTINGS: readonly (readonly [keyof RetrievalSettings, string])[] = [
+  ...(Object.entries(NUMERIC_SETTINGS) as [NumericSetting, { row: string }][]).map(([name, f]) => [name, f.row] as const),
+  ['distinct', 'distinct'],
+];
 
 describe('settings', () => {
   test('parseSettings undoes settingsToRow, directly and through JSON (property)', () => {
@@ -55,28 +64,37 @@ describe('settings', () => {
     );
   });
 
-  test('changing one setting names that setting alone (property)', () => {
+  test('changing one setting names that setting alone, by its run.json name (property)', () => {
     fc.assert(
-      fc.property(settingsArb, fc.constantFrom(...SETTING_KEYS), (s, key) => {
-        const row = settingsToRow(s);
-        const changed =
-          key === 'distinct'
-            ? { ...row, distinct: s.distinct === null ? { same_type: 0.9, cross_type: 0.9 } : null }
-            : { ...row, [key]: Number(row[key]) + 1 };
-        const other = parseSettings(changed);
-        expect(other && differingSettings(s, other)).toEqual([key]);
+      fc.property(settingsArb, settingsArb, fc.constantFrom(...SETTINGS), (s, t, [name, rowKey]) => {
+        const moved: RetrievalSettings = { ...s, [name]: t[name] };
+        fc.pre(JSON.stringify(settingsToRow(moved)) !== JSON.stringify(settingsToRow(s)));
+        expect(differingSettings(s, moved)).toEqual([rowKey]);
       }),
     );
   });
 
+  test('writes every setting under its run.json name', () => {
+    expect(Object.keys(settingsToRow(DEFAULT_SETTINGS)).sort()).toEqual(SETTINGS.map(([, row]) => row).sort());
+  });
+
+  const row = settingsToRow(DEFAULT_SETTINGS);
   test.each([
     ['null', null],
     ['a list', []],
-    ['a row missing a threshold', omit(settingsToRow(DEFAULT_SETTINGS), 'band')],
-    ['a threshold that is a string', { ...settingsToRow(DEFAULT_SETTINGS), floor: '0.5' }],
-    ['distinct missing a bar', { ...settingsToRow(DEFAULT_SETTINGS), distinct: { same_type: 0.9 } }],
-    ['distinct that is a number', { ...settingsToRow(DEFAULT_SETTINGS), distinct: 0.9 }],
-    ['distinct left out rather than null', omit(settingsToRow(DEFAULT_SETTINGS), 'distinct')],
+    ['a row missing a threshold', omit(row, 'band')],
+    ['a threshold that is a string', { ...row, floor: '0.5' }],
+    ['a floor that is no cosine', { ...row, floor: 1.5 }],
+    ['a keyword floor that is no cosine', { ...row, keyword_floor: -2 }],
+    ['a negative band', { ...row, band: -0.1 }],
+    ['a semantic limit of 0', { ...row, semantic_limit: 0 }],
+    ['a fractional inject limit', { ...row, inject_limit: 2.5 }],
+    ['a negative ranked limit', { ...row, ranked_limit: -10 }],
+    ['distinct missing a bar', { ...row, distinct: { same_type: 0.9 } }],
+    ['distinct that is a number', { ...row, distinct: 0.9 }],
+    ['distinct bars with cross-type above same-type', { ...row, distinct: { same_type: 0.8, cross_type: 0.9 } }],
+    ['a distinct bar of 0', { ...row, distinct: { same_type: 0.9, cross_type: 0 } }],
+    ['distinct left out rather than null', omit(row, 'distinct')],
   ])('refuses %s', (_, raw) => {
     expect(parseSettings(raw)).toBeNull();
   });
@@ -91,21 +109,26 @@ const runNameArb = fc
   .filter((s) => !s.includes('..'))
   .map(runName);
 
-const manifestArb: fc.Arbitrary<RecallRunManifest> = fc.record({
-  run: runNameArb,
-  project: fc.string(),
-  memory: fc.record({
+/** The memory a run read: a global digest exactly when a global database was snapshotted. */
+const runMemoryArb = fc.option(fc.tuple(fc.string(), digestArb), { nil: null }).chain((global) =>
+  fc.record({
     branch: fc.string(),
-    sources: fc.record({ project: fc.string(), global: fc.option(fc.string(), { nil: null }) }),
-    digests: fc.record({ project: fc.string(), global: fc.option(fc.string(), { nil: null }) }),
+    sources: fc.record({ project: fc.string(), global: fc.constant(global === null ? null : global[0]) }),
+    digests: fc.record({ project: digestArb, global: fc.constant(global === null ? null : global[1]) }),
     copiedFrom: fc.option(runNameArb, { nil: null }),
     excludedMemories: fc.nat(),
     excludedSessions: fc.array(fc.string(), { maxLength: 4 }),
   }),
+);
+
+const manifestArb: fc.Arbitrary<RecallRunManifest> = fc.record({
+  run: runNameArb,
+  project: fc.string(),
+  memory: runMemoryArb,
   settings: settingsArb,
   embeddingModel: fc.string(),
   cortexCommit: fc.option(fc.string(), { nil: null }),
-  createdAt: fc.string(),
+  createdAt: isoTimestampArb,
 });
 
 /** run.json's memory object for the recallManifest() fixture. */
@@ -138,7 +161,14 @@ describe('recall run manifest', () => {
     ['no memory', JSON.stringify(omit(MANIFEST_ROW, 'memory')), 'memory must describe the snapshot the run read'],
     ['a branch that is not a string', withMemory({ branch: 42 }), 'memory must describe'],
     ['no sources', withMemory({ sources: null }), 'memory must describe'],
-    ['a global digest that is neither a digest nor null', withMemory({ digests: { project: 'd', global: 42 } }), 'memory must describe'],
+    ['a global digest that is neither a digest nor null', withMemory({ digests: { project: 'a'.repeat(64), global: 42 } }), 'memory must describe'],
+    ['a project digest that is no sha256', withMemory({ digests: { project: 'corpus', global: null } }), 'memory must describe'],
+    ['a global digest with no global source', withMemory({ digests: { project: 'a'.repeat(64), global: 'b'.repeat(64) } }), 'memory must describe'],
+    [
+      'a global source with no global digest',
+      withMemory({ sources: { project: '/work/.memory/cortex.db', global: '/home/.memory/global.db' } }),
+      'memory must describe',
+    ],
     ['a copied_from that is no run name', withMemory({ copied_from: '../elsewhere' }), 'memory must describe'],
     ['an excluded count that is a string', withMemory({ excluded_memories: '2' }), 'memory must describe'],
     ['an excluded session that is not a string', withMemory({ excluded_sessions: [1] }), 'memory must describe'],
@@ -146,7 +176,9 @@ describe('recall run manifest', () => {
     ['a commit that is a number', JSON.stringify({ ...MANIFEST_ROW, cortex_commit: 7 }), 'cortex_commit must be a string or null'],
     ['no project', JSON.stringify(omit(MANIFEST_ROW, 'project')), 'project must be a string'],
     ['an embedding model that is a number', JSON.stringify({ ...MANIFEST_ROW, embedding_model: 1 }), 'embedding_model must be a string'],
-    ['a null created_at', JSON.stringify({ ...MANIFEST_ROW, created_at: null }), 'created_at must be a string'],
+    ['a null created_at', JSON.stringify({ ...MANIFEST_ROW, created_at: null }), 'created_at must be a timestamp'],
+    ['a created_at that is no timestamp', JSON.stringify({ ...MANIFEST_ROW, created_at: 'tuesday' }), 'created_at must be a timestamp'],
+    ['settings out of range', JSON.stringify({ ...MANIFEST_ROW, settings: { ...MANIFEST_ROW.settings as object, floor: 7 } }), 'settings must hold'],
     ['a list', '[]', 'expected a JSON object'],
   ])('refuses %s', (_, text, message) => {
     expect(parseRecallManifest(text)).toEqual({ kind: 'err', errors: [{ line: 1, message: expect.stringContaining(message) }] });
@@ -157,11 +189,16 @@ describe('recall run manifest', () => {
 // RESULTS
 // ============================================================================
 
+/** What the hook injected: a reason exactly when it fell back to keywords. */
+const injectRowArb = fc
+  .record({ path: fc.constantFrom(...RECALL_PATHS), memories: fc.uniqueArray(memoryIdArb, { maxLength: 5 }), reason: fc.string() })
+  .map(({ path, memories, reason }) => (path === 'keyword-fallback' ? { path, memories, reason } : { path, memories }));
+
 const caseResultArb: fc.Arbitrary<CaseResult> = fc
   .record({
     id: rawCaseIdArb,
     prompt: fc.string(),
-    inject: fc.record({ path: fc.constantFrom(...RECALL_PATHS), memories: fc.uniqueArray(memoryIdArb, { maxLength: 5 }) }),
+    inject: injectRowArb,
     ranked: fc.record({
       method: fc.constantFrom('semantic', 'keyword'),
       memories: fc.uniqueArray(fc.record({ id: memoryIdArb, score: finiteArb }), { selector: (m) => m.id, maxLength: 10 }),
@@ -203,6 +240,8 @@ describe('case results', () => {
     ['an id that is no case id', { id: 'a b' }, 'id must be a case id'],
     ['a prompt that is not a string', { prompt: null }, 'c1: prompt must be a string'],
     ['an unknown recall path', { inject: { path: 'vector', memories: [] } }, 'c1: inject must hold a path and memory ids'],
+    ['a keyword fallback with no reason', { inject: { path: 'keyword-fallback', memories: [] } }, 'a reason exactly on keyword-fallback'],
+    ['a reason on a semantic injection', { inject: { path: 'semantic', memories: [], reason: 'x' } }, 'a reason exactly on keyword-fallback'],
     ['injected ids that are not strings', { inject: { path: 'semantic', memories: [1] } }, 'c1: inject must hold'],
     ['an unknown ranking method', { ranked: { method: 'hybrid', memories: [] } }, 'c1: ranked must hold a method and scored memory ids'],
     ['a ranked memory without a score', { ranked: { method: 'keyword', memories: [{ id: 'm1' }] } }, 'c1: ranked must hold'],

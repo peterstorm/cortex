@@ -7,15 +7,18 @@ import {
   danglingReferences,
   parseBaseline,
   parseBenchMemoryRow,
+  benchVerdict,
   regressions,
+  renderVerdict,
   type Bench,
   type BenchMemory,
   type Baseline,
 } from './recall-bench.js';
 import { parseHumanLabelRow, type HumanLabel } from './recall-eval.js';
-import { METRICS, summarize } from './recall-metrics.js';
+import { METRICS, summarize, type MetricId } from './recall-metrics.js';
+import type { ReportNotes, ScoredRun } from './recall-report.js';
 import { MEMORY_TYPES } from './types.js';
-import { caseMetricsListArb, isoTimestampArb, parsed, rawCaseIdArb, recallCase } from './recall-test-support.js';
+import { caseId, caseMetricsListArb, isoTimestampArb, parsed, rawCaseIdArb, recallCase } from './recall-test-support.js';
 
 // ============================================================================
 // THE CORPUS
@@ -194,7 +197,7 @@ describe('regressions', () => {
   const TOLERANCE_STEPS = Math.round(BASELINE_TOLERANCE * 1e4);
   const beyondArb = fc.integer({ min: TOLERANCE_STEPS + 1, max: 10_000 }).map((n) => n / 1e4);
   const withinArb = fc.integer({ min: 0, max: TOLERANCE_STEPS - 1 }).map((n) => n / 1e4);
-  const one = (id: string, value: number): Baseline => new Map([[id, value]]);
+  const one = (id: MetricId, value: number): Baseline => new Map([[id, value]]);
   /** The value a metric moves to when it gets `by` worse, by its own direction. */
   const worseBy = (better: 'higher' | 'lower', from: number, by: number) => (better === 'higher' ? from - by : from + by);
 
@@ -228,9 +231,14 @@ describe('regressions', () => {
     );
   });
 
-  test('a metric the baseline holds and the run lost is reported; one only the run has is not', () => {
+  test('a metric the baseline holds and the run lost is reported', () => {
     expect(regressions(one('ranked.mrr', 0.5), new Map())).toEqual(['ranked.mrr: was 0.5, now has no value']);
-    expect(regressions(new Map(), one('ranked.mrr', 0.5))).toEqual([]);
+  });
+
+  test('a metric the run has and the baseline does not is reported: nothing would guard it', () => {
+    expect(regressions(new Map(), one('ranked.mrr', 0.5))).toEqual([
+      'ranked.mrr: no baseline value (accept with `eval-recall bench --write-baseline`)',
+    ]);
   });
 
   test('a zero tolerance reports any move the wrong way', () => {
@@ -245,5 +253,66 @@ describe('regressions', () => {
         expect(regressions(one(metric.id, before), one(metric.id, now))).toEqual([]);
       }),
     );
+  });
+});
+
+// ============================================================================
+// THE VERDICT
+// ============================================================================
+
+describe('benchVerdict', () => {
+  const NO_NOTES: ReportNotes = { fallback: [], edited: [], missing: [], goneLabels: 0 };
+  const run = (metrics: ScoredRun['metrics'], notes: Partial<ReportNotes> = {}): ScoredRun => ({ metrics, notes: { ...NO_NOTES, ...notes } });
+  const degradingNotesArb = fc.oneof(
+    fc.constant<Partial<ReportNotes>>({ fallback: [{ id: caseId('c1'), reason: 'embedder down' }] }),
+    fc.constant<Partial<ReportNotes>>({ edited: [caseId('c1')] }),
+    fc.constant<Partial<ReportNotes>>({ missing: [caseId('c1')] }),
+    fc.integer({ min: 1, max: 5 }).map((goneLabels): Partial<ReportNotes> => ({ goneLabels })),
+  );
+
+  test('a clean run checked against its own baseline holds (property)', () => {
+    fc.assert(
+      fc.property(caseMetricsListArb, (metrics) =>
+        expect(benchVerdict(run(metrics), { kind: 'check', baseline: baselineOf(metrics) })).toEqual({ kind: 'held' }),
+      ),
+    );
+  });
+
+  test('a clean run asked to write is accepted as exactly its baseline (property)', () => {
+    fc.assert(
+      fc.property(caseMetricsListArb, (metrics) =>
+        expect(benchVerdict(run(metrics), { kind: 'write' })).toEqual({ kind: 'accepted', baseline: baselineOf(metrics) }),
+      ),
+    );
+  });
+
+  test('a clean run that regressed names what regressed (property)', () => {
+    fc.assert(
+      fc.property(caseMetricsListArb, (metrics) => {
+        const current = baselineOf(metrics);
+        fc.pre(current.has('ranked.mrr'));
+        const baseline = new Map(current).set('ranked.mrr', (current.get('ranked.mrr') ?? 0) + 0.5);
+        const verdict = benchVerdict(run(metrics), { kind: 'check', baseline });
+        expect(verdict).toEqual({ kind: 'regressed', lines: regressions(baseline, current) });
+      }),
+    );
+  });
+
+  test('a run with any scoring note is refused in both modes: it measured something else (property)', () => {
+    fc.assert(
+      fc.property(caseMetricsListArb, degradingNotesArb, fc.boolean(), (metrics, notes, write) => {
+        const request = write ? ({ kind: 'write' } as const) : ({ kind: 'check', baseline: baselineOf(metrics) } as const);
+        const verdict = benchVerdict(run(metrics, notes), request);
+        expect(verdict.kind).toBe('degraded');
+        if (verdict.kind === 'degraded') expect(verdict.reasons.length).toBeGreaterThan(0);
+      }),
+    );
+  });
+
+  test("renders each verdict as the report's last lines", () => {
+    expect(renderVerdict({ kind: 'held' })).toBe('baseline: held');
+    expect(renderVerdict({ kind: 'accepted', baseline: new Map() })).toBe('baseline: written');
+    expect(renderVerdict({ kind: 'regressed', lines: ['a', 'b'] })).toBe('baseline: REGRESSED\n  a\n  b');
+    expect(renderVerdict({ kind: 'degraded', reasons: ['<- x'] })).toBe('baseline: NOT CHECKED, the run is degraded\n  <- x');
   });
 });

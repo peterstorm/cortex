@@ -4,6 +4,9 @@ import { gainOf, isRelevant, RELEVANCES, type Relevance } from './recall-eval.js
 import {
   bootstrapInterval,
   dcg,
+  FLOAT_EPSILON,
+  improvement,
+  isRelevantJudgement,
   judgeBy,
   meanOf,
   metricById,
@@ -28,8 +31,7 @@ import {
   scoreScenario,
 } from './recall-test-support.js';
 
-const EPS = 1e-9;
-const isRelevantJudgement = (j: Judgement): boolean => j !== 'unjudged' && isRelevant(j);
+const EPS = FLOAT_EPSILON;
 const inUnitInterval = (value: number | null): boolean => value === null || (value >= -EPS && value <= 1 + EPS);
 
 // ============================================================================
@@ -379,6 +381,38 @@ describe('bootstrapInterval', () => {
   test('the default resamples and seed give the same interval on every call', () => {
     const deltas = [0.1, -0.2, 0.3, 0, 0.5];
     expect(bootstrapInterval(deltas)).toEqual(bootstrapInterval(deltas));
+  });
+
+  test('spread deltas get an interval strictly around their mean, not a point', () => {
+    const deltas = Array.from({ length: 30 }, (_, i) => (i % 3) - 1 + i / 100);
+    const mean = meanOf(deltas).mean ?? Number.NaN;
+    const interval = bootstrapInterval(deltas);
+    expect(interval?.low ?? Number.NaN).toBeLessThan(mean);
+    expect(interval?.high ?? Number.NaN).toBeGreaterThan(mean);
+  });
+});
+
+describe('isRelevantJudgement', () => {
+  test('counts exactly the relevant labels, never an unjudged memory', () => {
+    const judgements: readonly Judgement[] = [...RELEVANCES, 'unjudged'];
+    expect(judgements.filter(isRelevantJudgement)).toEqual(RELEVANCES.filter((r: Relevance) => isRelevant(r)));
+  });
+});
+
+describe('metricById and improvement', () => {
+  test('every metric is found by its own id; an unknown id is not', () => {
+    for (const metric of METRICS) expect(metricById(metric.id)).toBe(metric);
+    expect(metricById('ranked.recall@7')).toBeUndefined();
+  });
+
+  test("an improvement is the change in the metric's better direction (property)", () => {
+    fc.assert(
+      fc.property(fc.constantFrom(...METRICS), fc.double({ min: -1, max: 1, noNaN: true }), (metric, delta) => {
+        const gain = improvement(metric, delta);
+        expect(Math.abs(gain)).toBe(Math.abs(delta));
+        expect(gain > 0).toBe(metric.better === 'higher' ? delta > 0 : delta < 0);
+      }),
+    );
   });
 });
 
