@@ -16,8 +16,8 @@
  * memory both: read the replay as "what would today's hook do with these
  * prompts", not as a measured change.
  *
- * Imperative shell: reads transcripts, snapshots memory, embeds. Parsing and
- * folding are core/turn-observe.ts.
+ * Imperative shell: reads transcripts, snapshots memory, embeds. Parsing,
+ * folding and the replay's events are core/turn-observe.ts.
  */
 
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
@@ -29,16 +29,16 @@ import {
   injectedAnything,
   observeSession,
   parseTranscriptLine,
+  replayedEvents,
   type Harness,
   type ObservedSession,
-  type TranscriptEvent,
+  type ReplayedPrompt,
 } from '../core/turn-observe.js';
 import { resolveGlobalDbPath } from '../infra/global-db.js';
 import { getCurrentBranch } from '../infra/git-context.js';
 import { locate, mergeStrayProjectDbs } from '../project-session.js';
 import { snapshotMemory } from './eval-adapters.js';
-import { formatPromptRecall } from './prompt-recall.js';
-import { currentSettings, gatherFor, openRunMemory, selectedMemories, type RunMemory } from './recall-eval-adapters.js';
+import { currentSettings, injectionFor, openRunMemory, type RunMemory } from './recall-eval-adapters.js';
 
 /** A directory of one harness's session transcripts. */
 export type TranscriptSource = Readonly<{ harness: Harness; dir: string }>;
@@ -108,35 +108,32 @@ export function readSessions(sources: readonly TranscriptSource[], warn: (line: 
 // REPLAY
 // ============================================================================
 
-/**
- * A session's events as today's hook would have produced them: today's
- * surface at the start and after each compaction (where SessionStart
- * re-injects it), and today's recall block after each prompt.
- */
-async function replayEvents(memory: RunMemory, session: ObservedSession, settings: RetrievalSettings): Promise<readonly TranscriptEvent[]> {
-  const compactedAfter = new Set(session.compactedAfter);
-  const events: TranscriptEvent[] = [{ kind: 'injected', text: memory.surfaceText }];
-  for (const [index, turn] of session.turns.entries()) {
-    events.push({ kind: 'prompt', text: turn.prompt, at: null, headless: false });
-    const block = formatPromptRecall(selectedMemories(await gatherFor(memory, turn.prompt, settings), settings));
-    if (block !== '') events.push({ kind: 'injected', text: block });
-    if (compactedAfter.has(index)) events.push({ kind: 'boundary' }, { kind: 'injected', text: memory.surfaceText });
-  }
-  return events;
-}
+/** The replayed sessions, and why each prompt that fell back to keyword search did, one reason per prompt. */
+export type Replay = Readonly<{ sessions: readonly ObservedSession[]; fallback: readonly string[] }>;
 
-/** Replay each session's prompts through today's hook over `memory`, compacting where the session did. */
+/**
+ * Replay each session's prompts through today's hook over `memory`, one
+ * after another (the embedder is one in-process model), with today's surface
+ * at the start and after each compaction where the session compacted.
+ */
 export async function replaySessions(
   sessions: readonly ObservedSession[],
   memory: RunMemory,
   settings: RetrievalSettings = currentSettings(),
-): Promise<readonly ObservedSession[]> {
+): Promise<Replay> {
   const replayed: ObservedSession[] = [];
+  const fallback: string[] = [];
   for (const session of sessions) {
-    const events = await replayEvents(memory, session, settings);
+    const prompts: ReplayedPrompt[] = [];
+    for (const turn of session.turns) {
+      const injection = await injectionFor(memory, turn.prompt, settings);
+      prompts.push({ prompt: turn.prompt, block: injection.block });
+      if (injection.fallback !== null) fallback.push(injection.fallback);
+    }
+    const events = replayedEvents(memory.surfaceText, prompts, session.compactions);
     replayed.push({ ...observeSession(session.id, session.harness, events), startedAt: session.startedAt });
   }
-  return replayed;
+  return { sessions: replayed, fallback };
 }
 
 /**

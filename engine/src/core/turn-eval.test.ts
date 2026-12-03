@@ -4,6 +4,7 @@ import type { CaseLabels, LabelledMemory, Relevance } from './recall-eval.js';
 import { caseId, caseLabels, parsed } from './recall-test-support.js';
 import {
   CONVERSATION_METRICS,
+  injectedCount,
   meansOf,
   parseConversationRow,
   parseConversations,
@@ -17,8 +18,13 @@ import {
   unknownTopics,
   type Conversation,
   type ConversationId,
+  type ReplayedConversation,
+  type TopicalTurn,
+  type TopicalTurnMetrics,
   type Turn,
+  type TurnInjection,
   type TurnKind,
+  type TurnMetrics,
 } from './turn-eval.js';
 
 // ============================================================================
@@ -139,9 +145,18 @@ const labelsArb = fc
   .map((pairs) => complete(pairs.map(([memory, relevance]) => ({ memory, relevance }))));
 const injectedArb = fc.uniqueArray(memoryArb, { maxLength: 5 });
 const heldArb = fc.uniqueArray(memoryArb, { maxLength: 6 }).map((ids) => new Set(ids));
-const kindArb = fc.constantFrom<TurnKind>('opening', 'continuation', 'follow_up', 'return', 'shift', 'chatter');
+const topicalKindArb = fc.constantFrom<TopicalTurn['kind']>('opening', 'continuation', 'follow_up', 'return', 'shift');
+const kindArb = fc.oneof(topicalKindArb, fc.constant<TurnKind>('chatter'));
 
 const answersOf = (labels: CaseLabels) => [...labels.labels].filter(([, r]) => r === 'answers').map(([m]) => m);
+
+/** A topical turn's metrics; a test that asks for one and gets a chatter turn's is wrong. */
+const onTopic = (m: TurnMetrics): TopicalTurnMetrics => {
+  if (m.kind === 'chatter') throw new Error(`${m.id} is chatter`);
+  return m;
+};
+const scoreTopical = (kind: TopicalTurn['kind'], injected: readonly string[], labels: CaseLabels, held: ReadonlySet<string>) =>
+  onTopic(scoreTurn(TURN, kind, { injected, bytes: 0 }, labels, held));
 
 describe('scoreTurn', () => {
   test('a repeat is an injected memory the conversation held: none when it held nothing, all when it held them all (property)', () => {
@@ -153,31 +168,49 @@ describe('scoreTurn', () => {
     );
   });
 
-  test('repeats never exceed what was injected (property)', () => {
+  test('every injected memory is counted once, and repeats never exceed them (property)', () => {
     fc.assert(
       fc.property(kindArb, injectedArb, labelsArb, heldArb, (kind, injected, labels, held) => {
         const m = scoreTurn(TURN, kind, { injected, bytes: 0 }, labels, held);
-        expect(m.repeat).toBeLessThanOrEqual(m.count);
-        expect(m.relevant + m.stale + m.irrelevant + m.unjudged).toBe(m.count);
+        expect(injectedCount(m)).toBe(injected.length);
+        expect(m.repeat).toBeLessThanOrEqual(injectedCount(m));
+      }),
+    );
+  });
+
+  test('a turn is scored as the kind it is: a chatter turn has no answer to hold, a topical one no false injection (property)', () => {
+    fc.assert(
+      fc.property(kindArb, injectedArb, labelsArb, (kind, injected, labels) => {
+        const m = scoreTurn(TURN, kind, { injected, bytes: 0 }, labels, new Set());
+        expect(m.kind).toBe(kind);
+        expect('falseInjection' in m).toBe(kind === 'chatter');
+        expect('heldAnswer' in m).toBe(kind !== 'chatter');
+      }),
+    );
+  });
+
+  test('a chatter turn is a false injection exactly when it got memory (property)', () => {
+    fc.assert(
+      fc.property(injectedArb, labelsArb, heldArb, (injected, labels, held) => {
+        expect(scoreTurn(TURN, 'chatter', { injected, bytes: 0 }, labels, held)).toMatchObject({ falseInjection: injected.length > 0 });
       }),
     );
   });
 
   test('an answer the conversation already held is held whatever this turn injects (property)', () => {
     fc.assert(
-      fc.property(kindArb, injectedArb, labelsArb, heldArb, (kind, injected, labels, held) => {
-        const answers = answersOf(labels);
-        fc.pre(answers.some((a) => held.has(a)));
-        expect(scoreTurn(TURN, kind, { injected, bytes: 0 }, labels, held).heldAnswer).toBe(true);
+      fc.property(topicalKindArb, injectedArb, labelsArb, heldArb, (kind, injected, labels, held) => {
+        fc.pre(answersOf(labels).some((a) => held.has(a)));
+        expect(scoreTopical(kind, injected, labels, held).heldAnswer).toBe(true);
       }),
     );
   });
 
   test('holding more never loses an answer or recall (property)', () => {
     fc.assert(
-      fc.property(kindArb, injectedArb, labelsArb, heldArb, heldArb, (kind, injected, labels, held, more) => {
-        const less = scoreTurn(TURN, kind, { injected, bytes: 0 }, labels, held);
-        const after = scoreTurn(TURN, kind, { injected, bytes: 0 }, labels, new Set([...held, ...more]));
+      fc.property(topicalKindArb, injectedArb, labelsArb, heldArb, heldArb, (kind, injected, labels, held, more) => {
+        const less = scoreTopical(kind, injected, labels, held);
+        const after = scoreTopical(kind, injected, labels, new Set([...held, ...more]));
         if (less.heldAnswer === true) expect(after.heldAnswer).toBe(true);
         expect(after.heldRecall ?? 0).toBeGreaterThanOrEqual(less.heldRecall ?? 0);
       }),
@@ -186,28 +219,19 @@ describe('scoreTurn', () => {
 
   test('there is no fresh hit to score when every answer was already held (property)', () => {
     fc.assert(
-      fc.property(kindArb, injectedArb, labelsArb, (kind, injected, labels) => {
-        expect(scoreTurn(TURN, kind, { injected, bytes: 0 }, labels, new Set(answersOf(labels))).freshHit).toBeNull();
+      fc.property(topicalKindArb, injectedArb, labelsArb, (kind, injected, labels) => {
+        expect(scoreTopical(kind, injected, labels, new Set(answersOf(labels))).freshHit).toBeNull();
       }),
     );
   });
 
   test('a fresh hit is an unheld answer injected now (property)', () => {
     fc.assert(
-      fc.property(kindArb, labelsArb, (kind, labels) => {
+      fc.property(topicalKindArb, labelsArb, (kind, labels) => {
         const answers = answersOf(labels);
         fc.pre(answers.length > 0);
-        expect(scoreTurn(TURN, kind, { injected: [answers[0]], bytes: 0 }, labels, new Set()).freshHit).toBe(true);
-        expect(scoreTurn(TURN, kind, { injected: [], bytes: 0 }, labels, new Set()).freshHit).toBe(false);
-      }),
-    );
-  });
-
-  test('only a chatter turn can be a false injection, and it is one exactly when it got memory (property)', () => {
-    fc.assert(
-      fc.property(kindArb, injectedArb, (kind, injected) => {
-        const m = scoreTurn(TURN, kind, { injected, bytes: 0 }, NO_LABELS, new Set());
-        expect(m.falseInjection).toBe(kind === 'chatter' ? injected.length > 0 : null);
+        expect(scoreTopical(kind, [answers[0]], labels, new Set()).freshHit).toBe(true);
+        expect(scoreTopical(kind, [], labels, new Set()).freshHit).toBe(false);
       }),
     );
   });
@@ -233,48 +257,62 @@ describe('scoreTurn', () => {
 // PER-CONVERSATION METRICS
 // ============================================================================
 
+/** Each turn of `c` paired with the block at its position. */
+const replay = (c: Conversation, surface: ReadonlySet<string>, injections: readonly TurnInjection[]): ReplayedConversation => ({
+  id: c.id,
+  surface,
+  turns: c.turns.map((turn, i) => ({ turn, injection: injections[i] })),
+});
+const NOTHING: TurnInjection = { injected: [], bytes: 0 };
+
 describe('scoreConversation', () => {
-  const onTopic = conversation('c1', [
+  const threeTurns = conversation('c1', [
     { kind: 'opening', topic: 'r1', prompt: 'what is x?' },
     { kind: 'follow_up', topic: 'r1', prompt: 'and y?' },
     { kind: 'chatter', prompt: 'ok' },
   ]);
   const answerM1 = complete([{ memory: 'm1', relevance: 'answers' }]);
   const labelsFor = (turn: Turn) => (turn.kind === 'chatter' ? NO_LABELS : answerM1);
+  const topicalOnly = (turns: readonly TurnMetrics[]) => turns.flatMap((t) => (t.kind === 'chatter' ? [] : [t]));
 
   test('a memory injected on one turn is held by every later turn: injecting it again is a repeat', () => {
-    const scored = scoreConversation(onTopic, { surface: new Set(), turns: [{ injected: ['m1'], bytes: 50 }, { injected: ['m1'], bytes: 50 }, { injected: [], bytes: 0 }] }, labelsFor);
-    expect(scored.turns.map((t) => [t.freshHit, t.heldAnswer, t.repeat])).toEqual([
+    const scored = scoreConversation(replay(threeTurns, new Set(), [{ injected: ['m1'], bytes: 50 }, { injected: ['m1'], bytes: 50 }, NOTHING]), labelsFor);
+    expect(topicalOnly(scored.turns).map((t) => [t.freshHit, t.heldAnswer, t.repeat])).toEqual([
       [true, true, 0],
       [null, true, 1],
-      [null, null, 0],
     ]);
+    expect(scored.turns[2]).toMatchObject({ kind: 'chatter', falseInjection: false, repeat: 0 });
     expect(scored.conversation).toMatchObject({ turns: 3, injected: 2, repeat: 1, bytes: 100, repeatRate: 0.5 });
   });
 
   test('an answer the surface shows is held from the first turn, and no turn needs a fresh one', () => {
-    const scored = scoreConversation(onTopic, { surface: new Set(['m1', 'm9']), turns: [{ injected: [], bytes: 0 }, { injected: [], bytes: 0 }, { injected: [], bytes: 0 }] }, labelsFor);
-    expect(scored.turns.map((t) => [t.freshHit, t.heldAnswer])).toEqual([
+    const scored = scoreConversation(replay(threeTurns, new Set(['m1', 'm9']), [NOTHING, NOTHING, NOTHING]), labelsFor);
+    expect(topicalOnly(scored.turns).map((t) => [t.freshHit, t.heldAnswer])).toEqual([
       [null, true],
       [null, true],
-      [null, null],
     ]);
     expect(scored.conversation).toMatchObject({ surfaceUsed: 0.5, repeatRate: null, injected: 0 });
   });
 
   test('a surface memory stale for some turn is counted once', () => {
     const stale = complete([{ memory: 'm2', relevance: 'stale' }]);
-    const scored = scoreConversation(onTopic, { surface: new Set(['m2']), turns: [{ injected: [], bytes: 0 }, { injected: [], bytes: 0 }, { injected: [], bytes: 0 }] }, () => stale);
+    const scored = scoreConversation(replay(threeTurns, new Set(['m2']), [NOTHING, NOTHING, NOTHING]), () => stale);
     expect(scored.conversation).toMatchObject({ surfaceStale: 1, surfaceUsed: 0 });
   });
 
   test('an empty surface has no used share', () => {
-    const scored = scoreConversation(onTopic, { surface: new Set(), turns: [{ injected: [], bytes: 0 }, { injected: [], bytes: 0 }, { injected: [], bytes: 0 }] }, labelsFor);
+    const scored = scoreConversation(replay(threeTurns, new Set(), [NOTHING, NOTHING, NOTHING]), labelsFor);
     expect(scored.conversation.surfaceUsed).toBeNull();
   });
 
-  test('a retrieval with another number of turns is refused', () => {
-    expect(() => scoreConversation(onTopic, { surface: new Set(), turns: [] }, labelsFor)).toThrow('c1: 3 turns, 0 injections');
+  test('each turn is scored against its own labels, in its own place', () => {
+    const scored = scoreConversation(replay(threeTurns, new Set(), [NOTHING, NOTHING, { injected: ['m1'], bytes: 40 }]), labelsFor);
+    expect(scored.turns.map((t): readonly string[] => [t.id, t.kind])).toEqual([
+      ['c1#1', 'opening'],
+      ['c1#2', 'follow_up'],
+      ['c1#3', 'chatter'],
+    ]);
+    expect(scored.turns[2]).toMatchObject({ falseInjection: true, irrelevant: 1 });
   });
 
   test('once a turn holds an answer, every later turn on the topic holds it: context only grows (property)', () => {
@@ -284,8 +322,8 @@ describe('scoreConversation', () => {
           'c1',
           blocks.map((_, i): TurnRow => (i === 0 ? { kind: 'opening', topic: 'r1', prompt: 'q' } : { kind: 'continuation', topic: 'r1', prompt: `q${i}` })),
         );
-        const scored = scoreConversation(c, { surface, turns: blocks.map((injected) => ({ injected, bytes: 0 })) }, () => labels);
-        const held = scored.turns.map((t) => t.heldAnswer);
+        const scored = scoreConversation(replay(c, surface, blocks.map((injected) => ({ injected, bytes: 0 }))), () => labels);
+        const held = topicalOnly(scored.turns).map((t) => t.heldAnswer);
         const first = held.indexOf(true);
         if (first !== -1) expect(held.slice(first).every((h) => h === true)).toBe(true);
         expect(scored.conversation.repeat).toBeLessThanOrEqual(scored.conversation.injected);
@@ -297,7 +335,7 @@ describe('scoreConversation', () => {
     fc.assert(
       fc.property(injectedArb, fc.integer({ min: 1, max: 5 }), (block, turns) => {
         const c = conversation('c1', Array.from({ length: turns }, (_, i) => ({ kind: 'chatter' as const, prompt: `ok ${i}` })));
-        const scored = scoreConversation(c, { surface: new Set(), turns: Array.from({ length: turns }, () => ({ injected: block, bytes: 0 })) }, () => NO_LABELS);
+        const scored = scoreConversation(replay(c, new Set(), Array.from({ length: turns }, () => ({ injected: block, bytes: 0 }))), () => NO_LABELS);
         expect(scored.conversation.repeat).toBe(block.length * (turns - 1));
       }),
     );
@@ -320,13 +358,29 @@ describe('the metric registry', () => {
     for (const m of TURN_EVAL_METRICS) expect(m.tolerance).toBeGreaterThan(0);
   });
 
+  test('a per-turn metric reads only the turns it applies to (property)', () => {
+    const topicalIds = new Set(['turn.fresh_hit', 'turn.held_answer', 'turn.held_recall']);
+    fc.assert(
+      fc.property(kindArb, injectedArb, labelsArb, heldArb, (kind, injected, labels, held) => {
+        const m = scoreTurn(TURN, kind, { injected, bytes: 0 }, labels, held);
+        for (const metric of TURN_METRICS) {
+          if (topicalIds.has(metric.id) && kind === 'chatter') expect(metric.of(m)).toBeNull();
+          if (metric.id === 'turn.false_injection') expect(metric.of(m) === null).toBe(kind !== 'chatter');
+        }
+      }),
+    );
+  });
+
   test('summarizeTurnEval pools turns across conversations and averages conversations (property)', () => {
     fc.assert(
       fc.property(fc.array(fc.array(injectedArb, { minLength: 1, maxLength: 4 }), { minLength: 1, maxLength: 4 }), (convs) => {
         const scored = convs.map((blocks, ci) =>
           scoreConversation(
-            conversation(`c${ci}`, blocks.map((_, i) => ({ kind: 'chatter' as const, prompt: `ok ${i}` }))),
-            { surface: new Set(), turns: blocks.map((injected) => ({ injected, bytes: injected.length * 10 })) },
+            replay(
+              conversation(`c${ci}`, blocks.map((_, i) => ({ kind: 'chatter' as const, prompt: `ok ${i}` }))),
+              new Set(),
+              blocks.map((injected) => ({ injected, bytes: injected.length * 10 })),
+            ),
             () => NO_LABELS,
           ),
         );

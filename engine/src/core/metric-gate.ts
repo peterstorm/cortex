@@ -16,11 +16,37 @@ import { parseJsonObject, type ParseResult } from './eval-set.js';
 /** Whether a rise in a metric is an improvement. */
 export type Direction = 'higher' | 'lower';
 
-/** A metric a benchmark gates on: which way is better, and how far it may move the wrong way. */
-export type GatedMetric<Id extends string> = Readonly<{ id: Id; better: Direction; tolerance: number }>;
+/** How far a metric may move the wrong way before the gate fails: a finite amount, never below 0. */
+export type Tolerance = number & { readonly __brand: 'Tolerance' };
 
-/** Each metric's mean over every benchmark case when the baseline was accepted. */
+/**
+ * A tolerance, from a value the code states. A negative tolerance would fail
+ * every run that did not improve, and an infinite or NaN one would pass every
+ * run, so neither can be written.
+ *
+ * @throws RangeError when `amount` is negative, infinite or NaN
+ */
+export function tolerance(amount: number): Tolerance {
+  if (!Number.isFinite(amount) || amount < 0) throw new RangeError(`a tolerance is a finite amount of 0 or more, not ${amount}`);
+  return amount as Tolerance;
+}
+
+/** A metric a benchmark gates on: which way is better, and how far it may move the wrong way. */
+export type GatedMetric<Id extends string> = Readonly<{ id: Id; better: Direction; tolerance: Tolerance }>;
+
+/**
+ * Each metric's mean over the scored items of the benchmark, by metric id:
+ * cases, turns or conversations, as the metric defines them.
+ */
 export type Baseline<Id extends string> = ReadonlyMap<Id, number>;
+
+/**
+ * A baseline as its file holds it: the means, and the embedding model they
+ * were measured with. Means from two models do not compare, so a check
+ * against another model's baseline is refused rather than read as a
+ * regression or a hold.
+ */
+export type BaselineFile<Id extends string> = Readonly<{ model: string; metrics: Baseline<Id> }>;
 
 /**
  * How close two means may sit and still be the same number: far below the
@@ -34,20 +60,22 @@ export const onBaselineGrid = (mean: number): number => Math.round(mean * 1e4) /
 /** How much a change of `delta` improved a metric: positive is better, by the metric's own direction. */
 export const gainOf = (better: Direction, delta: number): number => (better === 'higher' ? delta : -delta);
 
-export const baselineToText = <Id extends string>(baseline: Baseline<Id>, embeddingModel: string): string =>
-  `${JSON.stringify({ embedding_model: embeddingModel, metrics: Object.fromEntries(baseline) }, null, 2)}\n`;
+export const baselineToText = <Id extends string>(baseline: BaselineFile<Id>): string =>
+  `${JSON.stringify({ embedding_model: baseline.model, metrics: Object.fromEntries(baseline.metrics) }, null, 2)}\n`;
 
-/** A baseline file's metrics: every entry a metric `byId` knows, with a finite number. */
+const fileError = (message: string) => ({ kind: 'err' as const, errors: [{ line: 1, message }] });
+
+/** A baseline file: the model it was measured with, and every metric entry one `byId` knows, with a finite number. */
 export function parseBaselineFor<Id extends string>(
   text: string,
   byId: (id: string) => Readonly<{ id: Id }> | undefined,
-): ParseResult<Baseline<Id>> {
+): ParseResult<BaselineFile<Id>> {
   const parsed = parseJsonObject(text);
   if (parsed.kind === 'err') return parsed;
+  const model: unknown = parsed.value.embedding_model;
+  if (typeof model !== 'string' || model.trim() === '') return fileError('embedding_model must name the model the baseline was measured with');
   const metrics: unknown = parsed.value.metrics;
-  if (typeof metrics !== 'object' || metrics === null || Array.isArray(metrics)) {
-    return { kind: 'err', errors: [{ line: 1, message: 'metrics must be an object' }] };
-  }
+  if (typeof metrics !== 'object' || metrics === null || Array.isArray(metrics)) return fileError('metrics must be an object');
   const entries = Object.entries(metrics).map(([id, v]: [string, unknown]) => {
     const metric = byId(id);
     return { id, parsed: metric !== undefined && typeof v === 'number' && Number.isFinite(v) ? ([metric.id, v] as const) : null };
@@ -56,7 +84,7 @@ export function parseBaselineFor<Id extends string>(
   if (bad.length > 0) {
     return { kind: 'err', errors: bad.map(({ id }) => ({ line: 1, message: `metrics.${id} is not a known metric with a number` })) };
   }
-  return { kind: 'ok', value: new Map(entries.flatMap((e) => (e.parsed === null ? [] : [e.parsed]))) };
+  return { kind: 'ok', value: { model, metrics: new Map(entries.flatMap((e) => (e.parsed === null ? [] : [e.parsed]))) } };
 }
 
 /**
@@ -87,7 +115,7 @@ export function regressionsFor<Id extends string>(
 }
 
 /** What a benchmark command was asked: check the run against the baseline, or accept it as the new one. */
-export type GateRequest<Id extends string> = Readonly<{ kind: 'check'; baseline: Baseline<Id> }> | Readonly<{ kind: 'write' }>;
+export type GateRequest<Id extends string> = Readonly<{ kind: 'check'; baseline: BaselineFile<Id> }> | Readonly<{ kind: 'write' }>;
 
 /**
  * What one benchmark run decides. A degraded run measured something other
@@ -97,22 +125,30 @@ export type GateRequest<Id extends string> = Readonly<{ kind: 'check'; baseline:
 export type GateVerdict<Id extends string> =
   | Readonly<{ kind: 'held' }>
   | Readonly<{ kind: 'regressed'; lines: readonly string[] }>
-  | Readonly<{ kind: 'accepted'; baseline: Baseline<Id> }>
+  | Readonly<{ kind: 'accepted'; baseline: BaselineFile<Id> }>
   | Readonly<{ kind: 'degraded'; reasons: readonly string[] }>;
+
+/** Why a check cannot compare the run with its baseline at all: [] when both were measured with the same model. */
+const modelMismatch = <Id extends string>(baseline: BaselineFile<Id>, current: BaselineFile<Id>): readonly string[] =>
+  baseline.model === current.model
+    ? []
+    : [`<- the baseline was measured with ${baseline.model} and this run with ${current.model}: means from two models do not compare`];
 
 /**
  * The verdict on a run whose means are `current`: refused when `degraded`
- * names any reason, else accepted, held or regressed by `regressions`.
+ * names any reason, or when a check's baseline came from another model; else
+ * accepted, held or regressed by `regressions`.
  */
 export function gateVerdict<Id extends string>(
   degraded: readonly string[],
-  current: Baseline<Id>,
+  current: BaselineFile<Id>,
   request: GateRequest<Id>,
   regressions: (baseline: Baseline<Id>, current: Baseline<Id>) => readonly string[],
 ): GateVerdict<Id> {
-  if (degraded.length > 0) return { kind: 'degraded', reasons: degraded };
+  const reasons = [...degraded, ...(request.kind === 'check' ? modelMismatch(request.baseline, current) : [])];
+  if (reasons.length > 0) return { kind: 'degraded', reasons };
   if (request.kind === 'write') return { kind: 'accepted', baseline: current };
-  const lines = regressions(request.baseline, current);
+  const lines = regressions(request.baseline.metrics, current.metrics);
   return lines.length === 0 ? { kind: 'held' } : { kind: 'regressed', lines };
 }
 

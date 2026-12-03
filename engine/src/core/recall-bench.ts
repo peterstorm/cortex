@@ -13,9 +13,12 @@ import {
   onBaselineGrid,
   parseBaselineFor,
   regressionsFor,
+  tolerance,
   type Baseline as GateBaseline,
+  type BaselineFile as GateBaselineFile,
   type GateRequest,
   type GateVerdict,
+  type Tolerance,
 } from './metric-gate.js';
 import type { HumanLabel, MemoryStanding, RecallCase } from './recall-eval.js';
 import { metricById, METRICS, summarize, type CaseMetrics, type MetricId } from './recall-metrics.js';
@@ -115,8 +118,11 @@ export function danglingReferences(bench: Bench): readonly string[] {
 /** Each metric's mean over every benchmark case, by metric id. */
 export type Baseline = GateBaseline<MetricId>;
 
+/** baseline.json: the means, and the embedding model they were measured with. */
+export type BaselineFile = GateBaselineFile<MetricId>;
+
 /** How far a metric may move the wrong way before the benchmark fails. */
-export const BASELINE_TOLERANCE = 0.02;
+export const BASELINE_TOLERANCE: Tolerance = tolerance(0.02);
 
 /** The command that accepts the current numbers as the baseline. */
 const ACCEPT_WITH = 'eval-recall bench --write-baseline';
@@ -132,8 +138,8 @@ export function baselineOf(metrics: readonly CaseMetrics[]): Baseline {
   );
 }
 
-/** baseline.json's metrics: every entry a known metric id with a finite number. */
-export const parseBaseline = (text: string): ParseResult<Baseline> => parseBaselineFor(text, metricById);
+/** baseline.json: the model, and every metric entry a known metric id with a finite number. */
+export const parseBaseline = (text: string): ParseResult<BaselineFile> => parseBaselineFor(text, metricById);
 
 /**
  * Metrics that moved the wrong way by more than `tolerance`, one line each;
@@ -141,9 +147,9 @@ export const parseBaseline = (text: string): ParseResult<Baseline> => parseBasel
  * produces counts as moved; so does one the run produces and the baseline
  * does not hold, which nothing would otherwise guard.
  */
-export const regressions = (baseline: Baseline, current: Baseline, tolerance: number = BASELINE_TOLERANCE): readonly string[] =>
+export const regressions = (baseline: Baseline, current: Baseline, by: Tolerance = BASELINE_TOLERANCE): readonly string[] =>
   regressionsFor(
-    METRICS.map((m) => ({ id: m.id, better: m.better, tolerance })),
+    METRICS.map((m) => ({ id: m.id, better: m.better, tolerance: by })),
     baseline,
     current,
     ACCEPT_WITH,
@@ -160,14 +166,16 @@ export type BenchRequest = GateRequest<MetricId>;
  * What one benchmark run decides. A run with any scoring note (a case
  * recalled through keyword fallback, left out, or a label gone) measured
  * something other than the corpus, so it is refused in both modes: it can
- * neither pass the check nor become the baseline.
+ * neither pass the check nor become the baseline. So is a check against a
+ * baseline another embedding model measured.
  */
 export type BenchVerdict = GateVerdict<MetricId>;
 
-export const benchVerdict = (scored: ScoredRun, request: BenchRequest): BenchVerdict =>
+/** The verdict on a run whose memory was embedded with `model`. */
+export const benchVerdict = (scored: ScoredRun, model: string, request: BenchRequest): BenchVerdict =>
   gateVerdict(
     hasNoNotes(scored.notes) ? [] : renderNoteFlags(scored.notes),
-    baselineOf(scored.metrics),
+    { model, metrics: baselineOf(scored.metrics) },
     request,
-    (baseline, current) => regressions(baseline, current),
+    regressions,
   );

@@ -10,6 +10,7 @@
  */
 
 import { afterAll, beforeAll, describe, expect, test } from 'vitest';
+import { LOCAL_EMBED_MODEL } from '../config.js';
 import { renderVerdict } from '../core/metric-gate.js';
 import { degradedReasons, turnBenchVerdict, type TurnBenchRun } from '../core/turn-bench.js';
 import { disposeLocalModel } from '../infra/local-embed.js';
@@ -45,6 +46,6 @@ describe('turn benchmark', () => {
   });
 
   test('the run holds the committed baseline: no metric fell below it, none is missing from it', () => {
-    expect(renderVerdict(turnBenchVerdict(run, { kind: 'check', baseline: readTurnBaseline() }))).toBe('baseline: held');
+    expect(renderVerdict(turnBenchVerdict(run, LOCAL_EMBED_MODEL, { kind: 'check', baseline: readTurnBaseline() }))).toBe('baseline: held');
   });
 });

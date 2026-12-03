@@ -13,13 +13,20 @@
 import path from 'node:path';
 import { match } from 'ts-pattern';
 import type { CommandResult } from '../command-result.js';
+import { LOCAL_EMBED_MODEL } from '../config.js';
 import { parseIsoDate } from '../core/eval-set.js';
-import { renderVerdict, type GateVerdict } from '../core/metric-gate.js';
 import { turnBenchVerdict } from '../core/turn-bench.js';
-import type { TurnEvalMetricId } from '../core/turn-eval.js';
-import { renderObserved, renderSummaries, selectSessions, summarizeSessions, type SessionSelection } from '../core/turn-observe.js';
+import {
+  renderObserved,
+  renderSummaries,
+  replayFallbackFlags,
+  selectSessions,
+  summarizeSessions,
+  type SessionSelection,
+} from '../core/turn-observe.js';
 import { disposeLocalModel } from '../infra/local-embed.js';
 import { splitArgs, type FlagShapes } from './cli-flags.js';
+import { gateCommandResult } from './gate-result.js';
 import { benchMemory } from './recall-bench.js';
 import { loadTurnBench, readTurnBaseline, renderTurnBenchRun, runTurnBench, writeTurnBaseline } from './turn-bench.js';
 import { allSources, openTodaysMemory, projectSources, readSessions, replaySessions, transcriptRoots } from './turn-observe.js';
@@ -76,29 +83,14 @@ export function parseEvalTurnsArgs(args: readonly string[], defaultCwd: string):
   };
 }
 
-/** How a benchmark verdict ends the command: held or written succeed, anything else fails with the report. */
-export function turnBenchResult(verdict: GateVerdict<TurnEvalMetricId>, report: string): CommandResult {
-  const output = [report, '', renderVerdict(verdict)].join('\n');
-  return match(verdict)
-    .returnType<CommandResult>()
-    .with({ kind: 'held' }, { kind: 'accepted' }, () => ({ kind: 'succeeded', output }))
-    .with({ kind: 'regressed' }, () => ({ kind: 'failed', output, error: 'the turn benchmark regressed' }))
-    .with({ kind: 'degraded' }, () => ({
-      kind: 'failed',
-      output,
-      error: 'the turn benchmark run is degraded: the baseline was neither checked nor written',
-    }))
-    .exhaustive();
-}
-
 async function handleBench(command: Extract<EvalTurnsCommand, { kind: 'bench' }>): Promise<CommandResult> {
   const turnBench = loadTurnBench();
   const memory = await benchMemory(turnBench.bench);
   try {
     const run = await runTurnBench(turnBench, memory);
-    const verdict = turnBenchVerdict(run, command.writeBaseline ? { kind: 'write' } : { kind: 'check', baseline: readTurnBaseline() });
+    const verdict = turnBenchVerdict(run, LOCAL_EMBED_MODEL, command.writeBaseline ? { kind: 'write' } : { kind: 'check', baseline: readTurnBaseline() });
     if (verdict.kind === 'accepted') writeTurnBaseline(verdict.baseline);
-    return turnBenchResult(verdict, renderTurnBenchRun(run));
+    return gateCommandResult(verdict, renderTurnBenchRun(run), 'turn');
   } finally {
     memory.dbs.close();
   }
@@ -116,10 +108,10 @@ async function handleObserve(command: Extract<EvalTurnsCommand, { kind: 'observe
   const interactive = sessions.filter((s) => !s.headless);
   const today = openTodaysMemory(command.scope.cwd);
   try {
-    const replayed = await replaySessions(interactive, today.memory);
+    const replay = await replaySessions(interactive, today.memory);
     const comparison = renderSummaries([
       ['recorded', summarizeSessions(interactive)],
-      ["today's hook", summarizeSessions(replayed)],
+      ["today's hook", summarizeSessions(replay.sessions)],
     ]);
     return {
       kind: 'succeeded',
@@ -129,6 +121,7 @@ async function handleObserve(command: Extract<EvalTurnsCommand, { kind: 'observe
         "interactive prompts replayed through today's hook, on today's memory:",
         comparison,
         '<- recorded and replayed differ in code AND memory: read the replay as what today\'s hook does with these prompts',
+        ...replayFallbackFlags(replay.fallback),
       ].join('\n'),
     };
   } finally {

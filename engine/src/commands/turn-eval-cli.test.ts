@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test';
-import { EVAL_TURNS_USAGE, parseEvalTurnsArgs, turnBenchResult } from './turn-eval-cli.js';
+import { parseIsoDate } from '../core/eval-set.js';
+import { EVAL_TURNS_USAGE, parseEvalTurnsArgs } from './turn-eval-cli.js';
 
 const CWD = '/work/project';
 
@@ -21,7 +22,7 @@ describe('parseEvalTurnsArgs', () => {
     expect(parseEvalTurnsArgs(['observe', '--cwd=/other', '--since=2026-11-01', '--last=20', '--replay'], CWD)).toEqual({
       kind: 'observe',
       scope: { kind: 'project', cwd: '/other', replay: true },
-      selection: { since: '2026-11-01', last: 20 },
+      selection: { since: parseIsoDate('2026-11-01'), last: 20 },
     });
     expect(parseEvalTurnsArgs(['observe', '--all'], CWD)).toMatchObject({ scope: { kind: 'all' } });
   });
@@ -42,17 +43,5 @@ describe('parseEvalTurnsArgs', () => {
     expect(parseEvalTurnsArgs(['sweep'], CWD)).toBe(EVAL_TURNS_USAGE);
     expect(parseEvalTurnsArgs(['bench', 'extra'], CWD)).toBe(EVAL_TURNS_USAGE);
     expect(parseEvalTurnsArgs(['bench', '--replay'], CWD)).toBe(`eval-turns bench: unknown flag --replay\n${EVAL_TURNS_USAGE}`);
-  });
-});
-
-describe('turnBenchResult', () => {
-  test('held and written succeed; regressed and degraded fail, with the report either way', () => {
-    expect(turnBenchResult({ kind: 'held' }, 'report')).toEqual({ kind: 'succeeded', output: 'report\n\nbaseline: held' });
-    expect(turnBenchResult({ kind: 'accepted', baseline: new Map() }, 'report')).toMatchObject({ kind: 'succeeded' });
-    expect(turnBenchResult({ kind: 'regressed', lines: ['turn.repeat: 0 -> 1 (lower is better)'] }, 'report')).toMatchObject({
-      kind: 'failed',
-      error: 'the turn benchmark regressed',
-    });
-    expect(turnBenchResult({ kind: 'degraded', reasons: ['<- x'] }, 'report')).toMatchObject({ kind: 'failed', output: expect.stringContaining('NOT CHECKED') });
   });
 });

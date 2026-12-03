@@ -19,6 +19,12 @@
  * A compaction is a boundary: the conversation no longer holds what was
  * injected before it, so re-injecting after one is not a repeat.
  *
+ * A line that names a prompt or a cortex block but is not JSON (a write cut
+ * short, a disk filled) is counted as malformed and reported: what it held
+ * is missing from the numbers. A JSON line of a shape the parser does not
+ * know is other: the harnesses add entry types and fields freely, so a
+ * changed shape cannot be told from an unrelated entry, and is not counted.
+ *
  * Headless sessions (`claude -p`, the SDK) are kept apart from interactive
  * ones: cortex's own LLM calls are headless, and memory injected into them
  * is context nobody asked for.
@@ -26,6 +32,8 @@
  * Pure functional core: no I/O. The shell is commands/turn-observe.ts.
  */
 
+import type { IsoDate } from './eval-set.js';
+import { ratio } from './recall-metrics.js';
 import { fmt, table } from './report-table.js';
 
 // ============================================================================
@@ -42,7 +50,9 @@ export type TranscriptEvent =
   | Readonly<{ kind: 'injected'; text: string }>
   /** A compaction: the conversation no longer holds what it was given before. */
   | Readonly<{ kind: 'boundary' }>
-  /** Anything else, or a line that is not JSON. */
+  /** A line that names a prompt or a cortex block but is not JSON: what it held is lost. */
+  | Readonly<{ kind: 'malformed' }>
+  /** Anything else. */
   | Readonly<{ kind: 'other' }>;
 
 const SURFACE_START = '<!-- CORTEX_MEMORY_START -->';
@@ -51,19 +61,25 @@ const RECALL_START = '<!-- CORTEX_RECALL_START -->';
 const RECALL_END = '<!-- CORTEX_RECALL_END -->';
 
 const OTHER: TranscriptEvent = { kind: 'other' };
+const MALFORMED: TranscriptEvent = { kind: 'malformed' };
 
 type JsonObject = Readonly<Record<string, unknown>>;
 
 const isObject = (raw: unknown): raw is JsonObject => typeof raw === 'object' && raw !== null && !Array.isArray(raw);
 
-function parseObject(line: string): JsonObject | null {
+/** What a transcript line holds as JSON: an object, JSON that is no object, or no JSON at all. */
+type ParsedLine = Readonly<{ kind: 'object'; entry: JsonObject }> | Readonly<{ kind: 'not-object' }> | Readonly<{ kind: 'not-json' }>;
+
+function parseLine(line: string): ParsedLine {
+  let raw: unknown;
   try {
-    const raw: unknown = JSON.parse(line);
-    return isObject(raw) ? raw : null;
+    raw = JSON.parse(line);
   } catch {
-    return null;
+    return { kind: 'not-json' };
   }
+  return isObject(raw) ? { kind: 'object', entry: raw } : { kind: 'not-object' };
 }
+
 
 const hasCortexMarker = (text: string): boolean => text.includes(SURFACE_START) || text.includes(RECALL_START);
 
@@ -91,8 +107,9 @@ const stringOrNull = (raw: unknown): string | null => (typeof raw === 'string' ?
 export function parseClaudeCodeLine(line: string): TranscriptEvent {
   // Most lines are API payloads megabytes long; only these three shapes matter, so the rest are never parsed.
   if (!line.includes('"user"') && !line.includes('CORTEX_') && !line.includes('compact_boundary')) return OTHER;
-  const entry = parseObject(line);
-  if (entry === null) return OTHER;
+  const parsed = parseLine(line);
+  if (parsed.kind !== 'object') return parsed.kind === 'not-json' ? MALFORMED : OTHER;
+  const entry = parsed.entry;
   if (entry.type === 'system' && entry.subtype === 'compact_boundary') return { kind: 'boundary' };
   if (entry.type === 'attachment' && isObject(entry.attachment)) {
     const content = entry.attachment.content;
@@ -112,8 +129,9 @@ export function parseClaudeCodeLine(line: string): TranscriptEvent {
  */
 export function parsePiLine(line: string): TranscriptEvent {
   if (!line.includes('"user"') && !line.includes('cortex-memory') && !line.includes('"compaction"')) return OTHER;
-  const entry = parseObject(line);
-  if (entry === null) return OTHER;
+  const parsed = parseLine(line);
+  if (parsed.kind !== 'object') return parsed.kind === 'not-json' ? MALFORMED : OTHER;
+  const entry = parsed.entry;
   if (entry.type === 'compaction') return { kind: 'boundary' };
   if (entry.type === 'custom_message' && entry.customType === 'cortex-memory') {
     return typeof entry.content === 'string' && hasCortexMarker(entry.content) ? { kind: 'injected', text: entry.content } : OTHER;
@@ -129,9 +147,6 @@ export const parseTranscriptLine = (harness: Harness, line: string): TranscriptE
 // ============================================================================
 // INJECTED BLOCKS
 // ============================================================================
-
-const ENCODER = new TextEncoder();
-const byteLength = (text: string): number => ENCODER.encode(text).length;
 
 /** The text from `start` through `end`, markers included, or null when either is missing. */
 function between(text: string, start: string, end: string): string | null {
@@ -156,7 +171,7 @@ export function blocksIn(text: string): InjectedBlocks {
     recall:
       recall === null
         ? null
-        : { lines: recall.split('\n').filter((l) => l.startsWith('- [')), bytes: byteLength(recall) },
+        : { lines: recall.split('\n').filter((l) => l.startsWith('- [')), bytes: Buffer.byteLength(recall, 'utf8') },
   };
 }
 
@@ -191,8 +206,10 @@ export type ObservedSession = Readonly<{
   /** Surfaces injected while the conversation held the very same text. */
   surfaceRepeats: number;
   surfaceBytes: number;
-  /** After which turn (0-based) each compaction came; -1 for one before the first prompt. */
-  compactedAfter: readonly number[];
+  /** Each compaction, as the number of prompts sent before it: 0 is one before the first prompt. */
+  compactions: readonly number[];
+  /** Lines that named a prompt or a cortex block but were not JSON: what they held is not counted. */
+  malformed: number;
 }>;
 
 type Fold = {
@@ -204,7 +221,8 @@ type Fold = {
   surfaceInjections: number;
   surfaceRepeats: number;
   surfaceBytes: number;
-  compactedAfter: number[];
+  compactions: number[];
+  malformed: number;
 };
 
 /** The summaries a surface shows, one per `- ` line. */
@@ -218,7 +236,7 @@ function foldInjection(fold: Fold, text: string): void {
   const { surface, recall } = blocksIn(text);
   if (surface !== null) {
     fold.surfaceInjections += 1;
-    fold.surfaceBytes += byteLength(surface);
+    fold.surfaceBytes += Buffer.byteLength(surface, 'utf8');
     if (fold.heldSurface === surface) fold.surfaceRepeats += 1;
     fold.heldSurface = surface;
     fold.heldSurfaceSummaries = surfaceSummaries(surface);
@@ -250,14 +268,16 @@ export function observeSession(id: string, harness: Harness, events: readonly Tr
     surfaceInjections: 0,
     surfaceRepeats: 0,
     surfaceBytes: 0,
-    compactedAfter: [],
+    compactions: [],
+    malformed: 0,
   };
   const prompts = events.filter((e): e is Extract<TranscriptEvent, { kind: 'prompt' }> => e.kind === 'prompt');
   for (const event of events) {
     if (event.kind === 'prompt') fold.turns.push({ prompt: event.text, recall: [], recallBytes: 0, repeat: 0 });
     else if (event.kind === 'injected') foldInjection(fold, event.text);
+    else if (event.kind === 'malformed') fold.malformed += 1;
     else if (event.kind === 'boundary') {
-      fold.compactedAfter.push(fold.turns.length - 1);
+      fold.compactions.push(fold.turns.length);
       fold.heldLines.clear();
       fold.heldSurface = null;
       fold.heldSurfaceSummaries = new Set();
@@ -272,7 +292,8 @@ export function observeSession(id: string, harness: Harness, events: readonly Tr
     surfaceInjections: fold.surfaceInjections,
     surfaceRepeats: fold.surfaceRepeats,
     surfaceBytes: fold.surfaceBytes,
-    compactedAfter: fold.compactedAfter,
+    compactions: fold.compactions,
+    malformed: fold.malformed,
   };
 }
 
@@ -285,8 +306,8 @@ export const injectedAnything = (s: ObservedSession): boolean => s.turns.length 
 
 /** Which observed sessions a report covers. */
 export type SessionSelection = Readonly<{
-  /** Only sessions started on or after this ISO date (YYYY-MM-DD). */
-  since: string | null;
+  /** Only sessions started on or after this date. */
+  since: IsoDate | null;
   /** Only the latest N sessions, after `since`. */
   last: number | null;
 }>;
@@ -322,9 +343,10 @@ export type ObservedSummary = Readonly<{
   bytesPerSession: number | null;
   /** Sessions where a surface was injected again while the conversation held the same text. */
   surfaceRepeatSessions: number;
+  /** Transcript lines that named a prompt or a cortex block but were not JSON. */
+  malformedLines: number;
 }>;
 
-const ratio = (part: number, whole: number): number | null => (whole === 0 ? null : part / whole);
 const sum = <T>(items: readonly T[], of: (t: T) => number): number => items.reduce((n, t) => n + of(t), 0);
 
 export function summarizeSessions(sessions: readonly ObservedSession[]): ObservedSummary {
@@ -343,6 +365,7 @@ export function summarizeSessions(sessions: readonly ObservedSession[]): Observe
     surfaceBytesPerSession: ratio(surfaceBytes, sessions.length),
     bytesPerSession: ratio(surfaceBytes + recallBytes, sessions.length),
     surfaceRepeatSessions: sessions.filter((s) => s.surfaceRepeats > 0).length,
+    malformedLines: sum(sessions, (s) => s.malformed),
   };
 }
 
@@ -353,6 +376,48 @@ export function weekOf(at: string | null): string | null {
   if (Number.isNaN(date.getTime())) return null;
   const monday = new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate() - ((date.getUTCDay() + 6) % 7)));
   return monday.toISOString().slice(0, 10);
+}
+
+// ============================================================================
+// REPLAY
+// ============================================================================
+
+/** One prompt as today's hook answers it: the prompt, and the block it injects ('' for none). */
+export type ReplayedPrompt = Readonly<{ prompt: string; block: string }>;
+
+/**
+ * A session's events as today's hook would produce them: `surface` at the
+ * start and after each compaction (where SessionStart injects it again), and
+ * each prompt's block after it. `compactions` count the prompts before each
+ * compaction, as an ObservedSession records them, so folding the replay
+ * compacts where the session did.
+ */
+export function replayedEvents(surface: string, prompts: readonly ReplayedPrompt[], compactions: readonly number[]): readonly TranscriptEvent[] {
+  const surfaceEvent: TranscriptEvent = { kind: 'injected', text: surface };
+  const compactionsAfter = (sent: number): readonly TranscriptEvent[] =>
+    compactions.filter((c) => c === sent).flatMap((): readonly TranscriptEvent[] => [{ kind: 'boundary' }, surfaceEvent]);
+  return [
+    surfaceEvent,
+    ...compactionsAfter(0),
+    ...prompts.flatMap((p, i): readonly TranscriptEvent[] => [
+      { kind: 'prompt', text: p.prompt, at: null, headless: false },
+      ...(p.block === '' ? [] : [{ kind: 'injected' as const, text: p.block }]),
+      ...compactionsAfter(i + 1),
+    ]),
+  ];
+}
+
+/**
+ * One line per reason replayed prompts fell back to keyword search: the
+ * replay then shows keyword recall, not what today's hook does when the
+ * embedder works. [] when none fell back.
+ */
+export function replayFallbackFlags(reasons: readonly string[]): readonly string[] {
+  const counts = new Map<string, number>();
+  for (const reason of reasons) counts.set(reason, (counts.get(reason) ?? 0) + 1);
+  return [...counts].map(
+    ([reason, n]) => `<- ${n} replayed prompt(s) fell back to keyword search (${reason || 'no reason given'}): the replay shows keyword recall for them`,
+  );
 }
 
 // ============================================================================
@@ -412,6 +477,10 @@ export function renderWorstRepeats(sessions: readonly ObservedSession[], limit =
         .join('\n');
 }
 
+/** The flag for transcript lines that could not be read; none when every line was. */
+const malformedFlag = (lines: number): readonly string[] =>
+  lines === 0 ? [] : [`<- ${lines} transcript line(s) that name a prompt or a cortex block are not JSON: what they held is missing from these numbers`];
+
 /**
  * The observed report: interactive and headless sessions side by side, the
  * interactive ones week by week, the worst repeats, and what the numbers
@@ -427,6 +496,7 @@ export function renderObserved(sessions: readonly ObservedSession[], scope: stri
     ...(interactive.some((s) => s.surfaceRepeats > 0)
       ? ['<- a surface was injected again while the conversation held the same text']
       : []),
+    ...malformedFlag(summarizeSessions(sessions).malformedLines),
   ];
   return [
     `what cortex injected: ${scope}`,

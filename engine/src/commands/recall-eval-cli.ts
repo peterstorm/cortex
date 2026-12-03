@@ -16,8 +16,9 @@ import { locate, mergeStrayProjectDbs } from '../project-session.js';
 import { splitArgs, type FlagShapes } from './cli-flags.js';
 import { defaultEvalDir } from './eval.js';
 import { endpointLlm, resolveEvalEndpoint, snapshotMemory } from './eval-adapters.js';
-import { renderVerdict } from '../core/metric-gate.js';
-import { benchVerdict, type BenchVerdict } from '../core/recall-bench.js';
+import { gateCommandResult } from './gate-result.js';
+import { LOCAL_EMBED_MODEL } from '../config.js';
+import { benchVerdict } from '../core/recall-bench.js';
 import { renderSweep } from '../core/recall-report.js';
 import { benchMemory, loadBench, readBaseline, renderBench, runBench, writeBaseline } from './recall-bench.js';
 import {
@@ -214,29 +215,14 @@ async function handleJudge(
     : { kind: 'failed', output, error: 'some cases could not be judged; run the same command again to retry them' };
 }
 
-/** How a benchmark verdict ends the command: held or written succeed, anything else fails with the report. */
-export function benchResult(verdict: BenchVerdict, report: string): CommandResult {
-  const output = [report, '', renderVerdict(verdict)].join('\n');
-  return match(verdict)
-    .returnType<CommandResult>()
-    .with({ kind: 'held' }, { kind: 'accepted' }, () => ({ kind: 'succeeded', output }))
-    .with({ kind: 'regressed' }, () => ({ kind: 'failed', output, error: 'the recall benchmark regressed' }))
-    .with({ kind: 'degraded' }, () => ({
-      kind: 'failed',
-      output,
-      error: 'the recall benchmark run is degraded: the baseline was neither checked nor written',
-    }))
-    .exhaustive();
-}
-
 async function handleBench(command: Extract<EvalRecallCommand, { kind: 'bench' }>): Promise<CommandResult> {
   const bench = loadBench();
   const memory = await benchMemory(bench);
   try {
     const scored = await runBench(bench, memory);
-    const verdict = benchVerdict(scored, command.writeBaseline ? { kind: 'write' } : { kind: 'check', baseline: readBaseline() });
+    const verdict = benchVerdict(scored, LOCAL_EMBED_MODEL, command.writeBaseline ? { kind: 'write' } : { kind: 'check', baseline: readBaseline() });
     if (verdict.kind === 'accepted') writeBaseline(verdict.baseline);
-    return benchResult(verdict, renderBench(scored));
+    return gateCommandResult(verdict, renderBench(scored), 'recall');
   } finally {
     memory.dbs.close();
   }

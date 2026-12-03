@@ -1,5 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 import * as fc from 'fast-check';
+import { parseIsoDate, type IsoDate } from './eval-set.js';
+import { present } from './recall-test-support.js';
 import {
   blocksIn,
   injectedAnything,
@@ -7,6 +9,8 @@ import {
   parseClaudeCodeLine,
   parsePiLine,
   renderObserved,
+  replayedEvents,
+  replayFallbackFlags,
   selectSessions,
   summarizeSessions,
   weekOf,
@@ -69,9 +73,15 @@ describe('parseClaudeCodeLine', () => {
     expect(parseClaudeCodeLine(ccCompact)).toEqual({ kind: 'boundary' });
   });
 
-  test('a line that is not a JSON object is other, never a throw (property)', () => {
-    fc.assert(fc.property(fc.string(), (line) => expect(['other', 'prompt', 'injected', 'boundary']).toContain(parseClaudeCodeLine(line).kind)));
-    expect(parseClaudeCodeLine('{"type":"user" CORTEX_')).toEqual({ kind: 'other' });
+  test('any line parses to an event, never a throw (property)', () => {
+    fc.assert(fc.property(fc.string(), (line) => expect(['other', 'prompt', 'injected', 'boundary', 'malformed']).toContain(parseClaudeCodeLine(line).kind)));
+  });
+
+  test('a line that names a prompt or a cortex block but is not JSON is malformed; JSON that is no object is other', () => {
+    expect(parseClaudeCodeLine('{"type":"user" CORTEX_')).toEqual({ kind: 'malformed' });
+    expect(parseClaudeCodeLine(ccHook(recall(['- [gotcha] x'])).slice(0, -10))).toEqual({ kind: 'malformed' });
+    expect(parseClaudeCodeLine('["user", "CORTEX_"]')).toEqual({ kind: 'other' });
+    expect(parseClaudeCodeLine('not json, and names nothing')).toEqual({ kind: 'other' });
   });
 });
 
@@ -83,6 +93,11 @@ describe('parsePiLine', () => {
   test("the extension's cortex-memory message is an injection; a compaction a boundary", () => {
     expect(parsePiLine(piMemory(surface(['a'])))).toEqual(injected(surface(['a'])));
     expect(parsePiLine(JSON.stringify({ type: 'compaction', summary: 'x' }))).toEqual({ kind: 'boundary' });
+  });
+
+  test('a cut-short line naming a prompt or the memory message is malformed', () => {
+    expect(parsePiLine(piPrompt('switch').slice(0, -5))).toEqual({ kind: 'malformed' });
+    expect(parsePiLine(piMemory(recall(['- [x] y'])).slice(0, -5))).toEqual({ kind: 'malformed' });
   });
 
   test('assistant messages and other custom messages are other', () => {
@@ -153,7 +168,40 @@ describe('observeSession', () => {
       injected(recall(['- [gotcha] x'])),
     ]);
     expect(s.turns.map((t) => t.repeat)).toEqual([0, 0]);
-    expect([s.surfaceRepeats, s.compactedAfter]).toEqual([0, [0]]);
+    expect([s.surfaceRepeats, s.compactions]).toEqual([0, [1]]);
+  });
+
+  test('a compaction also forgets the surface: a recall line its summary matched is no repeat after it', () => {
+    const s = observeSession('s', 'claude-code', [injected(surface(['x'])), { kind: 'boundary' }, prompt('one'), injected(recall(['- [gotcha] x']))]);
+    expect(s.turns[0].repeat).toBe(0);
+    expect(s.compactions).toEqual([0]);
+  });
+
+  test("a surface line that only contains a recall line's summary does not hold it", () => {
+    const s = observeSession('s', 'pi', [injected(surface(['the pilot starts in May, not June'])), prompt('when?'), injected(recall(['- [decision] the pilot starts in May']))]);
+    expect(s.turns[0].repeat).toBe(0);
+  });
+
+  test('one injection holding a surface and a recall block: a recall line its own surface shows is a repeat', () => {
+    const s = observeSession('s', 'pi', [prompt('one'), injected(`${surface(['x'])}\n\n${recall(['- [gotcha] x', '- [gotcha] y'])}`)]);
+    expect(s.turns[0]).toMatchObject({ recall: ['- [gotcha] x', '- [gotcha] y'], repeat: 1 });
+    expect(s.surfaceInjections).toBe(1);
+  });
+
+  test('two blocks on one prompt add up: their lines, bytes and repeats', () => {
+    const [first, second] = [recall(['- [gotcha] a']), recall(['- [gotcha] a', '- [pattern] b'])];
+    const s = observeSession('s', 'claude-code', [prompt('one'), injected(first), injected(second)]);
+    expect(s.turns[0]).toEqual({
+      prompt: 'one',
+      recall: ['- [gotcha] a', '- [gotcha] a', '- [pattern] b'],
+      recallBytes: blocksIn(first).recall!.bytes + blocksIn(second).recall!.bytes,
+      repeat: 1,
+    });
+  });
+
+  test('malformed lines are counted; they make no turn', () => {
+    const s = observeSession('s', 'claude-code', [prompt('one'), { kind: 'malformed' }, { kind: 'malformed' }, injected(recall(['- [x] y']))]);
+    expect([s.turns.length, s.malformed]).toEqual([1, 2]);
   });
 
   test('a recall block before any prompt belongs to no turn', () => {
@@ -223,15 +271,18 @@ const session = (id: string, startedAt: string | null, overrides: Partial<Observ
   surfaceInjections: 1,
   surfaceRepeats: 0,
   surfaceBytes: 1000,
-  compactedAfter: [],
+  compactions: [],
+  malformed: 0,
   ...overrides,
 });
+
+const isoDate = (raw: string): IsoDate => present(parseIsoDate(raw), 'date');
 
 describe('selectSessions', () => {
   const sessions = [session('b', '2026-11-02T00:00:00Z'), session('a', '2026-10-01T00:00:00Z'), session('n', null), session('c', '2026-12-01T09:00:00Z')];
 
   test('orders oldest first, drops sessions before --since and undated ones with it', () => {
-    expect(selectSessions(sessions, { since: '2026-11-01', last: null }).map((s) => s.id)).toEqual(['b', 'c']);
+    expect(selectSessions(sessions, { since: isoDate('2026-11-01'), last: null }).map((s) => s.id)).toEqual(['b', 'c']);
   });
 
   test('--last keeps the latest N', () => {
@@ -240,7 +291,7 @@ describe('selectSessions', () => {
 
   test('selecting is idempotent (property)', () => {
     fc.assert(
-      fc.property(fc.option(fc.constantFrom('2026-10-01', '2026-11-15'), { nil: null }), fc.option(fc.integer({ min: 1, max: 5 }), { nil: null }), (since, last) => {
+      fc.property(fc.option(fc.constantFrom('2026-10-01', '2026-11-15').map(isoDate), { nil: null }), fc.option(fc.integer({ min: 1, max: 5 }), { nil: null }), (since, last) => {
         const once = selectSessions(sessions, { since, last });
         expect(selectSessions(once, { since, last })).toEqual(once);
       }),
@@ -250,7 +301,7 @@ describe('selectSessions', () => {
 
 describe('summarizeSessions', () => {
   test('rates are over prompts and injected lines; bytes over prompts and sessions', () => {
-    const s = summarizeSessions([session('a', null), session('b', null, { surfaceRepeats: 2 })]);
+    const s = summarizeSessions([session('a', null), session('b', null, { surfaceRepeats: 2, malformed: 3 })]);
     expect(s).toEqual({
       sessions: 2,
       prompts: 4,
@@ -261,6 +312,7 @@ describe('summarizeSessions', () => {
       surfaceBytesPerSession: 1000,
       bytesPerSession: 1200,
       surfaceRepeatSessions: 1,
+      malformedLines: 3,
     });
   });
 
@@ -287,5 +339,66 @@ describe('renderObserved', () => {
     expect(text).toContain('<- a surface was injected again while the conversation held the same text');
     expect(text).toContain('2026-11-30');
     expect(text).toContain('a#1 (1/2 repeated): p');
+    expect(text).not.toContain('not JSON');
+  });
+
+  test('says how many transcript lines could not be read', () => {
+    const text = renderObserved([session('a', null, { malformed: 2 })], 'the project');
+    expect(text).toContain('<- 2 transcript line(s) that name a prompt or a cortex block are not JSON');
+  });
+});
+
+// ============================================================================
+// REPLAY
+// ============================================================================
+
+describe('replayedEvents', () => {
+  const SURFACE = surface(['s']);
+  const BLOCK = recall(['- [gotcha] a']);
+
+  test('the surface first, then each prompt with its block; a prompt with no block gets none', () => {
+    expect(replayedEvents(SURFACE, [{ prompt: 'one', block: BLOCK }, { prompt: 'two', block: '' }], [])).toEqual([
+      injected(SURFACE),
+      { kind: 'prompt', text: 'one', at: null, headless: false },
+      injected(BLOCK),
+      { kind: 'prompt', text: 'two', at: null, headless: false },
+    ]);
+  });
+
+  test('a compaction comes after the prompts before it, and the surface is injected again after it', () => {
+    expect(replayedEvents(SURFACE, [{ prompt: 'one', block: BLOCK }], [0, 1])).toEqual([
+      injected(SURFACE),
+      { kind: 'boundary' },
+      injected(SURFACE),
+      { kind: 'prompt', text: 'one', at: null, headless: false },
+      injected(BLOCK),
+      { kind: 'boundary' },
+      injected(SURFACE),
+    ]);
+  });
+
+  test('folded, a replay keeps the prompts and compacts where the session did; its surface is never a repeat (property)', () => {
+    const promptsArb = fc.array(fc.record({ prompt: fc.constantFrom('p', 'q'), block: fc.constantFrom('', BLOCK) }), { maxLength: 6 });
+    fc.assert(
+      fc.property(
+        promptsArb.chain((prompts) => fc.tuple(fc.constant(prompts), fc.array(fc.nat({ max: prompts.length }), { maxLength: 3 }).map((c) => [...c].sort((a, b) => a - b)))),
+        ([prompts, compactions]) => {
+          const folded = observeSession('s', 'claude-code', replayedEvents(SURFACE, prompts, compactions));
+          expect(folded.turns.map((t) => t.prompt)).toEqual(prompts.map((p) => p.prompt));
+          expect(folded.compactions).toEqual(compactions);
+          expect([folded.surfaceInjections, folded.surfaceRepeats]).toEqual([1 + compactions.length, 0]);
+        },
+      ),
+    );
+  });
+});
+
+describe('replayFallbackFlags', () => {
+  test('one line per reason, counting its prompts; none when nothing fell back', () => {
+    expect(replayFallbackFlags([])).toEqual([]);
+    expect(replayFallbackFlags(['embedder down', '', 'embedder down'])).toEqual([
+      '<- 2 replayed prompt(s) fell back to keyword search (embedder down): the replay shows keyword recall for them',
+      '<- 1 replayed prompt(s) fell back to keyword search (no reason given): the replay shows keyword recall for them',
+    ]);
   });
 });

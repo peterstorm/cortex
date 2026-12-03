@@ -583,7 +583,7 @@ bun engine/src/cli.ts eval-recall sweep base --cwd=<project>        # each thres
 - A case whose prompt was edited after a run is left out of that run's scores and named.
 - `sweep` re-selects every case's injected block under each threshold (`floor`, `band`, `keywordFloor`, `semanticLimit`), one axis at a time around today's values, from one gathering per case. It sweeps `practice` unless told otherwise. A case edited since the run, or missing from it, is left out and named; a case whose gathering fell back to keyword search is named too, because no threshold moves it. At today's values a sweep scores exactly what the run recorded. Confirm a winner on `held_out` with a real run before changing a constant.
 
-**The benchmark: a CI gate on synthetic memory.** `engine/eval/recall-bench/` holds a committed corpus: 120 memories of a fictional project, among them restatements, values that changed, superseded memories and distractors full of generic words. It also holds 48 prompts across every kind (16 held out) and a *complete* answer key: any memory a case's labels don't name is irrelevant to it, so nothing is unjudged. `recall-bench.e2e.test.ts` embeds it with the real model, retrieves through today's code, and fails if any metric moves the wrong way by more than 0.02 from `baseline.json`, or if the run produces a metric the baseline has no value for. A degraded run (a case recalled through keyword-fallback, left out, or a label gone) measured something other than the corpus: `eval-recall bench` then neither checks nor writes the baseline, and fails. After a deliberate change, accept the new numbers with `bun engine/src/cli.ts eval-recall bench --write-baseline` and commit the baseline with the change. `eval-recall bench` prints the full report.
+**The benchmark: a CI gate on synthetic memory.** `engine/eval/recall-bench/` holds a committed corpus: 120 memories of a fictional project, among them restatements, values that changed, superseded memories and distractors full of generic words. It also holds 48 prompts across every kind (16 held out) and a *complete* answer key: any memory a case's labels don't name is irrelevant to it, so nothing is unjudged. `recall-bench.e2e.test.ts` embeds it with the real model, retrieves through today's code, and fails if any metric moves the wrong way by more than 0.02 from `baseline.json`, or if the run produces a metric the baseline has no value for. `baseline.json` records the embedding model its means were measured with; a check against a baseline another model measured is refused, because the means do not compare. A degraded run (a case recalled through keyword-fallback, left out, or a label gone) measured something other than the corpus: `eval-recall bench` then neither checks nor writes the baseline, and fails. After a deliberate change, accept the new numbers with `bun engine/src/cli.ts eval-recall bench --write-baseline` and commit the baseline with the change. `eval-recall bench` prints the full report.
 
 What the benchmark says today. The all-case numbers are `baseline.json`; the per-kind ones are the by-kind table of `eval-recall bench`, which that file does not hold:
 - **Exact prompts:** the answer is in context for every one (`context.answer_hit` 1.0 for the kind) and `/recall` ranks it first (MRR 1.0 for the kind).
@@ -608,7 +608,7 @@ It has two parts:
   - `shift`: a new topic.
   - `chatter`: no topic.
 - **Retrieval:** every turn goes through the hook's own code (`gatherPromptRecall`, `selectPromptRecall`, `formatPromptRecall`) with the real embedder.
-- **The gate:** `turn-bench.e2e.test.ts` fails when a metric moves the wrong way by more than its own tolerance. Shares have 0.02. Counts have 0.05 per turn. Block bytes have 25 per turn and 100 per conversation. A turn that fell back to keyword search, or a label that is gone, makes the run degraded: it is neither checked nor written. Accept a deliberate change with `bun engine/src/cli.ts eval-turns bench --write-baseline` and commit `baseline.json` with it.
+- **The gate:** `turn-bench.e2e.test.ts` fails when a metric moves the wrong way by more than its own tolerance. Shares have 0.02. Counts have 0.05 per turn. Block bytes have 25 per turn and 100 per conversation. A turn that fell back to keyword search, or a label that is gone, makes the run degraded: it is neither checked nor written. So does a `baseline.json` measured with another embedding model than the run. Accept a deliberate change with `bun engine/src/cli.ts eval-turns bench --write-baseline` and commit `baseline.json` with it.
 
 | Metric | Reads |
 |---|---|
@@ -627,9 +627,10 @@ It has two parts:
   - the share of prompts given a recall block, and memories per block;
   - the share of injected memories the conversation already held (an earlier block's, or a line of the surface it held), with a compaction resetting what is held;
   - bytes per prompt and per session;
-  - sessions given the same surface twice, the failure PR #43 fixed.
+  - sessions given the same surface twice, the failure PR #43 fixed;
+  - transcript lines that name a prompt or a cortex block but are not JSON (a write cut short). What they held is missing from the numbers, so the report counts them.
 - **How it groups:** interactive and headless sessions are kept apart. Interactive sessions get a by-week table, so the effect of a change that shipped shows up in it.
-- **Replay:** `--replay` runs the same interactive prompts through today's hook, over a snapshot of today's memory, and folds the result the same way. Recorded and replayed differ in code *and* memory, so read the replay as "what today's hook does with these prompts", not as a measured change.
+- **Replay:** `--replay` runs the same interactive prompts through today's hook, over a snapshot of today's memory, and folds the result the same way. Recorded and replayed differ in code *and* memory, so read the replay as "what today's hook does with these prompts", not as a measured change. A replayed prompt that fell back to keyword search is flagged: for it, the replay shows keyword recall.
 
 ```bash
 bun engine/src/cli.ts eval-turns bench [--write-baseline]
@@ -638,8 +639,8 @@ bun engine/src/cli.ts eval-turns observe [--cwd=<project> | --all] [--since=YYYY
 
 What it says today: the benchmark's numbers are in `engine/eval/turn-bench/baseline.json`, and its by-kind table is printed by `eval-turns bench`. Findings that motivated it (2026-12-03):
 - **Real conversations got memories they already held.** `observe --all` over every transcript on the author's machine: 2,845 interactive sessions, 69% of prompts given a block, and 18% of the injected memories already in context. In some weeks it was 30–55%, and the record shows prompts given over 5 memories (more than one block per prompt). Most of that predates PRs #39–#43: `--replay` of 60 recent sessions of one project gives a block to 22% of prompts instead of 67%, repeats 1% instead of 39%, and injects 122 bytes per prompt instead of 2.4 KB. The hook still has no memory of what it injected earlier in the conversation, so `turn.repeat` guards it.
-- **Headless sessions get memory.** 5,177 headless sessions were given a surface or a recall block. Cortex runs its own LLM calls through `claude -p` with `CORTEX_EXTRACTING=1`, and only the `SessionEnd` hook checks that variable.
-- **On the benchmark, few answers come fresh from the block.** The block brings an answer the conversation lacked on about a third of the turns that needed one (`turn.fresh_hit`), and the surface's memories bear on about 6% of what a conversation asks (`surface.used`).
+- **Headless sessions get memory.** 5,177 headless sessions were given a surface or a recall block. Cortex runs its own LLM calls through `claude -p` with `CORTEX_EXTRACTING=1`, and when these transcripts were written only the `SessionEnd` hook checked that variable (PR #46 makes every hook check it).
+- **On the benchmark, few answers come fresh from the block.** The block brings an answer the conversation lacked on about 38% (three in eight) of the turns that needed one (`turn.fresh_hit`), and the surface's memories bear on about 6% of what a conversation asks (`surface.used`).
 
 ## Configuration
 

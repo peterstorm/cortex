@@ -10,7 +10,6 @@ import { SPLITS, type CaseId, type Split } from './eval-set.js';
 import { RECALL_CASE_KINDS, type CaseLabels, type RecallCase } from './recall-eval.js';
 import type { CaseResult, NumericSetting, RecallRunManifest, RetrievalSettings, RunDifference } from './recall-eval-run.js';
 import {
-  improvement,
   METRICS,
   pairedChange,
   scoreCase,
@@ -20,7 +19,7 @@ import {
   type MetricId,
   type Summary,
 } from './recall-metrics.js';
-import { FLOAT_EPSILON } from './metric-gate.js';
+import { FLOAT_EPSILON, gainOf } from './metric-gate.js';
 import { fmt, meanCell, table } from './report-table.js';
 
 // ============================================================================
@@ -230,7 +229,7 @@ function renderChangeTable(before: readonly CaseMetrics[], after: readonly CaseM
     METRICS.map((metric) => {
       const change = pairedChange(metric, before, after);
       const ciExcludesZero = change.low !== null && change.high !== null && (change.low > 0 || change.high < 0);
-      const improved = change.delta !== null && improvement(metric, change.delta) > 0;
+      const improved = change.delta !== null && gainOf(metric.better, change.delta) > 0;
       const marker = ciExcludesZero ? (improved ? ' better' : ' WORSE') : '';
       return [
         `${metric.id} ${arrow(metric)}`,

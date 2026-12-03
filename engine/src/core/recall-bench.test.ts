@@ -11,8 +11,9 @@ import {
   type Bench,
   type BenchMemory,
   type Baseline,
+  type BaselineFile,
 } from './recall-bench.js';
-import { baselineToText, renderVerdict } from './metric-gate.js';
+import { baselineToText, renderVerdict, tolerance } from './metric-gate.js';
 import { parseHumanLabelRow, type HumanLabel } from './recall-eval.js';
 import { METRICS, summarize, type MetricId } from './recall-metrics.js';
 import type { ReportNotes, ScoredRun } from './recall-report.js';
@@ -165,9 +166,9 @@ describe('baselineOf and parseBaseline', () => {
 
   test('parseBaseline reads back what baselineToText wrote (property)', () => {
     fc.assert(
-      fc.property(caseMetricsListArb, fc.string(), (metrics, model) => {
-        const baseline = baselineOf(metrics);
-        const text = baselineToText(baseline, model);
+      fc.property(caseMetricsListArb, fc.string({ minLength: 1 }).filter((m) => m.trim() !== ''), (metrics, model) => {
+        const baseline: BaselineFile = { model, metrics: baselineOf(metrics) };
+        const text = baselineToText(baseline);
         expect(text.endsWith('}\n')).toBe(true);
         expect(parseBaseline(text)).toEqual({ kind: 'ok', value: baseline });
       }),
@@ -179,10 +180,11 @@ describe('baselineOf and parseBaseline', () => {
   });
 
   test.each([
-    ['metrics that are a list', JSON.stringify({ metrics: [] }), 'metrics must be an object'],
+    ['metrics that are a list', JSON.stringify({ embedding_model: 'm', metrics: [] }), 'metrics must be an object'],
     ['no metrics', JSON.stringify({ embedding_model: 'm' }), 'metrics must be an object'],
-    ['an unknown metric', JSON.stringify({ metrics: { 'ranked.recall@7': 0.5 } }), 'metrics.ranked.recall@7 is not a known metric with a number'],
-    ['a mean that is a string', JSON.stringify({ metrics: { 'ranked.mrr': '0.5' } }), 'metrics.ranked.mrr is not a known metric with a number'],
+    ['no embedding model', JSON.stringify({ metrics: {} }), 'embedding_model must name the model the baseline was measured with'],
+    ['an unknown metric', JSON.stringify({ embedding_model: 'm', metrics: { 'ranked.recall@7': 0.5 } }), 'metrics.ranked.recall@7 is not a known metric with a number'],
+    ['a mean that is a string', JSON.stringify({ embedding_model: 'm', metrics: { 'ranked.mrr': '0.5' } }), 'metrics.ranked.mrr is not a known metric with a number'],
     ['a list for a file', '[]', 'expected a JSON object'],
   ])('refuses %s', (_, text, message) => {
     expect(parseBaseline(text)).toEqual({ kind: 'err', errors: [{ line: 1, message }] });
@@ -241,7 +243,7 @@ describe('regressions', () => {
   });
 
   test('a zero tolerance reports any move the wrong way', () => {
-    expect(regressions(one('inject.count', 2), one('inject.count', 2.0001), 0)).toEqual(['inject.count: 2 -> 2.0001 (lower is better)']);
+    expect(regressions(one('inject.count', 2), one('inject.count', 2.0001), tolerance(0))).toEqual(['inject.count: 2 -> 2.0001 (lower is better)']);
   });
 
   // 0.5 - 0.48 is 0.020000000000000018 in floating point; 0.3 - 0.28 is under 0.02.
@@ -262,6 +264,8 @@ describe('regressions', () => {
 describe('benchVerdict', () => {
   const NO_NOTES: ReportNotes = { fallback: [], edited: [], missing: [], goneLabels: 0 };
   const run = (metrics: ScoredRun['metrics'], notes: Partial<ReportNotes> = {}): ScoredRun => ({ metrics, notes: { ...NO_NOTES, ...notes } });
+  const MODEL = 'potion';
+  const file = (metrics: Baseline, model: string = MODEL): BaselineFile => ({ model, metrics });
   const degradingNotesArb = fc.oneof(
     fc.constant<Partial<ReportNotes>>({ fallback: [{ id: caseId('c1'), reason: 'embedder down' }] }),
     fc.constant<Partial<ReportNotes>>({ edited: [caseId('c1')] }),
@@ -272,7 +276,7 @@ describe('benchVerdict', () => {
   test('a clean run checked against its own baseline holds (property)', () => {
     fc.assert(
       fc.property(caseMetricsListArb, (metrics) =>
-        expect(benchVerdict(run(metrics), { kind: 'check', baseline: baselineOf(metrics) })).toEqual({ kind: 'held' }),
+        expect(benchVerdict(run(metrics), MODEL, { kind: 'check', baseline: file(baselineOf(metrics)) })).toEqual({ kind: 'held' }),
       ),
     );
   });
@@ -280,7 +284,7 @@ describe('benchVerdict', () => {
   test('a clean run asked to write is accepted as exactly its baseline (property)', () => {
     fc.assert(
       fc.property(caseMetricsListArb, (metrics) =>
-        expect(benchVerdict(run(metrics), { kind: 'write' })).toEqual({ kind: 'accepted', baseline: baselineOf(metrics) }),
+        expect(benchVerdict(run(metrics), MODEL, { kind: 'write' })).toEqual({ kind: 'accepted', baseline: file(baselineOf(metrics)) }),
       ),
     );
   });
@@ -291,8 +295,20 @@ describe('benchVerdict', () => {
         const current = baselineOf(metrics);
         fc.pre(current.has('ranked.mrr'));
         const baseline = new Map(current).set('ranked.mrr', (current.get('ranked.mrr') ?? 0) + 0.5);
-        const verdict = benchVerdict(run(metrics), { kind: 'check', baseline });
+        const verdict = benchVerdict(run(metrics), MODEL, { kind: 'check', baseline: file(baseline) });
         expect(verdict).toEqual({ kind: 'regressed', lines: regressions(baseline, current) });
+      }),
+    );
+  });
+
+  test("a clean run checked against another model's baseline is refused, naming both models (property)", () => {
+    fc.assert(
+      fc.property(caseMetricsListArb, (metrics) => {
+        const verdict = benchVerdict(run(metrics), MODEL, { kind: 'check', baseline: file(baselineOf(metrics), 'older-model') });
+        expect(verdict).toEqual({
+          kind: 'degraded',
+          reasons: [`<- the baseline was measured with older-model and this run with ${MODEL}: means from two models do not compare`],
+        });
       }),
     );
   });
@@ -300,8 +316,8 @@ describe('benchVerdict', () => {
   test('a run with any scoring note is refused in both modes: it measured something else (property)', () => {
     fc.assert(
       fc.property(caseMetricsListArb, degradingNotesArb, fc.boolean(), (metrics, notes, write) => {
-        const request = write ? ({ kind: 'write' } as const) : ({ kind: 'check', baseline: baselineOf(metrics) } as const);
-        const verdict = benchVerdict(run(metrics, notes), request);
+        const request = write ? ({ kind: 'write' } as const) : ({ kind: 'check', baseline: file(baselineOf(metrics)) } as const);
+        const verdict = benchVerdict(run(metrics, notes), MODEL, request);
         expect(verdict.kind).toBe('degraded');
         if (verdict.kind === 'degraded') expect(verdict.reasons.length).toBeGreaterThan(0);
       }),
@@ -310,7 +326,7 @@ describe('benchVerdict', () => {
 
   test("renders each verdict as the report's last lines", () => {
     expect(renderVerdict({ kind: 'held' })).toBe('baseline: held');
-    expect(renderVerdict({ kind: 'accepted', baseline: new Map() })).toBe('baseline: written');
+    expect(renderVerdict({ kind: 'accepted', baseline: file(new Map()) })).toBe('baseline: written');
     expect(renderVerdict({ kind: 'regressed', lines: ['a', 'b'] })).toBe('baseline: REGRESSED\n  a\n  b');
     expect(renderVerdict({ kind: 'degraded', reasons: ['<- x'] })).toBe('baseline: NOT CHECKED, the run is degraded\n  <- x');
   });

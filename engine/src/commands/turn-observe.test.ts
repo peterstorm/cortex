@@ -81,6 +81,15 @@ describe('readSessions', () => {
     ]);
   });
 
+  test('a line cut short is counted as malformed, and the rest of the transcript still read', () => {
+    const dir = path.join(home, 'p');
+    mkdirSync(dir);
+    writeFileSync(path.join(dir, 'cut.jsonl'), [ccPrompt('first'), ccHook(recall(['- [gotcha] a'])).slice(0, -12), ccPrompt('second'), ccHook(recall(['- [gotcha] b']))].join('\n'));
+    const [session] = readSessions([{ harness: 'claude-code', dir }], () => {});
+    expect(session.malformed).toBe(1);
+    expect(session.turns.map((t) => t.recall)).toEqual([[], ['- [gotcha] b']]);
+  });
+
   test('a transcript that cannot be read is named and skipped', () => {
     const dir = path.join(home, 'p');
     mkdirSync(dir);

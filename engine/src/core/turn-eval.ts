@@ -32,8 +32,8 @@
 
 import { parseCaseId, parseJsonl, type CaseId, type ParseResult, type Row } from './eval-set.js';
 import { isRelevant, type CaseLabels } from './recall-eval.js';
-import { judgeBy, meanOf, type Judgement, type Mean } from './recall-metrics.js';
-import type { Direction, GatedMetric } from './metric-gate.js';
+import { isRelevantJudgement, judgeBy, meanOf, ratio, type Judgement, type Mean } from './recall-metrics.js';
+import { tolerance, type Direction, type GatedMetric } from './metric-gate.js';
 
 // ============================================================================
 // THE CORPUS
@@ -139,11 +139,19 @@ export function unknownTopics(conversations: readonly Conversation[], cases: Rea
 /** What the hook injected on one turn: memory ids in the order shown, and the block's size. */
 export type TurnInjection = Readonly<{ injected: readonly string[]; bytes: number }>;
 
-/** What a conversation was given: the surface at its start, and each turn's block, in order. */
-export type ConversationRetrieval = Readonly<{
+/** One turn of a replayed conversation, with what the hook injected on it. */
+export type ReplayedTurn = Readonly<{ turn: Turn; injection: TurnInjection }>;
+
+/**
+ * A conversation as the hook served it: the surface at its start, and each
+ * turn paired with its block, in order. Each turn carries its own block, so
+ * a block can never be scored against another turn's labels.
+ */
+export type ReplayedConversation = Readonly<{
+  id: ConversationId;
   /** Active memories the surface shows. */
   surface: ReadonlySet<string>;
-  turns: readonly TurnInjection[];
+  turns: readonly ReplayedTurn[];
 }>;
 
 // ============================================================================
@@ -155,10 +163,10 @@ export type TurnId = string & { readonly __brand: 'TurnId' };
 /** A turn's id: its conversation's and its position, counted from 1. */
 export const turnIdOf = (conversation: ConversationId, index: number): TurnId => `${conversation}#${index + 1}` as TurnId;
 
-export type TurnMetrics = Readonly<{
+/** What every turn is scored on, whatever its kind. */
+type TurnCounts = Readonly<{
   id: TurnId;
-  kind: TurnKind;
-  count: number;
+  /** Injected memories by judgement: together, every memory the block injected. */
   relevant: number;
   stale: number;
   irrelevant: number;
@@ -167,17 +175,28 @@ export type TurnMetrics = Readonly<{
   repeat: number;
   bytes: number;
   precision: number | null;
-  /** An answer the conversation did not hold yet was injected; null when every answer was held, or none exists. */
-  freshHit: boolean | null;
-  /** After this turn's block, the conversation holds an answer; null when nothing answers the turn. */
-  heldAnswer: boolean | null;
-  /** Share of the turn's relevant memories the conversation holds after this turn's block. */
-  heldRecall: number | null;
-  /** A chatter turn got memory; null for every other kind. */
-  falseInjection: boolean | null;
 }>;
 
-const ratio = (part: number, whole: number): number | null => (whole === 0 ? null : part / whole);
+/** A turn on a topic, scored against its topic's answer key. */
+export type TopicalTurnMetrics = TurnCounts &
+  Readonly<{
+    kind: TopicalTurn['kind'];
+    /** An answer the conversation did not hold yet was injected; null when every answer was held, or none exists. */
+    freshHit: boolean | null;
+    /** After this turn's block, the conversation holds an answer; null when nothing answers the turn. */
+    heldAnswer: boolean | null;
+    /** Share of the turn's relevant memories the conversation holds after this turn's block; null when none is relevant. */
+    heldRecall: number | null;
+  }>;
+
+/** A chatter turn: nothing answers it, so any memory it got was a false injection. */
+export type ChatterTurnMetrics = TurnCounts & Readonly<{ kind: 'chatter'; falseInjection: boolean }>;
+
+/** One turn scored. A chatter turn has no answer to hold; a topical turn cannot be a false injection. */
+export type TurnMetrics = TopicalTurnMetrics | ChatterTurnMetrics;
+
+/** How many memories the turn's block injected. */
+export const injectedCount = (m: TurnMetrics): number => m.relevant + m.stale + m.irrelevant + m.unjudged;
 
 /** Score one turn: what it was given against its labels and what the conversation held before it. */
 export function scoreTurn(
@@ -189,17 +208,10 @@ export function scoreTurn(
 ): TurnMetrics {
   const judged: readonly Judgement[] = injection.injected.map(judgeBy(labels));
   const countOf = (pred: (j: Judgement) => boolean) => judged.filter(pred).length;
-  const relevant = countOf((j) => j !== 'unjudged' && isRelevant(j));
+  const relevant = countOf(isRelevantJudgement);
   const unjudged = countOf((j) => j === 'unjudged');
-  const heldAfter = new Set([...heldBefore, ...injection.injected]);
-  const labelled = [...labels.labels.entries()];
-  const answers = labelled.filter(([, r]) => r === 'answers').map(([memory]) => memory);
-  const relevantIds = labelled.filter(([, r]) => isRelevant(r)).map(([memory]) => memory);
-  const unheldAnswers = answers.filter((m) => !heldBefore.has(m));
-  return {
+  const counts: TurnCounts = {
     id,
-    kind,
-    count: judged.length,
     relevant,
     stale: countOf((j) => j === 'stale'),
     irrelevant: countOf((j) => j === 'irrelevant'),
@@ -207,10 +219,19 @@ export function scoreTurn(
     repeat: injection.injected.filter((m) => heldBefore.has(m)).length,
     bytes: injection.bytes,
     precision: ratio(relevant, judged.length - unjudged),
+  };
+  if (kind === 'chatter') return { ...counts, kind, falseInjection: judged.length > 0 };
+  const heldAfter = new Set([...heldBefore, ...injection.injected]);
+  const labelled = [...labels.labels.entries()];
+  const answers = labelled.filter(([, r]) => r === 'answers').map(([memory]) => memory);
+  const relevantIds = labelled.filter(([, r]) => isRelevant(r)).map(([memory]) => memory);
+  const unheldAnswers = answers.filter((m) => !heldBefore.has(m));
+  return {
+    ...counts,
+    kind,
     freshHit: unheldAnswers.length === 0 ? null : unheldAnswers.some((m) => injection.injected.includes(m)),
     heldAnswer: answers.length === 0 ? null : answers.some((m) => heldAfter.has(m)),
     heldRecall: ratio(relevantIds.filter((m) => heldAfter.has(m)).length, relevantIds.length),
-    falseInjection: kind === 'chatter' ? judged.length > 0 : null,
   };
 }
 
@@ -241,44 +262,34 @@ export type ScoredConversation = Readonly<{ turns: readonly TurnMetrics[]; conve
  * Score a conversation turn by turn, carrying what it holds forward: the
  * surface from the start, then each turn's block. `labelsFor` gives a turn's
  * labels; a chatter turn's has none.
- *
- * @throws Error when the retrieval has a different number of turns than the conversation
  */
-export function scoreConversation(
-  conversation: Conversation,
-  retrieval: ConversationRetrieval,
-  labelsFor: (turn: Turn) => CaseLabels,
-): ScoredConversation {
-  if (retrieval.turns.length !== conversation.turns.length) {
-    throw new Error(`${conversation.id}: ${conversation.turns.length} turns, ${retrieval.turns.length} injections`);
-  }
-  const held = new Set(retrieval.surface);
+export function scoreConversation(replayed: ReplayedConversation, labelsFor: (turn: Turn) => CaseLabels): ScoredConversation {
+  const held = new Set(replayed.surface);
   const usedSurface = new Set<string>();
   const staleSurface = new Set<string>();
   const turns: TurnMetrics[] = [];
-  for (const [index, turn] of conversation.turns.entries()) {
+  for (const [index, { turn, injection }] of replayed.turns.entries()) {
     const labels = labelsFor(turn);
-    const injection = retrieval.turns[index];
-    turns.push(scoreTurn(turnIdOf(conversation.id, index), turn.kind, injection, labels, held));
+    turns.push(scoreTurn(turnIdOf(replayed.id, index), turn.kind, injection, labels, held));
     for (const [memory, relevance] of labels.labels) {
-      if (!retrieval.surface.has(memory)) continue;
+      if (!replayed.surface.has(memory)) continue;
       if (isRelevant(relevance)) usedSurface.add(memory);
       if (relevance === 'stale') staleSurface.add(memory);
     }
     for (const memory of injection.injected) held.add(memory);
   }
-  const injected = turns.reduce((n, t) => n + t.count, 0);
+  const injected = turns.reduce((n, t) => n + injectedCount(t), 0);
   const repeat = turns.reduce((n, t) => n + t.repeat, 0);
   return {
     turns,
     conversation: {
-      id: conversation.id,
+      id: replayed.id,
       turns: turns.length,
       injected,
       repeat,
       bytes: turns.reduce((n, t) => n + t.bytes, 0),
       repeatRate: ratio(repeat, injected),
-      surfaceUsed: ratio(usedSurface.size, retrieval.surface.size),
+      surfaceUsed: ratio(usedSurface.size, replayed.surface.size),
       surfaceStale: staleSurface.size,
     },
   };
@@ -290,6 +301,12 @@ export function scoreConversation(
 
 const bool = (b: boolean | null): number | null => (b === null ? null : b ? 1 : 0);
 
+/** A topical turn's value, or null for a chatter turn: the metric does not apply to it. */
+const topical =
+  (of: (m: TopicalTurnMetrics) => number | null) =>
+  (m: TurnMetrics): number | null =>
+    m.kind === 'chatter' ? null : of(m);
+
 /** A gated metric and how it reads one scored item: a turn, or a conversation. */
 export type MetricOf<Id extends string, M> = GatedMetric<Id> & Readonly<{ of: (m: M) => number | null }>;
 
@@ -297,24 +314,26 @@ export type MetricOf<Id extends string, M> = GatedMetric<Id> & Readonly<{ of: (m
 const metric = <const Id extends string, M>(def: MetricOf<Id, M>): MetricOf<Id, M> => def;
 
 /** A rate's tolerance: two points either way of a share. */
-const RATE = 0.02;
+const RATE = tolerance(0.02);
+/** A count's tolerance: a twentieth of a memory per item. */
+const COUNT = tolerance(0.05);
 
 /**
  * Every per-turn metric, in report order: means over the turns where the
- * metric is not null. A count's tolerance is a twentieth of a memory per
- * turn; a block's size, 25 bytes per turn (one short memory line is ~60).
+ * metric is not null. A block's size may grow by 25 bytes per turn (one
+ * short memory line is ~60).
  */
 export const TURN_METRICS = [
   metric({ id: 'turn.precision', better: 'higher', tolerance: RATE, of: (m: TurnMetrics) => m.precision }),
-  metric({ id: 'turn.fresh_hit', better: 'higher', tolerance: RATE, of: (m: TurnMetrics) => bool(m.freshHit) }),
-  metric({ id: 'turn.held_answer', better: 'higher', tolerance: RATE, of: (m: TurnMetrics) => bool(m.heldAnswer) }),
-  metric({ id: 'turn.held_recall', better: 'higher', tolerance: RATE, of: (m: TurnMetrics) => m.heldRecall }),
-  metric({ id: 'turn.false_injection', better: 'lower', tolerance: RATE, of: (m: TurnMetrics) => bool(m.falseInjection) }),
-  metric({ id: 'turn.repeat', better: 'lower', tolerance: 0.05, of: (m: TurnMetrics) => m.repeat }),
-  metric({ id: 'turn.noise', better: 'lower', tolerance: 0.05, of: (m: TurnMetrics) => m.irrelevant + m.stale }),
-  metric({ id: 'turn.stale', better: 'lower', tolerance: 0.05, of: (m: TurnMetrics) => m.stale }),
-  metric({ id: 'turn.count', better: 'lower', tolerance: 0.05, of: (m: TurnMetrics) => m.count }),
-  metric({ id: 'turn.bytes', better: 'lower', tolerance: 25, of: (m: TurnMetrics) => m.bytes }),
+  metric({ id: 'turn.fresh_hit', better: 'higher', tolerance: RATE, of: topical((m) => bool(m.freshHit)) }),
+  metric({ id: 'turn.held_answer', better: 'higher', tolerance: RATE, of: topical((m) => bool(m.heldAnswer)) }),
+  metric({ id: 'turn.held_recall', better: 'higher', tolerance: RATE, of: topical((m) => m.heldRecall) }),
+  metric({ id: 'turn.false_injection', better: 'lower', tolerance: RATE, of: (m: TurnMetrics) => (m.kind === 'chatter' ? bool(m.falseInjection) : null) }),
+  metric({ id: 'turn.repeat', better: 'lower', tolerance: COUNT, of: (m: TurnMetrics) => m.repeat }),
+  metric({ id: 'turn.noise', better: 'lower', tolerance: COUNT, of: (m: TurnMetrics) => m.irrelevant + m.stale }),
+  metric({ id: 'turn.stale', better: 'lower', tolerance: COUNT, of: (m: TurnMetrics) => m.stale }),
+  metric({ id: 'turn.count', better: 'lower', tolerance: COUNT, of: injectedCount }),
+  metric({ id: 'turn.bytes', better: 'lower', tolerance: tolerance(25), of: (m: TurnMetrics) => m.bytes }),
 ] as const;
 
 /**
@@ -324,9 +343,9 @@ export const TURN_METRICS = [
  */
 export const CONVERSATION_METRICS = [
   metric({ id: 'conversation.repeat_rate', better: 'lower', tolerance: RATE, of: (m: ConversationMetrics) => m.repeatRate }),
-  metric({ id: 'conversation.bytes', better: 'lower', tolerance: 100, of: (m: ConversationMetrics) => m.bytes }),
+  metric({ id: 'conversation.bytes', better: 'lower', tolerance: tolerance(100), of: (m: ConversationMetrics) => m.bytes }),
   metric({ id: 'surface.used', better: 'higher', tolerance: RATE, of: (m: ConversationMetrics) => m.surfaceUsed }),
-  metric({ id: 'surface.stale', better: 'lower', tolerance: 0.05, of: (m: ConversationMetrics) => m.surfaceStale }),
+  metric({ id: 'surface.stale', better: 'lower', tolerance: COUNT, of: (m: ConversationMetrics) => m.surfaceStale }),
 ] as const;
 
 export type TurnMetricId = (typeof TURN_METRICS)[number]['id'];

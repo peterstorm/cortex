@@ -9,6 +9,7 @@
  */
 
 import { afterAll, beforeAll, describe, expect, test } from 'vitest';
+import { LOCAL_EMBED_MODEL } from '../config.js';
 import { renderVerdict } from '../core/metric-gate.js';
 import { benchVerdict } from '../core/recall-bench.js';
 import type { ScoredRun } from '../core/recall-report.js';
@@ -46,7 +47,7 @@ describe('recall benchmark', () => {
   });
 
   test('the run holds the committed baseline: no metric fell below it, none is missing from it', () => {
-    const verdict = benchVerdict(scored, { kind: 'check', baseline: readBaseline() });
+    const verdict = benchVerdict(scored, LOCAL_EMBED_MODEL, { kind: 'check', baseline: readBaseline() });
     expect(renderVerdict(verdict)).toBe('baseline: held');
   });
 });
