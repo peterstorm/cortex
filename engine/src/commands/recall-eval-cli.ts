@@ -25,13 +25,13 @@ import {
   loadRecallSet,
   loadRun,
   poolRun,
-  POOL_DEPTH,
   recallEvalPaths,
   reportRuns,
   startRun,
   sweepRun,
   type RecallEvalPaths,
 } from './recall-eval.js';
+import { DEFAULT_POOL_DEPTH, MAX_POOL_DEPTH, parsePoolDepth, type PoolDepth } from '../core/recall-eval.js';
 import { RELEVANCE_SCHEMA } from '../core/recall-judge.js';
 import type { ChatCompletionOptions } from '../infra/llm-client.js';
 
@@ -44,8 +44,8 @@ type Located = Readonly<{ cwd: string; dir: string | null }>;
 export type EvalRecallCommand =
   | Readonly<{ kind: 'validate' } & Located>
   | Readonly<{ kind: 'run'; run: RunName; memoryFrom: RunName | null } & Located>
-  | Readonly<{ kind: 'pool'; run: RunName; depth: number } & Located>
-  | Readonly<{ kind: 'judge'; run: RunName; depth: number; fresh: boolean; dryRun: boolean } & Located>
+  | Readonly<{ kind: 'pool'; run: RunName; depth: PoolDepth } & Located>
+  | Readonly<{ kind: 'judge'; run: RunName; depth: PoolDepth; fresh: boolean; dryRun: boolean } & Located>
   | Readonly<{ kind: 'report'; runs: readonly [RunName] | readonly [RunName, RunName] } & Located>
   | Readonly<{ kind: 'sweep'; run: RunName; split: Split | 'all' } & Located>
   | Readonly<{ kind: 'bench'; writeBaseline: boolean }>;
@@ -106,60 +106,68 @@ function splitArgs(rest: readonly string[], allowed: FlagShapes): SplitArgs | st
   return { values, switches, positional };
 }
 
-const parseDepth = (raw: string | undefined): number | null => {
-  if (raw === undefined) return POOL_DEPTH;
-  const n = Number(raw);
-  return Number.isInteger(n) && n >= 1 && n <= 50 ? n : null;
-};
+const parseDepth = (raw: string | undefined): PoolDepth | null =>
+  raw === undefined ? DEFAULT_POOL_DEPTH : parsePoolDepth(Number(raw));
 
 const parseSplit = (raw: string | undefined): Split | 'all' | null =>
   raw === undefined ? 'practice' : raw === 'practice' || raw === 'held_out' || raw === 'all' ? raw : null;
 
-/** Parse `eval-recall` arguments into a command, or an error message. */
+const BAD_RUN_NAME = 'run names use lowercase letters, digits, ".", "_" and "-", starting with a letter or digit';
+
+/** Every positional argument as a run name, or null when one is not a run name. */
+function parseRunNames(positional: readonly string[]): readonly RunName[] | null {
+  const named: RunName[] = [];
+  for (const raw of positional) {
+    const run = parseRunName(raw);
+    if (run === null) return null;
+    named.push(run);
+  }
+  return named;
+}
+
+/** Parse `eval-recall` arguments into a command, or an error message. Each subcommand reads only its own flags. */
 export function parseEvalRecallArgs(args: readonly string[], defaultCwd: string): EvalRecallCommand | string {
   const [sub, ...rest] = args;
   if (!isKind(sub)) return EVAL_RECALL_USAGE;
   const split_ = splitArgs(rest, FLAGS[sub]);
   if (typeof split_ === 'string') return `eval-recall ${sub}: ${split_}\n${EVAL_RECALL_USAGE}`;
   const { values, switches, positional } = split_;
+  const named = parseRunNames(positional);
+  if (named === null) return BAD_RUN_NAME;
 
-  const runs = positional.map(parseRunName);
-  if (runs.some((r) => r === null)) return 'run names use lowercase letters, digits, ".", "_" and "-", starting with a letter or digit';
-  const named = runs.filter((r): r is RunName => r !== null);
   const dirFlag = values.get('dir');
   const located: Located = { cwd: path.resolve(values.get('cwd') ?? defaultCwd), dir: dirFlag === undefined ? null : path.resolve(dirFlag) };
   const one = named.length === 1 ? named[0] : null;
-  const memoryFrom = values.has('memory-from') ? parseRunName(values.get('memory-from')) : null;
-  const depth = parseDepth(values.get('depth'));
-  const split = parseSplit(values.get('split'));
 
-  switch (sub) {
-    case 'validate':
-      return named.length === 0 ? { kind: 'validate', ...located } : EVAL_RECALL_USAGE;
-    case 'bench':
-      return named.length === 0 ? { kind: 'bench', writeBaseline: switches.has('write-baseline') } : EVAL_RECALL_USAGE;
-    case 'run':
-      if (values.has('memory-from') && memoryFrom === null) return '--memory-from must name a run';
+  return match(sub)
+    .returnType<EvalRecallCommand | string>()
+    .with('validate', () => (named.length === 0 ? { kind: 'validate', ...located } : EVAL_RECALL_USAGE))
+    .with('bench', () => (named.length === 0 ? { kind: 'bench', writeBaseline: switches.has('write-baseline') } : EVAL_RECALL_USAGE))
+    .with('run', () => {
+      const raw = values.get('memory-from');
+      const memoryFrom = raw === undefined ? null : parseRunName(raw);
+      if (raw !== undefined && memoryFrom === null) return '--memory-from must name a run';
       if (one !== null && memoryFrom === one) return '--memory-from must name an earlier run, not the one being started';
       return one === null ? EVAL_RECALL_USAGE : { kind: 'run', run: one, memoryFrom, ...located };
-    case 'pool':
-    case 'judge':
-      if (depth === null) return '--depth must be a whole number from 1 to 50';
+    })
+    .with('pool', 'judge', (kind) => {
+      const depth = parseDepth(values.get('depth'));
+      if (depth === null) return `--depth must be a whole number from 1 to ${MAX_POOL_DEPTH}`;
       if (one === null) return EVAL_RECALL_USAGE;
-      return sub === 'pool'
-        ? { kind: 'pool', run: one, depth, ...located }
-        : { kind: 'judge', run: one, depth, fresh: switches.has('fresh'), dryRun: switches.has('dry-run'), ...located };
-    case 'report':
+      return kind === 'pool'
+        ? { kind, run: one, depth, ...located }
+        : { kind, run: one, depth, fresh: switches.has('fresh'), dryRun: switches.has('dry-run'), ...located };
+    })
+    .with('report', () => {
       if (named.length === 1) return { kind: 'report', runs: [named[0]], ...located };
       return named.length === 2 && named[0] !== named[1] ? { kind: 'report', runs: [named[0], named[1]], ...located } : EVAL_RECALL_USAGE;
-    case 'sweep':
+    })
+    .with('sweep', () => {
+      const split = parseSplit(values.get('split'));
       if (split === null) return '--split must be practice, held_out or all';
       return one === null ? EVAL_RECALL_USAGE : { kind: 'sweep', run: one, split, ...located };
-    default: {
-      const unreachable: never = sub;
-      return unreachable;
-    }
-  }
+    })
+    .exhaustive();
 }
 
 // ============================================================================
@@ -225,7 +233,11 @@ async function handleJudge(
     fresh: command.fresh,
     log,
   });
-  const output = `${outcome.judged} memories judged; ${outcome.failed.length} case(s) failed`;
+  const unreadable = outcome.unreadable.reduce((n, u) => n + u.memories.length, 0);
+  const output = [
+    `${outcome.judged} memories judged; ${outcome.failed.length} case(s) failed`,
+    ...(unreadable > 0 ? [`${unreadable} pooled memories are unreadable in the run snapshot and stay unjudged`] : []),
+  ].join('; ');
   return outcome.failed.length === 0
     ? { kind: 'succeeded', output }
     : { kind: 'failed', output, error: 'some cases could not be judged; run the same command again to retry them' };

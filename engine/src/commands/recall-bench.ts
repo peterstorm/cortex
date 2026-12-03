@@ -18,11 +18,11 @@
  * corpus format and the regression rule are core/recall-bench.ts.
  */
 
-import { existsSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { LOCAL_EMBED_MODEL } from '../config.js';
 import { admitAll } from '../core/admission.js';
-import { parseJsonl, parseRunName } from '../core/eval-set.js';
+import { parseJsonl, type RunName } from '../core/eval-set.js';
 import { buildEmbeddingText } from '../core/extraction.js';
 import {
   baselineToText,
@@ -38,10 +38,12 @@ import { renderRunReport, scoreRun, type ScoredRun } from '../core/recall-report
 import { createMemory } from '../core/types.js';
 import { insertEdge, insertMemory, openDatabase } from '../infra/db.js';
 import { embedLocal } from '../infra/local-embed.js';
-import { readParsed } from './eval.js';
+import { readParsed, sha256 } from './eval-files.js';
 import { currentSettings, memoryStanding, retrieveAll, runMemoryFrom, type RunMemory } from './recall-eval-adapters.js';
 
 const BENCH_DIR = path.resolve(import.meta.dir, '..', '..', 'eval', 'recall-bench');
+/** The corpus's memories: what the benchmark's run reads, and what its digest covers. */
+const MEMORIES_FILE = 'memories.jsonl';
 /** The fictional project the corpus's memories belong to. */
 const BENCH_PROJECT = 'harbor';
 /** The surface ranks by recency, so the benchmark pins the time it is read at. */
@@ -51,7 +53,7 @@ const BENCH_BRANCH = 'main';
 /** @throws Error naming every invalid line, or every reference to something that does not exist */
 export function loadBench(dir: string = BENCH_DIR): Bench {
   const bench: Bench = {
-    memories: readParsed(path.join(dir, 'memories.jsonl'), (t) => parseJsonl(t, parseBenchMemoryRow, (m) => m.id)),
+    memories: readParsed(path.join(dir, MEMORIES_FILE), (t) => parseJsonl(t, parseBenchMemoryRow, (m) => m.id)),
     cases: readParsed(path.join(dir, 'cases.jsonl'), parseRecallCases),
     labels: readParsed(path.join(dir, 'qrels.jsonl'), parseHumanLabels),
   };
@@ -75,8 +77,7 @@ export async function benchMemory(bench: Bench, embed: (text: string) => Promise
   const dbOf = (db: 'project' | 'global') => (db === 'global' ? globalDb : projectDb);
   try {
     for (const m of bench.memories) {
-      const scope = m.db;
-      const local_embedding = await embed(buildEmbeddingText({ memory_type: m.memoryType, summary: m.summary, scope }, BENCH_PROJECT));
+      const local_embedding = await embed(buildEmbeddingText({ memory_type: m.memoryType, summary: m.summary, scope: m.db }, BENCH_PROJECT));
       insertMemory(
         dbOf(m.db),
         createMemory({
@@ -84,7 +85,7 @@ export async function benchMemory(bench: Bench, embed: (text: string) => Promise
           content: m.content,
           summary: m.summary,
           memory_type: m.memoryType,
-          scope,
+          scope: m.db,
           confidence: 0.8,
           priority: 5,
           source_type: 'extraction',
@@ -125,18 +126,18 @@ export async function runBench(bench: Bench, memory: RunMemory): Promise<ScoredR
   return scoreRun(bench.cases, results, new Set(memory.surfaceIds), labelsFor);
 }
 
-const BENCH_RUN = parseRunName('bench');
+/** The benchmark's run name, minted: "bench" is a valid run name (a test pins it to parseRunName). */
+export const BENCH_RUN = 'bench' as RunName;
 
-/** What the benchmark report's header says about the run. */
-function benchManifest(): RecallRunManifest {
-  if (BENCH_RUN === null) throw new Error('unreachable: "bench" is a valid run name');
+/** What the benchmark report's header says about the run: its memory is the corpus, digested as it stands. */
+function benchManifest(dir: string = BENCH_DIR): RecallRunManifest {
   return {
     run: BENCH_RUN,
     project: BENCH_PROJECT,
     memory: {
       branch: BENCH_BRANCH,
-      sources: { project: 'engine/eval/recall-bench', global: null },
-      digests: { project: 'corpus', global: null },
+      sources: { project: 'engine/eval/recall-bench/' + MEMORIES_FILE, global: null },
+      digests: { project: sha256(readFileSync(path.join(dir, MEMORIES_FILE))), global: null },
       copiedFrom: null,
       excludedMemories: 0,
       excludedSessions: [],

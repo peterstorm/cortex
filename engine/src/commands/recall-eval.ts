@@ -16,7 +16,7 @@
  *   recall/runs/<run>/surface.json   the memories the run's surface shows
  */
 
-import { appendFileSync, existsSync, mkdirSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, rmSync } from 'node:fs';
 import path from 'node:path';
 import { LOCAL_EMBED_MODEL } from '../config.js';
 import { parseEvalSettings, type CaseId, type EvalSettings, type RunName, type Split } from '../core/eval-set.js';
@@ -30,6 +30,7 @@ import {
   parseJudgedLabels,
   parseRecallCases,
   type CaseLabels,
+  type PoolDepth,
   type HumanLabel,
   type JudgedLabel,
   type RecallCase,
@@ -59,7 +60,7 @@ import {
   type SweepPoint,
 } from '../core/recall-report.js';
 import { getActiveMemories } from '../infra/db.js';
-import { completeRows, readOptional, readParsed, repairAppendedFile, sha256, writeAtomic } from './eval.js';
+import { appendRows, completeRows, readOptional, readParsed, repairAppendedFile, sha256, writeAtomic } from './eval-files.js';
 import { excludeSessions } from './eval-adapters.js';
 import {
   copySnapshot,
@@ -295,9 +296,6 @@ export function reportRuns(paths: RecallEvalPaths, set: RecallSet, runs: readonl
 // POOLING AND JUDGING
 // ============================================================================
 
-/** How deep into /recall's ranking a pool reaches by default. */
-export const POOL_DEPTH = 10;
-
 /** One case's pool: every memory the run showed for it, and those nobody has labelled yet. */
 export type CasePool = Readonly<{ recallCase: RecallCase; pooled: readonly string[]; unlabelled: readonly string[] }>;
 
@@ -306,7 +304,7 @@ export type CasePool = Readonly<{ recallCase: RecallCase; pooled: readonly strin
  * `depth`). `nothing` cases are not pooled: anything shown for them is noise
  * by definition.
  */
-export function poolRun(paths: RecallEvalPaths, set: RecallSet, loaded: LoadedRun, depth: number): readonly CasePool[] {
+export function poolRun(paths: RecallEvalPaths, set: RecallSet, loaded: LoadedRun, depth: PoolDepth): readonly CasePool[] {
   const memory = openLoadedRun(paths, loaded);
   try {
     const labelsFor = labelsIn(set, memory);
@@ -332,25 +330,36 @@ export function describePools(pools: readonly CasePool[]): string {
   ].join('\n');
 }
 
-export type JudgeOutcome = Readonly<{ judged: number; failed: readonly Readonly<{ id: CaseId; error: string }>[] }>;
+/** Pooled memories of one case the run's snapshot cannot show the judge: they stay unjudged. */
+export type UnreadablePool = Readonly<{ id: CaseId; memories: readonly string[] }>;
 
-/** Ask the judge about one case's pool; the rows to append, or why there are none. */
+export type JudgeOutcome = Readonly<{
+  judged: number;
+  failed: readonly Readonly<{ id: CaseId; error: string }>[];
+  unreadable: readonly UnreadablePool[];
+}>;
+
+/** What one case's judging produced: the rows to append, and the pooled memories it could not show. */
+type PoolJudged = Readonly<{ rows: readonly JudgedLabel[]; unreadable: readonly string[] }>;
+
+/** Ask the judge about one case's pool; what it labelled, or why it labelled nothing. */
 async function judgePool(
   judge: Llm,
   judgeRequested: string,
   pool: CasePool,
   text: MemoryText,
   now: () => Date,
-): Promise<readonly JudgedLabel[] | string> {
+): Promise<PoolJudged | string> {
+  const unreadable = pool.pooled.filter((id) => text(id) === null);
   const shown = pool.pooled.map(text).filter((m): m is JudgedMemory => m !== null);
-  if (shown.length === 0) return 'no pooled memory is readable in the run snapshot';
+  if (shown.length === 0) return `no pooled memory is readable in the run snapshot (${unreadable.join(', ')})`;
   const aliased = aliasMemories(shown);
   try {
     const reply = await judge(buildRelevancePrompt(pool.recallCase.prompt, aliased));
     const parsed = parseRelevanceReply(reply.content, aliased.map(([alias]) => alias));
     if (parsed.kind === 'err') return `unusable judge reply (${parsed.message})`;
     // parseRelevanceReply refuses a reply that skips an alias, so every lookup holds.
-    return aliased.flatMap(([alias, memory]): JudgedLabel[] => {
+    const rows = aliased.flatMap(([alias, memory]): JudgedLabel[] => {
       const verdict = parsed.verdicts.get(alias);
       if (verdict === undefined) return [];
       return [{
@@ -364,6 +373,7 @@ async function judgePool(
         judgedAt: now().toISOString(),
       }];
     });
+    return { rows, unreadable };
   } catch (error) {
     return `judge failed (${error instanceof Error ? error.message : String(error)})`;
   }
@@ -372,7 +382,8 @@ async function judgePool(
 /**
  * Judge every case of a run whose pool holds an unlabelled memory (`fresh`:
  * every pooled case), appending each verdict as its case lands. A case whose
- * reply is unusable is reported and judged again next time.
+ * reply is unusable is reported and judged again next time. A pooled memory
+ * the snapshot cannot show is named, and stays unjudged.
  */
 export async function judgeRun(deps: {
   readonly paths: RecallEvalPaths;
@@ -380,7 +391,7 @@ export async function judgeRun(deps: {
   readonly loaded: LoadedRun;
   readonly judge: Llm;
   readonly judgeRequested: string;
-  readonly depth: number;
+  readonly depth: PoolDepth;
   readonly fresh: boolean;
   readonly log: (line: string) => void;
   readonly now?: () => Date;
@@ -388,27 +399,34 @@ export async function judgeRun(deps: {
   const { paths, set, loaded, judge, judgeRequested, log } = deps;
   const pools = poolRun(paths, set, loaded, deps.depth).filter((p) => (deps.fresh ? p.pooled : p.unlabelled).length > 0);
   repairAppendedFile(paths.judged, log);
+  const now = deps.now ?? (() => new Date());
+  mkdirSync(path.dirname(paths.judged), { recursive: true });
   const memory = openLoadedRun(paths, loaded);
   const failed: { id: CaseId; error: string }[] = [];
+  const unreadable: UnreadablePool[] = [];
   let judged = 0;
   try {
     const text = memoryLookup(memory.dbs);
     for (const pool of pools) {
-      const rows = await judgePool(judge, judgeRequested, pool, text, deps.now ?? (() => new Date()));
-      if (typeof rows === 'string') {
-        failed.push({ id: pool.recallCase.id, error: rows });
-        log(`${pool.recallCase.id}: ${rows}`);
+      const id = pool.recallCase.id;
+      const outcome = await judgePool(judge, judgeRequested, pool, text, now);
+      if (typeof outcome === 'string') {
+        failed.push({ id, error: outcome });
+        log(`${id}: ${outcome}`);
         continue;
       }
-      mkdirSync(path.dirname(paths.judged), { recursive: true });
-      appendFileSync(paths.judged, rows.map((r) => `${JSON.stringify(judgedLabelToRow(r))}\n`).join(''), 'utf8');
-      judged += rows.length;
-      log(`${pool.recallCase.id}: judged ${rows.length} memories`);
+      appendRows(paths.judged, outcome.rows.map(judgedLabelToRow));
+      judged += outcome.rows.length;
+      log(`${id}: judged ${outcome.rows.length} memories`);
+      if (outcome.unreadable.length > 0) {
+        unreadable.push({ id, memories: outcome.unreadable });
+        log(`${id}: ${outcome.unreadable.length} pooled memories are unreadable in the run snapshot, left unjudged: ${outcome.unreadable.join(', ')}`);
+      }
     }
   } finally {
     memory.dbs.close();
   }
-  return { judged, failed };
+  return { judged, failed, unreadable };
 }
 
 // ============================================================================

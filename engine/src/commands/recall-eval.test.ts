@@ -11,8 +11,8 @@ import path from 'node:path';
 import type { Llm, SnapshotSources } from '../core/eval-run.js';
 import { parseRunName, type RunName, type Split } from '../core/eval-set.js';
 import { buildEmbeddingText } from '../core/extraction.js';
-import { parseJudgedLabels } from '../core/recall-eval.js';
-import { runDifference } from '../core/recall-eval-run.js';
+import { DEFAULT_POOL_DEPTH, parseJudgedLabels } from '../core/recall-eval.js';
+import { caseResultToRow, parseCaseResults, runDifference, type RetrievalSettings } from '../core/recall-eval-run.js';
 import { FLOAT_EPSILON, summarize } from '../core/recall-metrics.js';
 import { scoreRun } from '../core/recall-report.js';
 import { createMemory, type MemoryType } from '../core/types.js';
@@ -32,6 +32,7 @@ import {
   type RecallEvalPaths,
   type StartRun,
 } from './recall-eval.js';
+import { currentSettings, injectedFrom } from './recall-eval-adapters.js';
 
 const MODEL_LOAD_MS = 120_000;
 const root = mkdtempSync(path.join(tmpdir(), 'cortex-recall-eval-'));
@@ -150,7 +151,7 @@ function fakeJudge(relevance: string): Llm & { calls: number } {
 }
 
 const judgeAll = (name: string, judge: Llm, fresh = false) =>
-  judgeRun({ paths, set: loadRecallSet(paths), loaded: loadRun(paths, run(name)), judge, judgeRequested: 'fake-judge', depth: 10, fresh, log: () => {} });
+  judgeRun({ paths, set: loadRecallSet(paths), loaded: loadRun(paths, run(name)), judge, judgeRequested: 'fake-judge', depth: DEFAULT_POOL_DEPTH, fresh, log: () => {} });
 
 describe('startRun', () => {
   test('records every case, the surface, and the manifest last; never an authoring-session memory', async () => {
@@ -198,8 +199,9 @@ describe('pooling and judging', () => {
     const judge = fakeJudge('related');
     const first = await judgeAll('base', judge);
     expect(first.failed).toEqual([]);
+    expect(first.unreadable).toEqual([]);
     expect(first.judged).toBeGreaterThan(0);
-    const pools = poolRun(paths, loadRecallSet(paths), loadRun(paths, run('base')), 10);
+    const pools = poolRun(paths, loadRecallSet(paths), loadRun(paths, run('base')), DEFAULT_POOL_DEPTH);
     expect(pools.map((p) => p.recallCase.id)).not.toContain('c3');
     expect(pools.every((p) => p.unlabelled.length === 0)).toBe(true);
 
@@ -220,6 +222,19 @@ describe('pooling and judging', () => {
     expect(outcome.failed.length).toBeGreaterThan(0);
     expect(outcome.failed[0]?.error).toContain('judge did not label');
     expect(existsSync(paths.judged)).toBe(false);
+  }, MODEL_LOAD_MS);
+
+  test('a pooled memory the snapshot cannot show is named and left unjudged; the rest are judged', async () => {
+    await start('base');
+    const results = paths.run(run('base')).results;
+    const parsed = parseCaseResults(readFileSync(results, 'utf8'));
+    if (parsed.kind === 'err') throw new Error("the run's results do not parse");
+    const withGhost = parsed.value.map((r) => (r.id === 'c1' ? { ...r, inject: { ...r.inject, memories: [...r.inject.memories, 'm-ghost'] } } : r));
+    writeFileSync(results, withGhost.map((r) => JSON.stringify(caseResultToRow(r))).join('\n') + '\n');
+    const outcome = await judgeAll('base', fakeJudge('related'));
+    expect(outcome.unreadable).toEqual([{ id: 'c1', memories: ['m-ghost'] }]);
+    expect(outcome.failed).toEqual([]);
+    expect(outcome.judged).toBeGreaterThan(0);
   }, MODEL_LOAD_MS);
 
   test('a torn last line left by an interrupted append is dropped, not fatal', async () => {
@@ -321,4 +336,31 @@ describe('reports and the sweep', () => {
     expect(sweep.notes.edited).toEqual(['c1']);
     expect(sweep.swept).toBe(1);
   }, MODEL_LOAD_MS);
+});
+
+describe('injectedFrom', () => {
+  const settings: RetrievalSettings = currentSettings();
+  const memory = (id: string) =>
+    createMemory({
+      id,
+      content: `content of ${id}`,
+      summary: `summary of ${id}`,
+      memory_type: 'decision',
+      scope: 'project',
+      confidence: 0.8,
+      priority: 5,
+      source_type: 'extraction',
+      source_session: 's1',
+      source_context: '{}',
+    });
+
+  test('a prompt too short to recall for injects nothing', () => {
+    expect(injectedFrom({ path: 'not-run' }, settings)).toEqual({ memories: [], redundant: 0 });
+  });
+
+  test('a keyword fallback injects what keyword search found, in its order, whatever the thresholds', () => {
+    const gathered = { path: 'keyword-fallback', memories: [memory('k2'), memory('k1')], reason: 'embedder down' } as const;
+    expect(injectedFrom(gathered, settings).memories).toEqual(['k2', 'k1']);
+    expect(injectedFrom(gathered, { ...settings, floor: 0.99, semanticLimit: 1 }).memories).toEqual(['k2', 'k1']);
+  });
 });

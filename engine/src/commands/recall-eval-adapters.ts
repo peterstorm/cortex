@@ -11,9 +11,7 @@
  */
 
 import type { Database } from 'bun:sqlite';
-import { createHash } from 'node:crypto';
 import { copyFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
-import path from 'node:path';
 import { match } from 'ts-pattern';
 import { ACTIVE_COSINE_CALIBRATION } from '../config.js';
 import type { MemoryAdmission } from '../core/admission.js';
@@ -27,7 +25,8 @@ import { distinctFacts } from '../core/restatement.js';
 import { wrapInMarkers } from '../core/surface.js';
 import type { Memory } from '../core/types.js';
 import { getActiveMemories, getMemory } from '../infra/db.js';
-import { openSnapshot, type SnapshotDbs } from './eval-adapters.js';
+import { openSnapshot, snapshotFiles, type SnapshotDbs } from './eval-adapters.js';
+import { sha256 } from './eval-files.js';
 import { composeSurface } from './generate.js';
 import {
   DEFAULT_PROMPT_RECALL_TUNING,
@@ -38,9 +37,6 @@ import {
   type GatheredPromptRecall,
 } from './prompt-recall.js';
 import { rankRecall } from './recall.js';
-
-const PROJECT_SNAPSHOT = 'project.db';
-const GLOBAL_SNAPSHOT = 'global.db';
 
 /** How many results /recall lists by default, and so how deep the eval ranks. */
 const RANKED_LIMIT = 10;
@@ -58,14 +54,12 @@ export function currentSettings(): RetrievalSettings {
 // SNAPSHOTS
 // ============================================================================
 
-const fileDigest = (file: string): string => createHash('sha256').update(readFileSync(file)).digest('hex');
+const fileDigest = (file: string): string => sha256(readFileSync(file));
 
 /** sha256 of each snapshot file: two runs read the same memory exactly when these match. */
 export function snapshotDigests(snapshotDir: string, sources: SnapshotSources): SnapshotDigests {
-  return {
-    project: fileDigest(path.join(snapshotDir, PROJECT_SNAPSHOT)),
-    global: sources.global === null ? null : fileDigest(path.join(snapshotDir, GLOBAL_SNAPSHOT)),
-  };
+  const files = snapshotFiles(snapshotDir, sources);
+  return { project: fileDigest(files.project), global: files.global === null ? null : fileDigest(files.global) };
 }
 
 /**
@@ -76,11 +70,11 @@ export function snapshotDigests(snapshotDir: string, sources: SnapshotSources): 
  */
 export function copySnapshot(fromDir: string, toDir: string, sources: SnapshotSources): void {
   mkdirSync(toDir, { recursive: true });
-  const files = [PROJECT_SNAPSHOT, ...(sources.global === null ? [] : [GLOBAL_SNAPSHOT])];
-  for (const file of files) {
-    const source = path.join(fromDir, file);
+  const [from, to] = [snapshotFiles(fromDir, sources), snapshotFiles(toDir, sources)];
+  const copies = [[from.project, to.project], ...(from.global === null || to.global === null ? [] : [[from.global, to.global]])];
+  for (const [source, target] of copies) {
     if (!existsSync(source)) throw new Error(`the snapshot to copy is missing ${source}`);
-    copyFileSync(source, path.join(toDir, file));
+    copyFileSync(source, target);
   }
 }
 
@@ -88,7 +82,12 @@ export function copySnapshot(fromDir: string, toDir: string, sources: SnapshotSo
 // A RUN'S MEMORY
 // ============================================================================
 
-export type RunMemory = Readonly<{
+/**
+ * A run's memory: its databases, the surface composed from them, and the
+ * admission that filters both. Minted only by runMemoryFrom, so the surface
+ * and its ids always come from these databases under this admission.
+ */
+type RunMemoryFields = Readonly<{
   dbs: SnapshotDbs;
   /** The surface as the hook injects it, markers included. */
   surfaceText: string;
@@ -96,6 +95,8 @@ export type RunMemory = Readonly<{
   surfaceIds: readonly string[];
   admit: MemoryAdmission;
 }>;
+
+export type RunMemory = RunMemoryFields & { readonly __brand: 'RunMemory' };
 
 /**
  * Memory as a run reads it: the surface composed as of `asOf` on `branch`,
@@ -111,7 +112,9 @@ export function runMemoryFrom(
     );
     const active = [...getActiveMemories(dbs.projectDb), ...getActiveMemories(dbs.globalDb)];
     const surfaceIds = active.filter((m) => options.admit(m) && isInSurface(m, surfaceText)).map((m) => m.id);
-    return { dbs, surfaceText, surfaceIds, admit: options.admit };
+    const fields: RunMemoryFields = { dbs, surfaceText, surfaceIds, admit: options.admit };
+    // The one place a RunMemory is minted: the surface was just composed from `dbs` under `admit`.
+    return fields as RunMemory;
   } catch (error) {
     dbs.close();
     throw error;
@@ -187,13 +190,18 @@ export function injectedFrom(gathered: GatheredPromptRecall, settings: Retrieval
 type Retrieved = Omit<CaseResult, 'id' | 'prompt'>;
 
 /**
- * Retrieve for one prompt as the hook (prompt recall) and /recall would.
- * /recall's own messages are kept out of the eval's output.
+ * Retrieve for one prompt as the hook (prompt recall, from what was
+ * gathered) and /recall would. /recall's own messages are kept out of the
+ * eval's output.
  *
  * @throws Error when /recall cannot rank at all (not even by keyword)
  */
-async function retrieve(memory: RunMemory, prompt: string, settings: RetrievalSettings): Promise<Retrieved> {
-  const gathered = await gatherFor(memory, prompt, settings);
+async function retrieve(
+  memory: RunMemory,
+  prompt: string,
+  gathered: GatheredPromptRecall,
+  settings: RetrievalSettings,
+): Promise<Retrieved> {
   const injected = injectedFrom(gathered, settings);
   const ranked = await rankRecall(memory.dbs.projectDb, memory.dbs.globalDb, { query: prompt, limit: settings.rankedLimit }, () => {});
   if (!ranked.success) throw new Error(`/recall failed: ${ranked.error.type}`);
@@ -215,8 +223,11 @@ export async function retrieveAll(
   cases: readonly Readonly<{ id: CaseId; prompt: string }>[],
   settings: RetrievalSettings,
 ): Promise<readonly CaseResult[]> {
+  const gathered = await gatherAll(memory, cases.map((c) => c.prompt), settings);
   const results: CaseResult[] = [];
-  for (const c of cases) results.push({ id: c.id, prompt: c.prompt, ...(await retrieve(memory, c.prompt, settings)) });
+  for (const [i, c] of cases.entries()) {
+    results.push({ id: c.id, prompt: c.prompt, ...(await retrieve(memory, c.prompt, gathered[i], settings)) });
+  }
   return results;
 }
 

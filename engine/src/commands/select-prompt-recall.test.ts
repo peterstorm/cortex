@@ -8,6 +8,7 @@ import { describe, expect, test } from 'vitest';
 import * as fc from 'fast-check';
 import { admitAll } from '../core/admission.js';
 import { createMemory, type Memory } from '../core/types.js';
+import { parseSameFactCosine, type SameFactCosine } from '../core/calibration.js';
 import type { PromptRecallTuning } from '../core/prompt-recall-tuning.js';
 import { selectPromptRecall, type PromptRecallInputs } from './prompt-recall.js';
 
@@ -135,5 +136,60 @@ describe('selectPromptRecall', () => {
       { floor: 0.48, band: 0.15, semanticLimit: 3, keywordFloor: 0.35, distinct: null },
     );
     expect(ids(chosen)).toEqual(['m1', 'm2']);
+  });
+});
+
+describe('selectPromptRecall with distinct recall', () => {
+  const bars = ((): SameFactCosine => {
+    const parsed = parseSameFactCosine(0.95, 0.9);
+    if (!parsed.ok) throw new Error('fixture bars do not parse');
+    return parsed.value;
+  })();
+  const query = Float32Array.from([1, 0, 0, 0, 0, 0]);
+  const vec = (...xs: number[]) => Float32Array.from([...xs, ...Array<number>(DIMS - xs.length).fill(0)]);
+  /** The best hit, a near-copy of it, and a distinct runner-up. */
+  const best = memoryWith(1, vec(1, 0.05));
+  const copy = memoryWith(2, vec(1, 0.06, 0.01));
+  const distinct = memoryWith(3, vec(0.8, 0.6));
+  const candidate = (m: Memory) => ({ memory: m, embedding: m.local_embedding ?? query });
+  const inputs = (strictHits: readonly Memory[] = []): PromptRecallInputs => ({
+    queryEmbedding: query,
+    candidates: [best, copy, distinct].map(candidate),
+    strictHits,
+    unigrams: ['summary', 'memory'],
+    surfaceContent: '',
+    admit: admitAll,
+    limit: 5,
+  });
+  const tuning = (distinctBars: SameFactCosine | null, semanticLimit = 2): PromptRecallTuning => ({
+    floor: 0.5,
+    band: 0.3,
+    semanticLimit,
+    keywordFloor: 0.35,
+    distinct: distinctBars,
+  });
+
+  test('a near-copy of a better hit is dropped before the semantic limit, so the next distinct hit takes its slot', () => {
+    expect(ids(selectPromptRecall(inputs(), tuning(null)))).toEqual(['m1', 'm2']);
+    expect(ids(selectPromptRecall(inputs(), tuning(bars)))).toEqual(['m1', 'm3']);
+  });
+
+  test('a strict keyword hit that restates a semantic hit is dropped; a distinct one is kept', () => {
+    const restating = memoryWith(4, vec(1, 0.04, 0.02));
+    const other = memoryWith(5, vec(0.5, 0, 0.87));
+    expect(ids(selectPromptRecall(inputs([restating, other]), tuning(null, 1)))).toEqual(['m1', 'm4', 'm5']);
+    expect(ids(selectPromptRecall(inputs([restating, other]), tuning(bars, 1)))).toEqual(['m1', 'm5']);
+  });
+
+  test('with distinct recall on, the best hit still leads and the limits still hold (property)', () => {
+    fc.assert(
+      fc.property(inputsArb, tuningArb, (raw, base) => {
+        const off = ids(selectPromptRecall(raw, base));
+        const on = ids(selectPromptRecall(raw, { ...base, distinct: bars }));
+        expect(on.length).toBeLessThanOrEqual(Math.min(raw.limit, base.semanticLimit));
+        expect(new Set(on).size).toBe(on.length);
+        if (off.length > 0) expect(on[0]).toBe(off[0]);
+      }),
+    );
   });
 });

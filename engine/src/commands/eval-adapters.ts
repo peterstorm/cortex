@@ -29,8 +29,14 @@ import { formatPromptRecall, recallForPrompt } from './prompt-recall.js';
 // MEMORY SNAPSHOT
 // ============================================================================
 
-const PROJECT_SNAPSHOT = 'project.db';
-const GLOBAL_SNAPSHOT = 'global.db';
+/** Where a snapshot keeps each database: the project's, and the global one when the run had one. */
+export type SnapshotFiles = Readonly<{ project: string; global: string | null }>;
+
+/** The files of the snapshot in `snapshotDir` taken from `sources`: every reader and writer of a snapshot names them here. */
+export const snapshotFiles = (snapshotDir: string, sources: SnapshotSources): SnapshotFiles => ({
+  project: path.join(snapshotDir, 'project.db'),
+  global: sources.global === null ? null : path.join(snapshotDir, 'global.db'),
+});
 
 /** Memories from authoring sessions hold the answer key; every eval read refuses them. */
 export const excludeSessions =
@@ -64,12 +70,12 @@ export function snapshotMemory({ projectRoot, globalDbPath, snapshotDir }: Snaps
     global: existsSync(globalDbPath) ? globalDbPath : null,
   };
   mkdirSync(snapshotDir, { recursive: true });
+  const files = snapshotFiles(snapshotDir, sources);
   const copies: readonly (readonly [string, string])[] = [
-    [sources.project, PROJECT_SNAPSHOT],
-    ...(sources.global === null ? [] : [[sources.global, GLOBAL_SNAPSHOT] as const]),
+    [sources.project, files.project],
+    ...(sources.global === null || files.global === null ? [] : [[sources.global, files.global] as const]),
   ];
-  for (const [source, name] of copies) {
-    const target = path.join(snapshotDir, name);
+  for (const [source, target] of copies) {
     // VACUUM INTO refuses an existing file. One here is a leftover from a run
     // start that died before writing its manifest, so it was never used.
     rmSync(target, { force: true });
@@ -94,16 +100,16 @@ export type SnapshotDbs = Readonly<{ projectDb: Database; globalDb: Database; cl
  *   memory than the run started with.
  */
 export function openSnapshot(snapshotDir: string, sources: SnapshotSources): SnapshotDbs {
-  const globalPath = path.join(snapshotDir, GLOBAL_SNAPSHOT);
-  if (sources.global !== null && !existsSync(globalPath)) {
+  const files = snapshotFiles(snapshotDir, sources);
+  if (files.global !== null && !existsSync(files.global)) {
     throw new Error(
-      `the run's snapshot of ${sources.global} is missing (${globalPath}); ` +
+      `the run's snapshot of ${sources.global} is missing (${files.global}); ` +
         'its memory can no longer be read as it was, so start a new run',
     );
   }
-  const projectDb = openDatabaseReadOnly(path.join(snapshotDir, PROJECT_SNAPSHOT));
+  const projectDb = openDatabaseReadOnly(files.project);
   try {
-    const globalDb = sources.global === null ? openDatabase(':memory:') : openDatabaseReadOnly(globalPath);
+    const globalDb = files.global === null ? openDatabase(':memory:') : openDatabaseReadOnly(files.global);
     return {
       projectDb,
       globalDb,

@@ -187,8 +187,8 @@ function assignPositionScores(
 
 /** What recall answers: the ranked results, or why it could not rank. */
 export type RecallResponse =
-  | { success: true; result: RecallResult }
-  | { success: false; error: RecallError };
+  | Readonly<{ success: true; result: RecallResult }>
+  | Readonly<{ success: false; error: RecallError }>;
 
 /**
  * Execute recall command: rank (rankRecall), then follow each result's edges

@@ -9,7 +9,7 @@
  */
 
 import { afterAll, beforeAll, describe, expect, test } from 'vitest';
-import { baselineOf, regressions } from '../core/recall-bench.js';
+import { benchVerdict, renderVerdict } from '../core/recall-bench.js';
 import type { ScoredRun } from '../core/recall-report.js';
 import { disposeLocalModel } from '../infra/local-embed.js';
 import { benchMemory, loadBench, readBaseline, runBench } from './recall-bench.js';
@@ -44,7 +44,8 @@ describe('recall benchmark', () => {
     }
   });
 
-  test('no metric fell below the committed baseline', () => {
-    expect(regressions(readBaseline(), baselineOf(scored.metrics))).toEqual([]);
+  test('the run holds the committed baseline: no metric fell below it, none is missing from it', () => {
+    const verdict = benchVerdict(scored, { kind: 'check', baseline: readBaseline() });
+    expect(renderVerdict(verdict)).toBe('baseline: held');
   });
 });
