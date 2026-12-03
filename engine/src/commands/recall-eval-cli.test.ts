@@ -1,0 +1,58 @@
+import { describe, expect, test } from 'vitest';
+import path from 'node:path';
+import { EVAL_RECALL_USAGE, parseEvalRecallArgs } from './recall-eval-cli.js';
+
+const CWD = '/work/harbor';
+const parse = (...args: string[]) => parseEvalRecallArgs(args, CWD);
+
+describe('parseEvalRecallArgs', () => {
+  test('defaults the project to the working directory and the eval directory to the project default', () => {
+    expect(parse('validate')).toEqual({ kind: 'validate', cwd: CWD, dir: null });
+    expect(parse('validate', '--cwd=../other', '--dir=evals')).toEqual({
+      kind: 'validate',
+      cwd: path.resolve('../other'),
+      dir: path.resolve('evals'),
+    });
+  });
+
+  test('parses each subcommand', () => {
+    expect(parse('run', 'base')).toEqual({ kind: 'run', run: 'base', memoryFrom: null, cwd: CWD, dir: null });
+    expect(parse('run', 'after', '--memory-from=base')).toMatchObject({ kind: 'run', run: 'after', memoryFrom: 'base' });
+    expect(parse('pool', 'base')).toMatchObject({ kind: 'pool', run: 'base', depth: 10 });
+    expect(parse('judge', 'base', '--depth=5', '--fresh', '--dry-run')).toMatchObject({ kind: 'judge', run: 'base', depth: 5, fresh: true, dryRun: true });
+    expect(parse('judge', 'base')).toMatchObject({ fresh: false, dryRun: false });
+    expect(parse('report', 'base')).toMatchObject({ kind: 'report', runs: ['base'] });
+    expect(parse('report', 'base', 'after')).toMatchObject({ kind: 'report', runs: ['base', 'after'] });
+    expect(parse('sweep', 'base')).toMatchObject({ kind: 'sweep', run: 'base', split: 'practice' });
+    expect(parse('sweep', 'base', '--split=all')).toMatchObject({ split: 'all' });
+    expect(parse('bench')).toEqual({ kind: 'bench', writeBaseline: false });
+    expect(parse('bench', '--write-baseline')).toEqual({ kind: 'bench', writeBaseline: true });
+  });
+
+  test.each([
+    ['no subcommand', []],
+    ['an unknown subcommand', ['score']],
+    ['run without a name', ['run']],
+    ['run with two names', ['run', 'a', 'b']],
+    ['report with the same run twice', ['report', 'a', 'a']],
+    ['report with three runs', ['report', 'a', 'b', 'c']],
+    ['validate with a run', ['validate', 'a']],
+  ])('refuses %s with the usage', (_, args) => {
+    expect(parseEvalRecallArgs(args, CWD)).toBe(EVAL_RECALL_USAGE);
+  });
+
+  test.each([
+    ['a flag another subcommand takes', ['run', 'a', '--fresh'], 'unknown flag --fresh'],
+    ['a value on a switch', ['judge', 'a', '--fresh=yes'], '--fresh takes no value'],
+    ['a value flag with no value', ['run', 'a', '--memory-from'], '--memory-from needs a value'],
+    ['a value flag left empty', ['run', 'a', '--dir='], '--dir needs a value'],
+    ['a run name that is not one', ['run', 'Bad Name'], 'run names use lowercase letters'],
+    ['--memory-from naming no run', ['run', 'a', '--memory-from=../x'], '--memory-from must name a run'],
+    ['--memory-from naming the run being started', ['run', 'a', '--memory-from=a'], 'must name an earlier run'],
+    ['a depth out of range', ['pool', 'a', '--depth=0'], '--depth must be a whole number from 1 to 50'],
+    ['a depth that is not whole', ['judge', 'a', '--depth=2.5'], '--depth must be'],
+    ['an unknown split', ['sweep', 'a', '--split=test'], '--split must be practice, held_out or all'],
+  ])('refuses %s, saying why', (_, args, message) => {
+    expect(parseEvalRecallArgs(args, CWD)).toEqual(expect.stringContaining(message));
+  });
+});

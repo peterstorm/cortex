@@ -1,0 +1,281 @@
+/**
+ * Adapters for the recall eval: copying a run's snapshot, opening a run's
+ * memory, the retriever that asks the hook's and /recall's own code, and
+ * where each memory id stands in that memory.
+ *
+ * The eval measures the reads cortex really makes, so the retriever calls
+ * the same functions the hook and /recall do (gatherPromptRecall +
+ * selectPromptRecall, rankRecall, composeSurface), never a copy of them.
+ *
+ * Imperative shell — every function here does I/O.
+ */
+
+import type { Database } from 'bun:sqlite';
+import { createHash } from 'node:crypto';
+import { copyFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
+import path from 'node:path';
+import { ACTIVE_COSINE_CALIBRATION } from '../config.js';
+import type { MemoryAdmission } from '../core/admission.js';
+import { sameFactCosine, type SameFactCosine } from '../core/calibration.js';
+import type { SnapshotSources } from '../core/eval-run.js';
+import type { CaseId } from '../core/eval-set.js';
+import type { MemoryStanding } from '../core/recall-eval.js';
+import type { CaseResult, RetrievalSettings, SnapshotDigests } from '../core/recall-eval-run.js';
+import type { JudgedMemory } from '../core/recall-judge.js';
+import { distinctFacts } from '../core/restatement.js';
+import { wrapInMarkers } from '../core/surface.js';
+import type { Memory } from '../core/types.js';
+import { getActiveMemories, getMemory } from '../infra/db.js';
+import { openSnapshot, type SnapshotDbs } from './eval-adapters.js';
+import { composeSurface } from './generate.js';
+import {
+  DEFAULT_PROMPT_RECALL_TUNING,
+  gatherPromptRecall,
+  isInSurface,
+  PROMPT_RECALL_LIMIT,
+  selectPromptRecall,
+  type GatheredPromptRecall,
+  type PromptRecallTuning,
+} from './prompt-recall.js';
+import { rankRecall } from './recall.js';
+
+const PROJECT_SNAPSHOT = 'project.db';
+const GLOBAL_SNAPSHOT = 'global.db';
+
+/** How many results /recall lists by default, and so how deep the eval ranks. */
+const RANKED_LIMIT = 10;
+
+// ============================================================================
+// SETTINGS
+// ============================================================================
+
+/** The settings the hook and /recall use today. */
+export function currentSettings(): RetrievalSettings {
+  const t = DEFAULT_PROMPT_RECALL_TUNING;
+  return {
+    floor: t.floor,
+    band: t.band,
+    semanticLimit: t.semanticLimit,
+    keywordFloor: t.keywordFloor,
+    distinct: t.distinct === null ? null : { sameType: t.distinct.sameType, crossType: t.distinct.crossType },
+    injectLimit: PROMPT_RECALL_LIMIT,
+    rankedLimit: RANKED_LIMIT,
+  };
+}
+
+/** The prompt-recall tuning a settings record stands for. */
+function tuningOf(settings: RetrievalSettings): PromptRecallTuning {
+  return {
+    floor: settings.floor,
+    band: settings.band,
+    semanticLimit: settings.semanticLimit,
+    keywordFloor: settings.keywordFloor,
+    distinct: settings.distinct === null ? null : sameFactCosine(settings.distinct.sameType, settings.distinct.crossType),
+  };
+}
+
+// ============================================================================
+// SNAPSHOTS
+// ============================================================================
+
+const fileDigest = (file: string): string => createHash('sha256').update(readFileSync(file)).digest('hex');
+
+/** sha256 of each snapshot file: two runs read the same memory exactly when these match. */
+export function snapshotDigests(snapshotDir: string, sources: SnapshotSources): SnapshotDigests {
+  return {
+    project: fileDigest(path.join(snapshotDir, PROJECT_SNAPSHOT)),
+    global: sources.global === null ? null : fileDigest(path.join(snapshotDir, GLOBAL_SNAPSHOT)),
+  };
+}
+
+/**
+ * Copy another run's snapshot, so a code change is measured on the very
+ * memory the earlier run read.
+ *
+ * @throws Error when a file the source run recorded is missing
+ */
+export function copySnapshot(fromDir: string, toDir: string, sources: SnapshotSources): void {
+  mkdirSync(toDir, { recursive: true });
+  const files = [PROJECT_SNAPSHOT, ...(sources.global === null ? [] : [GLOBAL_SNAPSHOT])];
+  for (const file of files) {
+    const source = path.join(fromDir, file);
+    if (!existsSync(source)) throw new Error(`the snapshot to copy is missing ${source}`);
+    copyFileSync(source, path.join(toDir, file));
+  }
+}
+
+// ============================================================================
+// A RUN'S MEMORY
+// ============================================================================
+
+export type RunMemory = Readonly<{
+  dbs: SnapshotDbs;
+  /** The surface as the hook injects it, markers included. */
+  surfaceText: string;
+  /** The admitted active memories the surface shows. */
+  surfaceIds: readonly string[];
+  admit: MemoryAdmission;
+}>;
+
+/**
+ * Memory as a run reads it: the surface composed as of `asOf` on `branch`,
+ * and which admitted memories it shows. Closes `dbs` if composing fails.
+ */
+export function runMemoryFrom(
+  dbs: SnapshotDbs,
+  options: Readonly<{ branch: string; asOf: Date; admit: MemoryAdmission }>,
+): RunMemory {
+  try {
+    const surfaceText = wrapInMarkers(
+      composeSurface(dbs.projectDb, dbs.globalDb, options.branch, { admit: options.admit, now: options.asOf }).content,
+    );
+    const active = [...getActiveMemories(dbs.projectDb), ...getActiveMemories(dbs.globalDb)];
+    const surfaceIds = active.filter((m) => options.admit(m) && isInSurface(m, surfaceText)).map((m) => m.id);
+    return { dbs, surfaceText, surfaceIds, admit: options.admit };
+  } catch (error) {
+    dbs.close();
+    throw error;
+  }
+}
+
+/** Open a run's snapshot read-only and compose its surface as of the run's start. */
+export function openRunMemory(options: {
+  readonly snapshotDir: string;
+  readonly sources: SnapshotSources;
+  readonly branch: string;
+  readonly asOf: Date;
+  readonly admit: MemoryAdmission;
+}): RunMemory {
+  return runMemoryFrom(openSnapshot(options.snapshotDir, options.sources), options);
+}
+
+/** The bars a run counts injected restatements by: its own, else the model's calibration. */
+const redundancyBars = (settings: RetrievalSettings): SameFactCosine | null =>
+  tuningOf(settings).distinct ?? ACTIVE_COSINE_CALIBRATION?.distinctRecall ?? null;
+
+/** Injected memories that restate an earlier injected one. */
+const countRedundant = (injected: readonly Memory[], bars: SameFactCosine | null): number =>
+  injected.length - distinctFacts(injected, (m) => m, bars).length;
+
+/** Gather what prompt recall selects from, for one prompt of a run. */
+export const gatherFor = (memory: RunMemory, prompt: string, settings: RetrievalSettings): Promise<GatheredPromptRecall> =>
+  gatherPromptRecall(memory.dbs.projectDb, memory.dbs.globalDb, {
+    prompt,
+    surfaceContent: memory.surfaceText,
+    admit: memory.admit,
+    limit: settings.injectLimit,
+  });
+
+function selectedFrom(gathered: GatheredPromptRecall, settings: RetrievalSettings): readonly Memory[] {
+  switch (gathered.path) {
+    case 'not-run':
+      return [];
+    case 'keyword-fallback':
+      return gathered.memories;
+    case 'semantic':
+      return selectPromptRecall(gathered.inputs, tuningOf(settings));
+    default: {
+      const unreachable: never = gathered;
+      return unreachable;
+    }
+  }
+}
+
+/** What the hook injects: the memory ids, and how many of them restate an earlier one. */
+export type Injected = Readonly<{ memories: readonly string[]; redundant: number }>;
+
+/** What the hook would inject from what was gathered, under `settings`. */
+export function injectedFrom(gathered: GatheredPromptRecall, settings: RetrievalSettings): Injected {
+  const selected = selectedFrom(gathered, settings);
+  return { memories: selected.map((m) => m.id), redundant: countRedundant(selected, redundancyBars(settings)) };
+}
+
+/** What cortex retrieves for one prompt, without the case's id and prompt. */
+type Retrieved = Omit<CaseResult, 'id' | 'prompt'>;
+
+/**
+ * Retrieve for one prompt as the hook (prompt recall) and /recall would.
+ * /recall's own messages are kept out of the eval's output.
+ *
+ * @throws Error when /recall cannot rank at all (not even by keyword)
+ */
+async function retrieve(memory: RunMemory, prompt: string, settings: RetrievalSettings): Promise<Retrieved> {
+  const gathered = await gatherFor(memory, prompt, settings);
+  const injected = injectedFrom(gathered, settings);
+  const ranked = await rankRecall(memory.dbs.projectDb, memory.dbs.globalDb, { query: prompt, limit: settings.rankedLimit }, () => {});
+  if (!ranked.success) throw new Error(`/recall failed: ${ranked.error.type}`);
+  return {
+    inject: { path: gathered.path, memories: injected.memories },
+    ranked: {
+      method: ranked.result.method,
+      memories: ranked.result.results
+        .filter((r) => memory.admit(r.memory))
+        .map((r) => ({ id: r.memory.id, score: r.score })),
+    },
+    redundant: injected.redundant,
+  };
+}
+
+/** Retrieve for every case, one after another: the embedder is one in-process model. */
+export async function retrieveAll(
+  memory: RunMemory,
+  cases: readonly Readonly<{ id: CaseId; prompt: string }>[],
+  settings: RetrievalSettings,
+): Promise<readonly CaseResult[]> {
+  const results: CaseResult[] = [];
+  for (const c of cases) results.push({ id: c.id, prompt: c.prompt, ...(await retrieve(memory, c.prompt, settings)) });
+  return results;
+}
+
+// ============================================================================
+// MEMORY STANDING
+// ============================================================================
+
+type StatusRow = { id: string; status: string };
+type EdgeRow = { source_id: string; target_id: string };
+
+function standingRows(db: Database): readonly [readonly StatusRow[], readonly EdgeRow[]] {
+  return [
+    db.prepare('SELECT id, status FROM memories').all() as StatusRow[],
+    db
+      .prepare(`SELECT source_id, target_id FROM edges WHERE relation_type = 'supersedes' AND status = 'active'`)
+      .all() as EdgeRow[],
+  ];
+}
+
+/**
+ * Where each memory id stands in a run's memory. A memory the run refuses
+ * (an authoring session's) is gone: no retrieval could ever return it.
+ */
+export function memoryStanding(dbs: SnapshotDbs, admit: (id: string) => boolean): (id: string) => MemoryStanding {
+  const status = new Map<string, string>();
+  const replacedBy = new Map<string, string>();
+  for (const db of [dbs.projectDb, dbs.globalDb]) {
+    const [rows, edges] = standingRows(db);
+    for (const row of rows) status.set(row.id, row.status);
+    for (const edge of edges) replacedBy.set(edge.target_id, edge.source_id);
+  }
+  return (id) => {
+    const now = status.get(id);
+    if (now === 'active') return admit(id) ? { kind: 'active' } : { kind: 'gone' };
+    const by = replacedBy.get(id);
+    return now === 'superseded' && by !== undefined ? { kind: 'superseded', by } : { kind: 'gone' };
+  };
+}
+
+/** Any memory of a run's memory by id, whatever its status, as the judge is shown it. */
+export function memoryLookup(dbs: SnapshotDbs): (id: string) => (JudgedMemory & { memory: Memory }) | null {
+  return (id) => {
+    const memory = getMemory(dbs.projectDb, id) ?? getMemory(dbs.globalDb, id);
+    return memory === null
+      ? null
+      : {
+          id: memory.id,
+          memoryType: memory.memory_type,
+          createdAt: memory.created_at,
+          summary: memory.summary,
+          content: memory.content,
+          memory,
+        };
+  };
+}

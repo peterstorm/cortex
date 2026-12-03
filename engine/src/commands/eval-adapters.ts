@@ -83,7 +83,7 @@ export function snapshotMemory({ projectRoot, globalDbPath, snapshotDir }: Snaps
   return sources;
 }
 
-type SnapshotDbs = Readonly<{ projectDb: Database; globalDb: Database; close: () => void }>;
+export type SnapshotDbs = Readonly<{ projectDb: Database; globalDb: Database; close: () => void }>;
 
 /**
  * Open a run's snapshot as its manifest describes it. A run taken with no
@@ -93,7 +93,7 @@ type SnapshotDbs = Readonly<{ projectDb: Database; globalDb: Database; close: ()
  *   file is gone: answering from the project alone would quietly measure less
  *   memory than the run started with.
  */
-function openSnapshot(snapshotDir: string, sources: SnapshotSources): SnapshotDbs {
+export function openSnapshot(snapshotDir: string, sources: SnapshotSources): SnapshotDbs {
   const globalPath = path.join(snapshotDir, GLOBAL_SNAPSHOT);
   if (sources.global !== null && !existsSync(globalPath)) {
     throw new Error(

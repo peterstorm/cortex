@@ -21,7 +21,16 @@ engine/src/
 │   ├── graph.ts        BFS traversal, in-degree centrality, edge sanitization
 │   ├── ranking.ts      Composite rank formula, budget-aware selection
 │   ├── surface.ts      Markdown generation, token estimation, budget allocation
-│   └── decay.ts        Half-life decay, lifecycle transition logic
+│   ├── decay.ts        Half-life decay, lifecycle transition logic
+│   ├── eval-set.ts     /eval: cases, answers, labels (parsing)
+│   ├── eval-rubric.ts  /eval: answer and judge prompts, report
+│   ├── eval-run.ts     /eval: run identity, resume rules, the Llm port
+│   ├── recall-eval.ts      eval-recall: cases, relevance labels, judged labels, supersession
+│   ├── recall-metrics.ts   eval-recall: per-case IR metrics, means, paired bootstrap
+│   ├── recall-judge.ts     eval-recall: relevance judge prompt, reply parsing
+│   ├── recall-eval-run.ts  eval-recall: run manifest, per-case results
+│   ├── recall-report.ts    eval-recall: scoring a run, report, comparison, sweep table
+│   └── recall-bench.ts     eval-recall: benchmark corpus parsing, baseline gate
 │
 ├── infra/          ← I/O boundary. Side effects live here.
 │   ├── db.ts           SQLite CRUD, schema, FTS5, embedding serialization
@@ -49,6 +58,11 @@ engine/src/
 │   ├── traverse.ts     BFS graph walk from memory ID
 │   ├── inspect.ts      Telemetry collection + formatting
 │   ├── show-surface.ts The session's surface, reloaded on a branch switch, and whether that changed it
+│   ├── eval.ts, eval-adapters.ts  /eval: answer and score runs over a memory snapshot
+│   ├── recall-eval.ts         eval-recall: run, pool, judge, report, sweep
+│   ├── recall-eval-adapters.ts  eval-recall: retrieval through the hook's and /recall's own code
+│   ├── recall-eval-cli.ts     eval-recall: argument parsing, handlers
+│   ├── recall-bench.ts        eval-recall: the committed benchmark, in memory
 │   └── backfill.ts     Batch embedding queue processing
 │
 ├── cli.ts          ← Entry point. Thin dispatcher: subcommand → handler.
@@ -512,7 +526,8 @@ SessionStart fast path. Checks cache and serves if fresh (<24h); on cache miss o
 | Locks | `<repository root>/.memory/locks/` (`surface.lock`, and `merge.lock` while stray databases are merged) | Yes |
 | Generation status | `<repository root>/.memory/cortex-status.json` — written by `generate` after each surface build: `last_generation`, `branch`, `memory_count`, `selected_count`, `duration_ms` | Yes |
 | Telemetry | `<repository root>/.memory/telemetry.json` — maintenance cadence state, read and merged by `lifecycle` (`last_lifecycle_at`) and `ai-prune` (`last_ai_prune_at`); also the file `inspect` reads | Yes |
-| Eval | `<repository root>/.memory/eval/` by default, beside the memory it measures (`--dir` overrides) | Yes |
+| Eval | `<repository root>/.memory/eval/` by default, beside the memory it measures (`--dir` overrides); `recall/` holds `eval-recall`'s cases, labels and runs | Yes |
+| Recall benchmark | `engine/eval/recall-bench/` (memories, cases, qrels, `baseline.json`), committed: CI gates on it | No |
 | Pipeline logs | `/tmp/cortex-{extract,backfill,maintenance}.<pid>.log` per session end, `/tmp/cortex-load-surface.<pid>.log` for a failed session start; removed after 7 days | N/A |
 | Pi detached log | `<session directory>/.memory/logs/pi-detached.log` — every detached Pi child, one dated header per run; rotated to `.log.1` past 5 MiB | Yes |
 

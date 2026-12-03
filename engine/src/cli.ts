@@ -31,6 +31,7 @@
  * - load-surface: Surface load cache
  * - entity-query: Entity/fact graph queries
  * - eval: Score agent answers from memory against an eval set
+ * - eval-recall: Score which memories the hook injects and /recall ranks, against relevance labels
  */
 
 import { Database } from 'bun:sqlite';
@@ -116,6 +117,7 @@ import {
   resolveEvalEndpoint,
   snapshotMemory,
 } from './commands/eval-adapters.js';
+import { handleEvalRecall } from './commands/recall-eval-cli.js';
 import { describeEvalSet, type EvalCase, type EvalSettings } from './core/eval-set.js';
 import { renderReport } from './core/eval-rubric.js';
 import { getCurrentBranch } from './infra/git-context.js';
@@ -1451,6 +1453,7 @@ const SUBCOMMANDS = {
   'prompt-recall': () => handlePromptRecall(),
   'entity-query': handleEntityQuery,
   eval: handleEval,
+  'eval-recall': handleEvalRecall,
 } as const satisfies Readonly<Record<string, (args: string[]) => Promise<CommandResult>>>;
 
 type Subcommand = keyof typeof SUBCOMMANDS;

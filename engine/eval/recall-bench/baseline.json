@@ -1,0 +1,23 @@
+{
+  "embedding_model": "minishlab/potion-retrieval-32M",
+  "metrics": {
+    "inject.precision": 0.6667,
+    "inject.recall": 0.1642,
+    "inject.answer_hit": 0.2821,
+    "inject.false_injection": 0.1111,
+    "inject.noise": 0.125,
+    "inject.stale": 0.1042,
+    "inject.redundant": 0,
+    "inject.count": 0.4167,
+    "context.recall": 0.4447,
+    "context.answer_hit": 0.6923,
+    "ranked.recall@5": 0.4039,
+    "ranked.recall@10": 0.423,
+    "ranked.precision@5": 0.2051,
+    "ranked.mrr": 0.5855,
+    "ranked.ndcg@10": 0.4722,
+    "ranked.stale_first": 0.6,
+    "labels.unjudged_injected": 0,
+    "labels.unjudged_top5": 0
+  }
+}
