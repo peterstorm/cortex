@@ -27,6 +27,13 @@
 
 set -euo pipefail
 
+# An extraction child (cortex's own `claude -p` call, marked CORTEX_EXTRACTING=1
+# by engine/src/infra/claude-llm.ts) is cortex asking a model to extract or
+# classify, not a user's session: it gets no memory in its prompt.
+if [[ "${CORTEX_EXTRACTING:-}" == "1" ]]; then
+  exit 0
+fi
+
 # Resolve plugin root (this script is in hooks/scripts/)
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PLUGIN_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"

@@ -1,3 +1,5 @@
+import { isExtractionChild } from './extraction-child.js';
+
 export type CortexShutdownReason = 'quit' | 'reload' | 'new' | 'resume' | 'fork';
 
 /**
@@ -27,5 +29,5 @@ export function shouldRunShutdownPipeline(
   reason: CortexShutdownReason,
   extractionMarker: string | undefined,
 ): boolean {
-  return reason !== 'reload' && extractionMarker !== '1';
+  return reason !== 'reload' && !isExtractionChild(extractionMarker);
 }

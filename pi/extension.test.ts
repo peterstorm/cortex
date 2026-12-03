@@ -255,6 +255,55 @@ describe('Cortex Pi extension shutdown', () => {
   });
 });
 
+// Cortex's own LLM calls run as `pi -p` children marked CORTEX_EXTRACTING=1.
+// Such a child is cortex asking a model to extract or classify, not a user's
+// session: memory in its prompt is noise, and its prompt is not a question to
+// recall against.
+describe('Cortex Pi extension in an extraction child', () => {
+  it('leaves the agent start alone: no surface, no recall, no system prompt addition', async () => {
+    const cwd = tempProject();
+    mkdirSync(join(cwd, '.claude'), { recursive: true });
+    writeFileSync(join(cwd, '.claude', 'cortex-memory.local.md'), 'Recall: a surface the child must not get');
+    const cli = fakeCli();
+    cli.answerWith({ ok: true, output: '<!-- CORTEX_RECALL_START -->\n- [gotcha] x\n<!-- CORTEX_RECALL_END -->' });
+    const handlers = registerHandlers(cli.runner);
+    process.env.CORTEX_EXTRACTING = '1';
+
+    const result = await handlers.get('before_agent_start')?.({ systemPrompt: 'extract memories', prompt: 'the transcript' }, { cwd });
+
+    expect(result).toBeUndefined();
+    expect(cli.runs).toHaveLength(0);
+  });
+
+  it('refreshes no surface at session start', async () => {
+    const cli = fakeCli();
+    const handlers = registerHandlers(cli.runner);
+    process.env.CORTEX_EXTRACTING = '1';
+
+    await handlers.get('session_start')?.({}, sessionContext(tempProject()));
+
+    expect(cli.detached).toHaveLength(0);
+  });
+
+  it('a user session still gets both', async () => {
+    const cwd = tempProject();
+    mkdirSync(join(cwd, '.claude'), { recursive: true });
+    writeFileSync(join(cwd, '.claude', 'cortex-memory.local.md'), 'Recall: the surface');
+    const cli = fakeCli();
+    const handlers = registerHandlers(cli.runner);
+    delete process.env.CORTEX_EXTRACTING;
+
+    await handlers.get('session_start')?.({}, sessionContext(cwd));
+    const result = (await handlers.get('before_agent_start')?.({ systemPrompt: 'base', prompt: 'what did we decide?' }, { cwd })) as {
+      message?: { content: string };
+    };
+
+    expect(cli.detached.map((c) => c.args[0])).toEqual(['load-surface']);
+    expect(cli.runs.map((c) => c.args[0])).toEqual(['prompt-recall']);
+    expect(result.message?.content).toContain('Recall: the surface');
+  });
+});
+
 describe('Cortex Pi extension diagnostics and surface contract', () => {
   it('shows cortex-status CLI failures as errors instead of no-data info', async () => {
     const cli = fakeCli();
