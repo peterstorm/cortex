@@ -107,3 +107,45 @@ Each runs with `defectFamily: not-required`. Paths outside a run's frozen scope 
 - `rf-recall-eval-44-core-fix`
 - `rf-recall-eval-44-shell-fix`
 - `rf-recall-eval-44-docs-fix`
+
+## Round 2: successor reviews (requested: "do another run")
+
+Branch `feat/recall-eval` at 71cd2ab. Each round-1 run has an explicit successor that carries every finding forward, with the round-1 policy selected. The scopes are the round-1 scopes plus the files round 1 added:
+
+| Successor run | Predecessor | Policy selected | Scope added |
+|---|---|---|---|
+| `rf-recall-eval-44-core-r2` | `rf-recall-eval-44-core` | `rf-recall-eval-44-core-policy` (e5a3cba3…) | `engine/src/core/prompt-recall-tuning.ts` |
+| `rf-recall-eval-44-shell-r2` | `rf-recall-eval-44-shell` | `rf-recall-eval-44-shell-policy` (be1c8882…) | `engine/src/commands/eval-files.ts` |
+| `rf-recall-eval-44-docs-r2` | `rf-recall-eval-44-docs` | `rf-recall-eval-44-docs-policy` (f150526f…) | none |
+
+**What the engine observed:**
+- No new findings, no surviving critical and no refuted critical.
+- Docs: all 4 findings were resolved, because every docs reviewer said `repaired`.
+- Core and shell: 22 and 21 advisories remain. Resolution needs every reviewer to say `repaired`, and most reviewers retained findings outside their remit.
+
+**What reviewers reported** (DECLARED by them):
+- Core type-design-analyzer said two round-1 findings are still present.
+  - `6f5e7145`: memory ids and judge keys are bare strings.
+  - `c8698f6d`: mergeLabelSources documents one current judgement per memory but does not enforce it.
+
+**Round-2 policy (DECLARED, published):**
+
+| Run | Policy run | Digest | Decisions |
+|---|---|---|---|
+| core | `rf-recall-eval-44-core-r2-policy` | ec7ee0e5… | 20 accepted, 2 deferred |
+| shell | `rf-recall-eval-44-shell-r2-policy` | b44c4b10… | 21 accepted |
+| docs | `rf-recall-eval-44-docs-r2-policy` | fce33689… | 4 accepted |
+
+- `6f5e7145` moves to deferred. Its BenchStanding half was fixed in 62e4c31. Branding `Memory.id` is a cortex-wide change, since ids are plain strings in core/types.ts and every database read.
+- `c8698f6d` stays accepted, with a completed fix.
+- Every other decision carries over from round 1.
+
+**Accepted fix (c8698f6d):**
+- `CurrentJudgements` is a brand over `readonly JudgedLabel[]`.
+- Only `currentJudgements` mints it, and `mergeLabelSources` requires it.
+- Tests:
+  - A property test checks that `currentJudgements` keeps at most one judgement per memory.
+  - The mergeLabelSources tests build their judge input through `currentJudgements`.
+  - An `@ts-expect-error` pin fails the typecheck if a raw array is ever accepted again.
+
+**Remediation:** `rf-recall-eval-44-core-r2-fix` (source `rf-recall-eval-44-core-r2`, `defectFamily: not-required`, supportPaths: this plan). Shell and docs need no remediation: no fix follows their decisions.

@@ -369,8 +369,11 @@ describe('resolveLabels', () => {
 
 describe('mergeLabelSources', () => {
   const humanArb = labelledArb.map((labelled) => labelled.map((l) => ({ case: caseId('c1'), ...l })));
+  /** The judge's current labels for c1, built the only way there is: through currentJudgements. */
+  const current = (labels: readonly JudgedLabel[]) =>
+    currentJudgements(labels, caseId('c1'), (memory) => labels.find((l) => l.memory === memory)?.key ?? null);
   const judgedArb = labelledArb.map((labelled) =>
-    labelled.map((l, i) => judged(judgedRow({ ...l, key: `k${i}` }))),
+    current(labelled.map((l) => judged(judgedRow({ ...l, key: `k-${l.memory}` })))),
   );
 
   test('where a person label lands, it stands, whatever the judge said anywhere (property)', () => {
@@ -400,7 +403,7 @@ describe('mergeLabelSources', () => {
   test('a person calling a memory irrelevant overrules the judge calling it an answer', () => {
     const merged = mergeLabelSources(
       [{ case: caseId('c1'), memory: 'm1', relevance: 'irrelevant' }],
-      [judged(judgedRow({ memory: 'm1', relevance: 'answers' }))],
+      current([judged(judgedRow({ memory: 'm1', relevance: 'answers' }))]),
       ALL_ACTIVE,
       'pooled',
     );
@@ -410,17 +413,24 @@ describe('mergeLabelSources', () => {
   test("a judge label on a superseded memory does not outrank a person's label on its replacement", () => {
     const merged = mergeLabelSources(
       [{ case: caseId('c1'), memory: 'new', relevance: 'irrelevant' }],
-      [judged(judgedRow({ memory: 'old', relevance: 'answers' }))],
+      current([judged(judgedRow({ memory: 'old', relevance: 'answers' }))]),
       standingOf({ old: 'new', new: 'active' }),
       'pooled',
     );
     expect(merged).toEqual({ completeness: 'pooled', labels: new Map([['new', 'irrelevant']]), gone: [] });
   });
 
+  test("takes the judge's labels only as currentJudgements made them", () => {
+    const raw = [judged(judgedRow({ memory: 'm1', key: 'k1' })), judged(judgedRow({ memory: 'm1', key: 'k2' }))];
+    // @ts-expect-error two judgements of one memory are not a CurrentJudgements
+    mergeLabelSources([], raw, ALL_ACTIVE, 'pooled');
+    expect(current(raw)).toHaveLength(1);
+  });
+
   test('labels that resolve to nothing are listed as gone, from either source', () => {
     const merged = mergeLabelSources(
       [{ case: caseId('c1'), memory: 'archived', relevance: 'answers' }],
-      [judged(judgedRow({ memory: 'pruned', relevance: 'related' }))],
+      current([judged(judgedRow({ memory: 'pruned', relevance: 'related' }))]),
       standingOf({}),
       'pooled',
     );
@@ -437,12 +447,13 @@ describe('currentJudgements', () => {
     .array(fc.constantFrom<string | null>('k1', 'k2', 'k3', null), { minLength: MEMORY_IDS.length, maxLength: MEMORY_IDS.length })
     .map((keys) => (memory: string) => keys[MEMORY_IDS.indexOf(memory)] ?? null);
 
-  test("keeps the case's latest judgement under each key, and only those under today's key (property)", () => {
+  test("keeps the case's latest judgement under each key, only those under today's key, so one per memory (property)", () => {
     fc.assert(
       fc.property(judgementsArb, keyTodayArb, (all, keyToday) => {
         const current = currentJudgements(all, caseId('c1'), keyToday);
         const latest = latestJudgements(all.filter((l) => l.case === 'c1'));
-        expect(current).toEqual(latest.filter((l) => l.key === keyToday(l.memory)));
+        expect([...current]).toEqual(latest.filter((l) => l.key === keyToday(l.memory)));
+        expect(new Set(current.map((l) => l.memory)).size).toBe(current.length);
         for (const l of current) expect(l.case).toBe(caseId('c1'));
       }),
     );
@@ -450,13 +461,13 @@ describe('currentJudgements', () => {
 
   test('a memory that cannot be read has no current judgement', () => {
     const label = judged(judgedRow({ memory: 'm1', key: 'k1' }));
-    expect(currentJudgements([label], caseId('c1'), () => null)).toEqual([]);
+    expect([...currentJudgements([label], caseId('c1'), () => null)]).toEqual([]);
   });
 
   test('a judgement under a key the prompt or memory has since moved on from is not current', () => {
     const label = judged(judgedRow({ memory: 'm1', key: 'k1' }));
-    expect(currentJudgements([label], caseId('c1'), () => 'k2')).toEqual([]);
-    expect(currentJudgements([label], caseId('c1'), () => 'k1')).toEqual([label]);
+    expect([...currentJudgements([label], caseId('c1'), () => 'k2')]).toEqual([]);
+    expect([...currentJudgements([label], caseId('c1'), () => 'k1')]).toEqual([label]);
   });
 });
 
