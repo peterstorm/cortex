@@ -76,4 +76,8 @@ bun ${CLAUDE_PLUGIN_ROOT}/engine/src/cli.ts eval-recall bench [--write-baseline]
 - A `<- N% of injected memories are unjudged` or `<- N% of /recall's top 5 is unjudged` flag fires when over 20% of what was retrieved is unlabelled. The scores are then guesses: run `judge`, or label by hand, first.
 - A `<- the runs differ in memory AND code` flag means the change can't be put down to either. Re-run with `--memory-from`.
 - A `<- the runs read the same memory with the same code` flag means any difference is noise.
-- A `<- N case(s) recalled through keyword-fallback` flag means the embedder was unavailable for those cases, so they are not like for like.
+- A `<- N case(s) recalled through keyword-fallback (<reason>)` flag means the embedder or a database read failed for those cases, with the error in parentheses. They are not like for like.
+- A comparison's `n` column counts the cases both runs scored on that metric. A `<- scored in <run> only` flag names cases left out of the change because the other run did not score them.
+- `sweep` names the cases it left out (edited since the run, or missing from it) and the ones that fell back to keyword search, which no threshold moves.
+- `judge` names pooled memories the run's snapshot cannot show. They stay unjudged.
+- `bench` ends with `baseline: held`, `written`, `REGRESSED` (it lists the metrics) or `NOT CHECKED, the run is degraded`. The last means a case fell back, was left out, or lost a label. The baseline is then neither checked nor written. A metric the run produces with no baseline value also counts as a regression.

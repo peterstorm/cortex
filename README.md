@@ -99,7 +99,7 @@ Then install engine dependencies inside the installed plugin's `engine/` directo
 | `/prune` | AI-powered pruning pass | Periodically to keep memory lean and high-signal |
 | `/index-code` | Pair prose with source code | When important code is written — creates a searchable code memory |
 | `/eval <validate\|answer\|score>` | Score agent answers from memory against a test set of real cases | Before and after any change to extraction, ranking or pruning |
-| `/eval-recall <validate\|run\|judge\|report\|sweep\|bench>` | Score which memories the hook injects and `/recall` ranks, against relevance labels | Before and after any change to retrieval, its thresholds or the embedder |
+| `/eval-recall <validate\|run\|pool\|judge\|report\|sweep\|bench>` | Score which memories the hook injects and `/recall` ranks, against relevance labels | Before and after any change to retrieval, its thresholds or the embedder |
 
 ### `/remember`
 
@@ -162,6 +162,7 @@ Cortex follows a **Functional Core / Imperative Shell** design:
 │  eval-set.ts    Eval cases, answers, labels (parsing) │
 │  eval-rubric.ts Answer/judge prompts, report          │
 │  eval-run.ts    Run identity, resume rules, ports     │
+│  prompt-recall-tuning.ts  Prompt recall thresholds    │
 │  recall-eval.ts      Recall cases, labels, supersession│
 │  recall-metrics.ts   IR metrics, paired bootstrap      │
 │  recall-judge.ts     Relevance judge prompt + reply    │
@@ -191,6 +192,7 @@ Cortex follows a **Functional Core / Imperative Shell** design:
 │  forget.ts, consolidate.ts, lifecycle.ts, ai-prune.ts │
 │  index-code.ts, backfill.ts, semantic-edges.ts,       │
 │  inspect.ts, traverse.ts, eval.ts, eval-adapters.ts   │
+│  eval-files.ts                                        │
 │  recall-eval.ts, recall-eval-adapters.ts,             │
 │  recall-eval-cli.ts, recall-bench.ts                  │
 └───────────────────────────────────────────────────────┘
@@ -546,9 +548,9 @@ A case kind (`exact`, `paraphrase`, `several`, `distractor`, `changed`, `cross_s
 recall/cases.jsonl              {"id": "r01", "split": "practice", "kind": "changed", "prompt": "..."}
 recall/labels.jsonl             your labels: {"case": "r01", "memory": "<id>", "relevance": "answers"}
 recall/judged.jsonl             the judge's labels, appended by `judge`
-recall/runs/<run>/run.json      snapshot digests, branch, settings, embedding model, cortex commit
+recall/runs/<run>/run.json      sha256 snapshot digests, branch, settings, embedding model, cortex commit
 recall/runs/<run>/memory/       the VACUUM INTO snapshot the run read
-recall/runs/<run>/results.jsonl per case: the injected ids and the ranked ids with scores
+recall/runs/<run>/results.jsonl per case: the injected ids (on keyword-fallback, with why recall degraded) and the ranked ids with scores
 recall/runs/<run>/surface.json  the memory ids the run's surface shows
 ```
 
@@ -568,24 +570,24 @@ bun engine/src/cli.ts eval-recall sweep base --cwd=<project>        # each thres
 ```
 
 **How labels stay honest.**
-- *Pooling.* Nobody labels every memory against every prompt. `pool` and `judge` take what a run actually showed (the injected block and `/recall`'s top `--depth`, default 10), minus what is labelled. `nothing` cases are never pooled: anything shown for them is noise. Unlabelled memories count as **unjudged**, never as irrelevant, and the report says how many there are.
+- *Pooling.* Nobody labels every memory against every prompt. `pool` and `judge` take what a run actually showed (the injected block and `/recall`'s top `--depth`, 1-50, default 10), minus what is labelled. `nothing` cases are never pooled: anything shown for them is noise. Unlabelled memories count as **unjudged**, never as irrelevant, and the report says how many there are. A pooled memory the run's snapshot cannot show the judge is named and stays unjudged.
 - *The judge* (`CORTEX_EVAL_JUDGE_*`, as for `/eval`) sees a case's whole pool in one call, oldest first, because telling `stale` from `answers` takes seeing the newer memory beside the older one. A reply that skips, repeats or invents a memory is refused whole and retried next time. Each verdict is stored per memory under the hash of the rubric, the prompt and that memory's text: editing the prompt or the memory asks again; `--fresh` asks again for everything. **Judging sends prompts and memory text to that endpoint**; the command says which before it sends.
-- *Your labels win.* A label in `labels.jsonl` beats the judge's for the same pair. Spot-check the judge there.
+- *Your labels win.* A label in `labels.jsonl` beats the judge's for the same pair, and through supersession too: each source is resolved to the active memories on its own, so the judge's label on an old memory cannot outrank yours on the memory that replaced it. Spot-check the judge there.
 - *Supersession.* A label on a memory that consolidation or `dedupe` has since superseded follows the `supersedes` edges to the memory that replaced it. When two labels land on one memory, the stronger one stands. A labelled memory that is gone (archived, pruned) is counted and reported.
 
 **Comparability, enforced.**
 - A run is never resumed or rewritten. Retrieval takes seconds, so a new measurement is a new run name. A run that died before writing `run.json` is cleared and started again.
 - `--memory-from=<run>` copies that run's snapshot, so a code change is measured on byte-identical memory (the snapshot digests prove it). The comparison names what differs (memory, commit, embedding model, each setting) and flags two runs that differ in both memory and code (the change can't be put down to either), or in neither (any change is noise).
-- A comparison is paired per case: each metric's change has a 95% bootstrap interval (2000 resamples, fixed seed), and it is marked better/WORSE only when the interval excludes 0. Read `held_out`: `practice` is what gets tuned.
+- A comparison is paired per case: each metric's change has a 95% bootstrap interval (2000 resamples, fixed seed), and it is marked better/WORSE only when the interval excludes 0. The `n` column counts the cases both runs scored on that metric; a case only one run scored is named and left out of the change. Read `held_out`: `practice` is what gets tuned.
 - A case whose prompt was edited after a run is left out of that run's scores and named.
-- `sweep` re-selects every case's injected block under each threshold (`floor`, `band`, `keywordFloor`, `semanticLimit`), one axis at a time around today's values, from one gathering per case. It sweeps `practice` unless told otherwise. Confirm a winner on `held_out` with a real run before changing a constant.
+- `sweep` re-selects every case's injected block under each threshold (`floor`, `band`, `keywordFloor`, `semanticLimit`), one axis at a time around today's values, from one gathering per case. It sweeps `practice` unless told otherwise. A case edited since the run, or missing from it, is left out and named; a case whose gathering fell back to keyword search is named too, because no threshold moves it. At today's values a sweep scores exactly what the run recorded. Confirm a winner on `held_out` with a real run before changing a constant.
 
-**The benchmark: a CI gate on synthetic memory.** `engine/eval/recall-bench/` holds a committed corpus: 120 memories of a fictional project, among them restatements, values that changed, superseded memories and distractors full of generic words. It also holds 48 prompts across every kind (16 held out) and a *complete* answer key: any memory a case's labels don't name is irrelevant to it, so nothing is unjudged. `recall-bench.e2e.test.ts` embeds it with the real model, retrieves through today's code, and fails if any metric moves the wrong way by more than 0.02 from `baseline.json`. After a deliberate change, accept the new numbers with `bun engine/src/cli.ts eval-recall bench --write-baseline` and commit the baseline with the change. `eval-recall bench` prints the full report.
+**The benchmark: a CI gate on synthetic memory.** `engine/eval/recall-bench/` holds a committed corpus: 120 memories of a fictional project, among them restatements, values that changed, superseded memories and distractors full of generic words. It also holds 48 prompts across every kind (16 held out) and a *complete* answer key: any memory a case's labels don't name is irrelevant to it, so nothing is unjudged. `recall-bench.e2e.test.ts` embeds it with the real model, retrieves through today's code, and fails if any metric moves the wrong way by more than 0.02 from `baseline.json`, or if the run produces a metric the baseline has no value for. A degraded run (a case recalled through keyword-fallback, left out, or a label gone) measured something other than the corpus: `eval-recall bench` then neither checks nor writes the baseline, and fails. After a deliberate change, accept the new numbers with `bun engine/src/cli.ts eval-recall bench --write-baseline` and commit the baseline with the change. `eval-recall bench` prints the full report.
 
-What the benchmark says today:
-- **Exact prompts:** the answer is in context for every one (`context.answer_hit` 1.0) and `/recall` ranks it first (MRR 1.0).
-- **Paraphrases:** neither the hook nor `/recall` finds a single answer (`inject.answer_hit`, `ranked.recall@5` and MRR all 0). The one answer in context (`context.answer_hit` 0.13) is there because the surface already showed it. With potion-retrieval-32M, the static model, a paraphrase's cosine to its answer is about 0.26–0.30, below both the hook's floor (0.48) and `/recall`'s (0.35).
-- **Changed values:** an outdated memory that nothing superseded outranks the current one in 5 of 6 such cases (`ranked.stale_first` 0.83). This is the case `dedupe` and consolidation exist for.
+What the benchmark says today. The all-case numbers are `baseline.json`; the per-kind ones are the by-kind table of `eval-recall bench`, which that file does not hold:
+- **Exact prompts:** the answer is in context for every one (`context.answer_hit` 1.0 for the kind) and `/recall` ranks it first (MRR 1.0 for the kind).
+- **Paraphrases:** neither the hook nor `/recall` finds a single answer (`inject.answer_hit`, `ranked.recall@5` and MRR all 0 for the kind). The one answer in context (`context.answer_hit` 0.13 for the kind) is there because the surface already showed it. With potion-retrieval-32M, the static model, a paraphrase's cosine to its answer is about 0.26–0.30, below both the hook's floor (0.48) and `/recall`'s (0.35).
+- **Changed values:** an outdated memory that nothing superseded outranks the current one in 5 of the 6 `changed` cases (`ranked.stale_first` 0.83 for the kind). Over all 10 cases that have a stale memory it is 6 of 10, the 0.6 in `baseline.json`. This is the case `dedupe` and consolidation exist for.
 
 ## Configuration
 

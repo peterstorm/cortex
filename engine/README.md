@@ -25,12 +25,13 @@ engine/src/
 │   ├── eval-set.ts     /eval: cases, answers, labels (parsing)
 │   ├── eval-rubric.ts  /eval: answer and judge prompts, report
 │   ├── eval-run.ts     /eval: run identity, resume rules, the Llm port
-│   ├── recall-eval.ts      eval-recall: cases, relevance labels, judged labels, supersession
+│   ├── prompt-recall-tuning.ts  the thresholds prompt recall selects by (the hook and eval-recall share the type)
+│   ├── recall-eval.ts      eval-recall: cases, relevance labels, judged labels, supersession, pool depth
 │   ├── recall-metrics.ts   eval-recall: per-case IR metrics, means, paired bootstrap
 │   ├── recall-judge.ts     eval-recall: relevance judge prompt, reply parsing
-│   ├── recall-eval-run.ts  eval-recall: run manifest, per-case results
+│   ├── recall-eval-run.ts  eval-recall: run manifest, settings field table, per-case results
 │   ├── recall-report.ts    eval-recall: scoring a run, report, comparison, sweep table
-│   └── recall-bench.ts     eval-recall: benchmark corpus parsing, baseline gate
+│   └── recall-bench.ts     eval-recall: benchmark corpus parsing, baseline gate, bench verdict
 │
 ├── infra/          ← I/O boundary. Side effects live here.
 │   ├── db.ts           SQLite CRUD, schema, FTS5, embedding serialization
@@ -59,6 +60,7 @@ engine/src/
 │   ├── inspect.ts      Telemetry collection + formatting
 │   ├── show-surface.ts The session's surface, reloaded on a branch switch, and whether that changed it
 │   ├── eval.ts, eval-adapters.ts  /eval: answer and score runs over a memory snapshot
+│   ├── eval-files.ts       both evals: parsed reads, appended rows, atomic writes, sha256
 │   ├── recall-eval.ts         eval-recall: run, pool, judge, report, sweep
 │   ├── recall-eval-adapters.ts  eval-recall: retrieval through the hook's and /recall's own code
 │   ├── recall-eval-cli.ts     eval-recall: argument parsing, handlers
