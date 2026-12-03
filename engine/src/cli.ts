@@ -32,6 +32,7 @@
  * - entity-query: Entity/fact graph queries
  * - eval: Score agent answers from memory against an eval set
  * - eval-recall: Score which memories the hook injects and /recall ranks, against relevance labels
+ * - eval-turns: Score what conversations accumulate turn by turn: the committed benchmark, and real transcripts
  */
 
 import { Database } from 'bun:sqlite';
@@ -118,6 +119,7 @@ import {
   snapshotMemory,
 } from './commands/eval-adapters.js';
 import { handleEvalRecall } from './commands/recall-eval-cli.js';
+import { handleEvalTurns } from './commands/turn-eval-cli.js';
 import { describeEvalSet, type EvalCase, type EvalSettings } from './core/eval-set.js';
 import { renderReport } from './core/eval-rubric.js';
 import { getCurrentBranch } from './infra/git-context.js';
@@ -1454,6 +1456,7 @@ const SUBCOMMANDS = {
   'entity-query': handleEntityQuery,
   eval: handleEval,
   'eval-recall': handleEvalRecall,
+  'eval-turns': handleEvalTurns,
 } as const satisfies Readonly<Record<string, (args: string[]) => Promise<CommandResult>>>;
 
 type Subcommand = keyof typeof SUBCOMMANDS;

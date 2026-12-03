@@ -10,7 +10,7 @@
  * runs today's hook and /recall code, not a model of them.
  *
  * baseline.json holds each metric's score over all cases when it was last
- * accepted. The benchmark test fails when a metric moves the wrong way by
+ * accepted, and the embedding model it was measured with. The benchmark test fails when a metric moves the wrong way by
  * more than BASELINE_TOLERANCE; `eval-recall bench --write-baseline`
  * accepts the current scores after a deliberate change.
  *
@@ -24,12 +24,12 @@ import { LOCAL_EMBED_MODEL } from '../config.js';
 import { admitAll } from '../core/admission.js';
 import { parseJsonl, type RunName } from '../core/eval-set.js';
 import { buildEmbeddingText } from '../core/extraction.js';
+import { baselineToText } from '../core/metric-gate.js';
 import {
-  baselineToText,
   danglingReferences,
   parseBaseline,
   parseBenchMemoryRow,
-  type Baseline,
+  type BaselineFile,
   type Bench,
 } from '../core/recall-bench.js';
 import { parseHumanLabels, parseRecallCases, resolveLabels, type RecallCase } from '../core/recall-eval.js';
@@ -153,12 +153,12 @@ export const renderBench = (scored: ScoredRun): string => renderRunReport(benchM
 
 const baselinePath = (dir: string = BENCH_DIR): string => path.join(dir, 'baseline.json');
 
-export function writeBaseline(baseline: Baseline, file: string = baselinePath()): void {
-  writeFileSync(file, baselineToText(baseline, LOCAL_EMBED_MODEL));
+export function writeBaseline(baseline: BaselineFile, file: string = baselinePath()): void {
+  writeFileSync(file, baselineToText(baseline));
 }
 
 /** @throws Error when the file is missing or malformed */
-export function readBaseline(file: string = baselinePath()): Baseline {
+export function readBaseline(file: string = baselinePath()): BaselineFile {
   if (!existsSync(file)) throw new Error(`${file} does not exist; run \`eval-recall bench --write-baseline\``);
   return readParsed(file, parseBaseline);
 }

@@ -4,8 +4,6 @@ import { gainOf, isRelevant, RELEVANCES, type Relevance } from './recall-eval.js
 import {
   bootstrapInterval,
   dcg,
-  FLOAT_EPSILON,
-  improvement,
   isRelevantJudgement,
   judgeBy,
   meanOf,
@@ -20,6 +18,7 @@ import {
   summarize,
   type Judgement,
 } from './recall-metrics.js';
+import { FLOAT_EPSILON } from './metric-gate.js';
 import {
   caseLabels,
   caseMetricsListArb,
@@ -396,23 +395,6 @@ describe('isRelevantJudgement', () => {
   test('counts exactly the relevant labels, never an unjudged memory', () => {
     const judgements: readonly Judgement[] = [...RELEVANCES, 'unjudged'];
     expect(judgements.filter(isRelevantJudgement)).toEqual(RELEVANCES.filter((r: Relevance) => isRelevant(r)));
-  });
-});
-
-describe('metricById and improvement', () => {
-  test('every metric is found by its own id; an unknown id is not', () => {
-    for (const metric of METRICS) expect(metricById(metric.id)).toBe(metric);
-    expect(metricById('ranked.recall@7')).toBeUndefined();
-  });
-
-  test("an improvement is the change in the metric's better direction (property)", () => {
-    fc.assert(
-      fc.property(fc.constantFrom(...METRICS), fc.double({ min: -1, max: 1, noNaN: true }), (metric, delta) => {
-        const gain = improvement(metric, delta);
-        expect(Math.abs(gain)).toBe(Math.abs(delta));
-        expect(gain > 0).toBe(metric.better === 'higher' ? delta > 0 : delta < 0);
-      }),
-    );
   });
 });
 

@@ -5,7 +5,8 @@
  *
  * The eval measures the reads cortex really makes, so the retriever calls
  * the same functions the hook and /recall do (gatherPromptRecall +
- * selectPromptRecall, rankRecall, composeSurface), never a copy of them.
+ * selectPromptRecall + formatPromptRecall, rankRecall, composeSurface),
+ * never a copy of them.
  *
  * Imperative shell — every function here does I/O.
  */
@@ -30,6 +31,7 @@ import { sha256 } from './eval-files.js';
 import { composeSurface } from './generate.js';
 import {
   DEFAULT_PROMPT_RECALL_TUNING,
+  formatPromptRecall,
   gatherPromptRecall,
   isInSurface,
   PROMPT_RECALL_LIMIT,
@@ -146,7 +148,7 @@ const countRedundant = (injected: readonly Memory[], bars: SameFactCosine | null
   injected.length - distinctFacts(injected, (m) => m, bars).length;
 
 /** Gather what prompt recall selects from, for one prompt of a run. */
-export const gatherFor = (memory: RunMemory, prompt: string, settings: RetrievalSettings): Promise<GatheredPromptRecall> =>
+const gatherFor = (memory: RunMemory, prompt: string, settings: RetrievalSettings): Promise<GatheredPromptRecall> =>
   gatherPromptRecall(memory.dbs.projectDb, memory.dbs.globalDb, {
     prompt,
     surfaceContent: memory.surfaceText,
@@ -165,12 +167,29 @@ export async function gatherAll(
   return gathered;
 }
 
-function selectedFrom(gathered: GatheredPromptRecall, settings: RetrievalSettings): readonly Memory[] {
+/** The memories the hook would inject from what was gathered, under `settings`, best first. */
+function selectedMemories(gathered: GatheredPromptRecall, settings: RetrievalSettings): readonly Memory[] {
   return match(gathered)
     .with({ path: 'not-run' }, () => [])
     .with({ path: 'keyword-fallback' }, ({ memories }) => memories)
     .with({ path: 'semantic' }, ({ inputs }) => selectPromptRecall(inputs, settings))
     .exhaustive();
+}
+
+/**
+ * What the hook injects for one prompt: the memories, best first, the block
+ * as the hook formats it, the block's size, and why recall fell back to
+ * keyword search when it did (null when it ran on the embedder). The turn
+ * benchmark and the observed replay both ask here, so both measure the one
+ * path the hook takes.
+ */
+export type HookInjection = Readonly<{ memories: readonly Memory[]; block: string; bytes: number; fallback: string | null }>;
+
+export async function injectionFor(memory: RunMemory, prompt: string, settings: RetrievalSettings): Promise<HookInjection> {
+  const gathered = await gatherFor(memory, prompt, settings);
+  const memories = selectedMemories(gathered, settings);
+  const block = formatPromptRecall(memories);
+  return { memories, block, bytes: Buffer.byteLength(block, 'utf8'), fallback: gathered.path === 'keyword-fallback' ? gathered.reason : null };
 }
 
 /** The path that chose what was injected, and why it degraded when it did. */
@@ -182,7 +201,7 @@ export type Injected = Readonly<{ memories: readonly string[]; redundant: number
 
 /** What the hook would inject from what was gathered, under `settings`. */
 export function injectedFrom(gathered: GatheredPromptRecall, settings: RetrievalSettings): Injected {
-  const selected = selectedFrom(gathered, settings);
+  const selected = selectedMemories(gathered, settings);
   return { memories: selected.map((m) => m.id), redundant: countRedundant(selected, redundancyBars(settings)) };
 }
 

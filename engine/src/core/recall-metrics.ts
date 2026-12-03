@@ -19,7 +19,8 @@
  */
 
 import type { CaseId, Split } from './eval-set.js';
-import { gainOf, isRelevant, type CaseLabels, type RecallCaseKind, type Relevance } from './recall-eval.js';
+import { FLOAT_EPSILON, gainOf } from './metric-gate.js';
+import { gainOf as relevanceGain, isRelevant, type CaseLabels, type RecallCaseKind, type Relevance } from './recall-eval.js';
 
 // ============================================================================
 // WHAT A RUN OBSERVED
@@ -39,12 +40,6 @@ export type Judgement = Relevance | 'unjudged';
 
 /** A judgement that counts toward recall: answering or related, never unjudged. */
 export const isRelevantJudgement = (judgement: Judgement): boolean => judgement !== 'unjudged' && isRelevant(judgement);
-
-/**
- * How close two means may sit and still be the same number: far below the
- * 1e-4 grid baselines and reports round to, far above floating-point error.
- */
-export const FLOAT_EPSILON = 1e-9;
 
 /** How a case's labels judge a memory: unlabelled is irrelevant in a complete set, unjudged in a pooled one. */
 export const judgeBy =
@@ -92,7 +87,8 @@ export type CaseMetrics = Readonly<{
   }>;
 }>;
 
-const ratio = (part: number, whole: number): number | null => (whole === 0 ? null : part / whole);
+/** part / whole, or null when there is no whole to take a share of. */
+export const ratio = (part: number, whole: number): number | null => (whole === 0 ? null : part / whole);
 
 /** Discounted cumulative gain of gains in rank order. */
 export function dcg(gains: readonly number[]): number {
@@ -135,8 +131,8 @@ function rankedMetrics(ranked: readonly string[], labels: CaseLabels, relevantCo
     mrr: reciprocalRank(judged, relevantCount),
     ndcg10: ndcgAt(
       10,
-      judged.map((j) => (j === 'unjudged' ? 0 : gainOf(j))),
-      [...labels.labels.values()].map(gainOf),
+      judged.map((j) => (j === 'unjudged' ? 0 : relevanceGain(j))),
+      [...labels.labels.values()].map(relevanceGain),
     ),
     staleFirst: staleFirst(judged, labels),
     unjudgedTop5: ratio(top5.filter((j) => j === 'unjudged').length, top5.length),
@@ -254,9 +250,6 @@ export function metricById(id: string): MetricDef | undefined {
   return METRIC_BY_ID.get(id);
 }
 
-/** How much a change of `delta` improved `metric`: positive is better, by the metric's own direction. */
-export const improvement = (metric: MetricDef, delta: number): number => (metric.better === 'higher' ? delta : -delta);
-
 // ============================================================================
 // AGGREGATION
 // ============================================================================
@@ -346,7 +339,7 @@ export function pairedChange(
     if (vb !== null && va !== null) deltas.push(va - vb);
   }
   const interval = bootstrapInterval(deltas);
-  const gains = deltas.map((d) => improvement(metric, d));
+  const gains = deltas.map((d) => gainOf(metric.better, d));
   return {
     n: deltas.length,
     delta: meanOf(deltas).mean,

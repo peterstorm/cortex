@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { parseRunName } from '../core/eval-set.js';
 import { MAX_POOL_DEPTH } from '../core/recall-eval.js';
 import { BENCH_RUN } from './recall-bench.js';
-import { benchResult, EVAL_RECALL_USAGE, handleEvalRecall, parseEvalRecallArgs } from './recall-eval-cli.js';
+import { EVAL_RECALL_USAGE, handleEvalRecall, parseEvalRecallArgs } from './recall-eval-cli.js';
 
 const CWD = '/work/harbor';
 const parse = (...args: string[]) => parseEvalRecallArgs(args, CWD);
@@ -61,27 +61,6 @@ describe('parseEvalRecallArgs', () => {
     ['an unknown split', ['sweep', 'a', '--split=test'], '--split must be practice, held_out or all'],
   ])('refuses %s, saying why', (_, args, message) => {
     expect(parseEvalRecallArgs(args, CWD)).toEqual(expect.stringContaining(message));
-  });
-});
-
-describe('benchResult', () => {
-  const REPORT = 'the report';
-
-  test('a held or written baseline succeeds, the verdict after the report', () => {
-    expect(benchResult({ kind: 'held' }, REPORT)).toEqual({ kind: 'succeeded', output: 'the report\n\nbaseline: held' });
-    expect(benchResult({ kind: 'accepted', baseline: new Map() }, REPORT)).toEqual({ kind: 'succeeded', output: 'the report\n\nbaseline: written' });
-  });
-
-  test('a regression fails, naming what regressed', () => {
-    const result = benchResult({ kind: 'regressed', lines: ['ranked.mrr: 0.8 -> 0.5 (higher is better)'] }, REPORT);
-    expect(result).toMatchObject({ kind: 'failed', error: 'the recall benchmark regressed' });
-    expect(result.kind === 'failed' && result.output).toContain('  ranked.mrr: 0.8 -> 0.5');
-  });
-
-  test('a degraded run fails, and says nothing was checked or written', () => {
-    const result = benchResult({ kind: 'degraded', reasons: ['<- 1 case(s) recalled through keyword-fallback (embedder down): r01'] }, REPORT);
-    expect(result).toMatchObject({ kind: 'failed', error: expect.stringContaining('neither checked nor written') });
-    expect(result.kind === 'failed' && result.output).toContain('keyword-fallback (embedder down)');
   });
 });
 
