@@ -12,8 +12,13 @@
 
 set -euo pipefail
 
-# Resolve plugin root (this script is in hooks/scripts/)
+# An extraction child (cortex's own `claude -p` call) gets no memory in its prompt.
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=lib/extraction-child.sh
+source "${SCRIPT_DIR}/lib/extraction-child.sh"
+is_extraction_child && exit 0
+
+# Resolve plugin root (this script is in hooks/scripts/)
 PLUGIN_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 CLI_PATH="${PLUGIN_ROOT}/engine/src/cli.ts"
 

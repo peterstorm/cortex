@@ -1,6 +1,6 @@
 /**
- * Test-only helpers for the suites that drive real processes: the engine CLI
- * and git.
+ * Test-only helpers for the suites that drive real processes: the engine CLI,
+ * git and the hook scripts.
  *
  * Each of these suites carried its own copy of the CLI path, its own
  * `spawnSync('bun', [CLI, ...])` wrapper and its own git-with-an-identity
@@ -11,14 +11,32 @@
  * Consumers: cli.test, cli-exit.test, cli-project.e2e.test,
  * show-surface.e2e.test, commands/eval.e2e.test (CLI_PATH only: it must spawn
  * asynchronously while its stub server answers), commands/show-surface.test,
- * infra/project-db.test, infra/project-locator.test.
+ * infra/project-db.test, infra/project-locator.test; installHook:
+ * extraction-child-hooks.e2e.test, prompt-recall-shim.e2e.test,
+ * show-surface.e2e.test.
  */
 
 import { execFileSync, spawnSync, type SpawnSyncReturns } from 'node:child_process';
-import { mkdtempSync } from 'node:fs';
+import { copyFileSync, cpSync, mkdirSync, mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+
+/** The plugin's hook scripts. */
+const HOOK_SCRIPTS = fileURLToPath(new URL('../../hooks/scripts/', import.meta.url));
+
+/**
+ * Copy hook `script` into `pluginRoot`/hooks/scripts/, with the helpers every
+ * hook sources (lib/), so a stand-in plugin root runs the real script against
+ * a stand-in engine. Returns the copy's path.
+ */
+export function installHook(pluginRoot: string, script: string): string {
+  const scripts = join(pluginRoot, 'hooks', 'scripts');
+  mkdirSync(scripts, { recursive: true });
+  cpSync(join(HOOK_SCRIPTS, 'lib'), join(scripts, 'lib'), { recursive: true });
+  copyFileSync(join(HOOK_SCRIPTS, script), join(scripts, script));
+  return join(scripts, script);
+}
 
 /** The engine's CLI entry point. */
 export const CLI_PATH = fileURLToPath(new URL('./cli.ts', import.meta.url));

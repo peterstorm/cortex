@@ -1,3 +1,5 @@
+import type { SessionRole } from '../engine/src/core/extraction-marker.js';
+
 export type CortexShutdownReason = 'quit' | 'reload' | 'new' | 'resume' | 'fork';
 
 /**
@@ -19,13 +21,10 @@ export function isCortexShutdownReason(reason: unknown): reason is CortexShutdow
 }
 
 /**
- * Nested extraction LLMs inherit CORTEX_EXTRACTING=1. Their shutdown must be a
- * terminal no-op or every headless Pi invocation recursively starts another
- * Cortex maintenance pipeline.
+ * Cortex's own `pi -p` calls are extraction children (core/extraction-marker.ts).
+ * Their shutdown must be a terminal no-op or every headless Pi invocation
+ * recursively starts another Cortex maintenance pipeline.
  */
-export function shouldRunShutdownPipeline(
-  reason: CortexShutdownReason,
-  extractionMarker: string | undefined,
-): boolean {
-  return reason !== 'reload' && extractionMarker !== '1';
+export function shouldRunShutdownPipeline(reason: CortexShutdownReason, role: SessionRole): boolean {
+  return reason !== 'reload' && role === 'user-session';
 }

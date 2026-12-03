@@ -17,7 +17,6 @@ import { afterAll, beforeAll, describe, expect, test } from 'vitest';
 import { spawnSync, type SpawnSyncReturns } from 'node:child_process';
 import {
   chmodSync,
-  copyFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -35,7 +34,7 @@ import { generateSurface, wrapInMarkers } from './core/surface.js';
 import { createMemory } from './core/types.js';
 import { insertMemory, openDatabase } from './infra/db.js';
 import { STANDALONE_MARKER } from './infra/project-locator.js';
-import { git as gitIn, initRepo, runCli } from './test-support.js';
+import { git as gitIn, initRepo, installHook, runCli } from './test-support.js';
 
 const SCRIPTS = fileURLToPath(new URL('../../hooks/scripts/', import.meta.url));
 const SESSION_START = path.join(SCRIPTS, 'load-surface.sh');
@@ -456,10 +455,8 @@ describe('the prompt shim when bun itself fails', () => {
   test('prints nothing, exits 0, and appends the exit status and stderr to the cortex log, stamped', () => {
     // A stand-in plugin root whose hook entry crashes.
     const plugin = path.join(root, 'crashing-plugin');
-    mkdirSync(path.join(plugin, 'hooks', 'scripts'), { recursive: true });
     mkdirSync(path.join(plugin, 'engine', 'src'), { recursive: true });
-    const shim = path.join(plugin, 'hooks', 'scripts', 'show-surface.sh');
-    copyFileSync(PROMPT_SUBMIT, shim);
+    const shim = installHook(plugin, 'show-surface.sh');
     writeFileSync(
       path.join(plugin, 'engine', 'src', 'show-surface-hook.ts'),
       `await Bun.stdin.text(); console.error('boom'); console.error('second line'); process.exit(3);`,

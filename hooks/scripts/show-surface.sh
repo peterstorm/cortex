@@ -24,7 +24,12 @@
 # echo '{"session_id":"...","cwd":"...","prompt":"..."}' | ./show-surface.sh
 # Falls back to ./show-surface.sh [cwd] (default $PWD) when run without stdin.
 
+# An extraction child (cortex's own `claude -p` call) gets no memory in its prompt.
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=lib/extraction-child.sh
+source "${SCRIPT_DIR}/lib/extraction-child.sh"
+is_extraction_child && exit 0
+
 PLUGIN_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 HOOK_ENTRY="${PLUGIN_ROOT}/engine/src/show-surface-hook.ts"
 SURFACE_FILE=".claude/cortex-memory.local.md"

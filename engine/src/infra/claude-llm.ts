@@ -25,6 +25,7 @@
 import type { EdgeRelation, MemoryType } from '../core/types.js';
 import { isEdgeRelation, EDGE_RELATIONS } from '../core/types.js';
 import { extractJsonSlice } from '../core/json-utils.js';
+import { markedAsExtractionChild } from '../core/extraction-marker.js';
 import { resolveOpenAiCompatEndpoint, chatCompletionText, backgroundThinking, type BackgroundThinking } from './llm-client.js';
 import { LlmEndpointSaturatedError, LlmProviderRefusedError, providerRefusalIn } from './llm-failure.js';
 import { readFileSync } from 'node:fs';
@@ -241,19 +242,10 @@ export async function runLlmPrompt(
     );
   }
 
-  const proc = Bun.spawn(
-    [...invocation.args],
-    {
-      stdin: 'pipe',
-      stdout: 'pipe',
-      stderr: 'pipe',
-      env: (() => {
-        const env: NodeJS.ProcessEnv = { ...process.env, CORTEX_EXTRACTING: '1' };
-        delete env.CLAUDECODE;
-        return env;
-      })(),
-    }
-  );
+  // The child is cortex's own call: marked so that no cortex hook in it injects
+  // memory or starts another pipeline (core/extraction-marker.ts).
+  const { CLAUDECODE: _nested, ...childEnv } = markedAsExtractionChild(process.env);
+  const proc = Bun.spawn([...invocation.args], { stdin: 'pipe', stdout: 'pipe', stderr: 'pipe', env: childEnv });
 
   // Write prompt to stdin, then close to signal EOF
   proc.stdin.write(prompt);

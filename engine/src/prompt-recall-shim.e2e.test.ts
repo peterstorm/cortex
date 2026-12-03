@@ -13,13 +13,13 @@
 
 import { afterEach, beforeEach, describe, expect, test } from 'vitest';
 import { spawnSync } from 'node:child_process';
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promptRecallLogPath } from './infra/prompt-recall-log.js';
+import { installHook } from './test-support.js';
 
-const REAL_SHIM = fileURLToPath(new URL('../../hooks/scripts/prompt-recall.sh', import.meta.url));
 const REAL_CLI = fileURLToPath(new URL('./cli.ts', import.meta.url));
 const STAMPED = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z /;
 
@@ -51,10 +51,8 @@ const logFile = () => path.join(logDir, 'prompt-recall.log');
 
 beforeEach(() => {
   root = mkdtempSync(path.join(tmpdir(), 'cortex-prompt-recall-shim-'));
-  mkdirSync(path.join(root, 'hooks', 'scripts'), { recursive: true });
   mkdirSync(path.join(root, 'engine', 'src'), { recursive: true });
-  shim = path.join(root, 'hooks', 'scripts', 'prompt-recall.sh');
-  copyFileSync(REAL_SHIM, shim);
+  shim = installHook(root, 'prompt-recall.sh');
   logDir = path.join(root, 'state', 'cortex');
 });
 

@@ -51,7 +51,7 @@ Steps 3-6 run through one per-project-locked `maintenance` command. Simultaneous
 
 The Pi extension launches extract → backfill → maintenance as one detached `ingest-session` worker. Its `session_shutdown` handler returns immediately, so `/new` and `/q` do not wait for transcript ingestion. Ephemeral sessions — subagent spawns run `pi -p --no-session` — have no persisted transcript, so their shutdown spawns **nothing** (no extraction, no maintenance): nothing new entered the store, and running ai-prune would only spend LLM budget competing with the live agents that spawned the session. The spawning session's own ingestion pipeline maintains the store, and manual `bun engine/src/cli.ts maintenance <cwd>` remains available for catch-up.
 
-Nested extraction LLMs inherit `CORTEX_EXTRACTING=1`; both Pi and Claude Code shutdown handlers treat that marker as a terminal no-op. This invariant prevents a headless extraction process from recursively spawning another maintenance pipeline. All hooks remain non-blocking and never fail the parent session.
+Nested extraction LLMs inherit `CORTEX_EXTRACTING=1`, the extraction marker (`engine/src/core/extraction-marker.ts`; Claude Code's hooks check it through `hooks/scripts/lib/extraction-child.sh`). Such a child is cortex asking a model to extract or classify, not a user's session, so every cortex hook in both harnesses leaves it alone. It gets no surface and no recall block in its prompt, refreshes no surface, and its shutdown is a terminal no-op. The last of these prevents a headless extraction process from recursively spawning another maintenance pipeline. All hooks remain non-blocking and never fail the parent session.
 
 ## Installation
 
