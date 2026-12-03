@@ -132,15 +132,15 @@ export function parseBaseline(text: string): ParseResult<Baseline> {
   if (typeof metrics !== 'object' || metrics === null || Array.isArray(metrics)) {
     return { kind: 'err', errors: [{ line: 1, message: 'metrics must be an object' }] };
   }
-  const entries = Object.entries(metrics).map(([id, v]: [string, unknown]) => ({ id, metric: metricById(id), v }));
-  const good = entries.flatMap(({ metric, v }) =>
-    metric !== undefined && typeof v === 'number' && Number.isFinite(v) ? [[metric.id, v] as const] : [],
-  );
-  if (good.length < entries.length) {
-    const bad = entries.filter(({ metric, v }) => metric === undefined || typeof v !== 'number' || !Number.isFinite(v));
+  const entries = Object.entries(metrics).map(([id, v]: [string, unknown]) => {
+    const metric = metricById(id);
+    return { id, parsed: metric !== undefined && typeof v === 'number' && Number.isFinite(v) ? ([metric.id, v] as const) : null };
+  });
+  const bad = entries.filter((e) => e.parsed === null);
+  if (bad.length > 0) {
     return { kind: 'err', errors: bad.map(({ id }) => ({ line: 1, message: `metrics.${id} is not a known metric with a number` })) };
   }
-  return { kind: 'ok', value: new Map(good) };
+  return { kind: 'ok', value: new Map(entries.flatMap((e) => (e.parsed === null ? [] : [e.parsed]))) };
 }
 
 /**

@@ -350,8 +350,9 @@ async function judgePool(
   text: MemoryText,
   now: () => Date,
 ): Promise<PoolJudged | string> {
-  const unreadable = pool.pooled.filter((id) => text(id) === null);
-  const shown = pool.pooled.map(text).filter((m): m is JudgedMemory => m !== null);
+  const looked = pool.pooled.map((id) => [id, text(id)] as const);
+  const unreadable = looked.flatMap(([id, m]) => (m === null ? [id] : []));
+  const shown = looked.flatMap(([, m]) => (m === null ? [] : [m]));
   if (shown.length === 0) return `no pooled memory is readable in the run snapshot (${unreadable.join(', ')})`;
   const aliased = aliasMemories(shown);
   try {
