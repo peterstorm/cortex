@@ -24,8 +24,8 @@ import { LOCAL_EMBED_MODEL } from '../config.js';
 import { admitAll } from '../core/admission.js';
 import { parseJsonl, type RunName } from '../core/eval-set.js';
 import { buildEmbeddingText } from '../core/extraction.js';
+import { baselineToText } from '../core/metric-gate.js';
 import {
-  baselineToText,
   danglingReferences,
   parseBaseline,
   parseBenchMemoryRow,

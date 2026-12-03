@@ -165,7 +165,8 @@ export async function gatherAll(
   return gathered;
 }
 
-function selectedFrom(gathered: GatheredPromptRecall, settings: RetrievalSettings): readonly Memory[] {
+/** The memories the hook would inject from what was gathered, under `settings`, best first. */
+export function selectedMemories(gathered: GatheredPromptRecall, settings: RetrievalSettings): readonly Memory[] {
   return match(gathered)
     .with({ path: 'not-run' }, () => [])
     .with({ path: 'keyword-fallback' }, ({ memories }) => memories)
@@ -182,7 +183,7 @@ export type Injected = Readonly<{ memories: readonly string[]; redundant: number
 
 /** What the hook would inject from what was gathered, under `settings`. */
 export function injectedFrom(gathered: GatheredPromptRecall, settings: RetrievalSettings): Injected {
-  const selected = selectedFrom(gathered, settings);
+  const selected = selectedMemories(gathered, settings);
   return { memories: selected.map((m) => m.id), redundant: countRedundant(selected, redundancyBars(settings)) };
 }
 

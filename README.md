@@ -34,7 +34,7 @@ A `SessionStart` hook loads a cached "surface" — a compact markdown summary of
 
 ### During a Session
 
-Seven slash commands let you interact with memory directly: `/remember`, `/recall`, `/forget`, `/consolidate`, `/inspect`, `/prune`, and `/index-code`. Two more measure whether any of it helps: `/eval` scores what an agent answers from memory, `/eval-recall` which memories it is given (see [Evaluation](#evaluation)).
+Seven slash commands let you interact with memory directly: `/remember`, `/recall`, `/forget`, `/consolidate`, `/inspect`, `/prune`, and `/index-code`. Three more measure whether any of it helps: `/eval` scores what an agent answers from memory, `/eval-recall` which memories it is given for one prompt, and `/eval-turns` what a conversation accumulates turn by turn (see [Evaluation](#evaluation)).
 
 ### Session End
 
@@ -100,6 +100,7 @@ Then install engine dependencies inside the installed plugin's `engine/` directo
 | `/index-code` | Pair prose with source code | When important code is written — creates a searchable code memory |
 | `/eval <validate\|answer\|score>` | Score agent answers from memory against a test set of real cases | Before and after any change to extraction, ranking or pruning |
 | `/eval-recall <validate\|run\|pool\|judge\|report\|sweep\|bench>` | Score which memories the hook injects and `/recall` ranks, against relevance labels | Before and after any change to retrieval, its thresholds or the embedder |
+| `/eval-turns <bench\|observe>` | Score what conversations accumulate turn by turn: the committed benchmark, and what real transcripts were given | Before and after any change to what is injected per turn, and to check what real sessions get |
 
 ### `/remember`
 
@@ -589,6 +590,57 @@ What the benchmark says today. The all-case numbers are `baseline.json`; the per
 - **Paraphrases:** neither the hook nor `/recall` finds a single answer (`inject.answer_hit`, `ranked.recall@5` and MRR all 0 for the kind). The one answer in context (`context.answer_hit` 0.13 for the kind) is there because the surface already showed it. With potion-retrieval-32M, the static model, a paraphrase's cosine to its answer is about 0.26–0.30, below both the hook's floor (0.48) and `/recall`'s (0.35).
 - **Changed values:** an outdated memory that nothing superseded outranks the current one in 5 of the 6 `changed` cases (`ranked.stale_first` 0.83 for the kind). Over all 10 cases that have a stale memory it is 6 of 10, the 0.6 in `baseline.json`. This is the case `dedupe` and consolidation exist for.
 
+
+### Turn eval (`eval-turns`)
+
+`eval-recall` scores each prompt on its own. Injection happens on every turn, though, and both harnesses keep what was injected in the conversation. So a memory injected on turn 2 is still in context on turn 5, and injecting it again costs context and adds nothing. A follow-up ("and the staging one?") leans on the turns before it, and chatter ("ok do it") should get nothing. `eval-turns` scores what a conversation *accumulates*: each turn against what the conversation already held, which is the surface from its start plus every earlier block.
+
+It has two parts:
+- **The benchmark** (`bench`): labelled, synthetic, and a CI gate.
+- **The observer** (`observe`): label-free, over your real transcripts.
+
+**The benchmark.** `engine/eval/turn-bench/conversations.jsonl` holds 14 conversations, 89 turns in all, over the recall benchmark's memory.
+- **Labels:** each topical turn names a recall benchmark case as its *topic*, and that case's complete answer key applies to it. A chatter turn has no topic, so every memory is irrelevant to it.
+- **Turn kinds:** a turn's kind is checked against the topic sequence when the file is parsed:
+  - `opening`: the first topical turn.
+  - `continuation` and `follow_up`: same topic. A follow-up leans on the earlier turn's words.
+  - `return`: back to an earlier topic.
+  - `shift`: a new topic.
+  - `chatter`: no topic.
+- **Retrieval:** every turn goes through the hook's own code (`gatherPromptRecall`, `selectPromptRecall`, `formatPromptRecall`) with the real embedder.
+- **The gate:** `turn-bench.e2e.test.ts` fails when a metric moves the wrong way by more than its own tolerance. Shares have 0.02. Counts have 0.05 per turn. Block bytes have 25 per turn and 100 per conversation. A turn that fell back to keyword search, or a label that is gone, makes the run degraded: it is neither checked nor written. Accept a deliberate change with `bun engine/src/cli.ts eval-turns bench --write-baseline` and commit `baseline.json` with it.
+
+| Metric | Reads |
+|---|---|
+| `turn.fresh_hit` | Of the turns whose answer the conversation did not hold yet, the share where the block brought one: the value the hook adds |
+| `turn.held_answer` / `turn.held_recall` | After the turn's block, an answer (or that share of what is relevant) is in context, whichever turn or the surface put it there |
+| `turn.precision` / `turn.noise` / `turn.stale` | How much of the block helps; irrelevant and outdated memories per turn |
+| `turn.repeat` | Injected memories the conversation already held, per turn |
+| `turn.false_injection` | Chatter turns that got a block |
+| `turn.count` / `turn.bytes` | The block's size, in memories and in bytes |
+| `conversation.repeat_rate` / `conversation.bytes` | Repeats as a share of everything injected; every block's bytes over the conversation |
+| `surface.used` / `surface.stale` | Share of the surface's memories relevant to at least one turn; surface memories that are stale for some turn, shown as current all conversation |
+
+**The observer.** `observe` reads the harnesses' own session transcripts and reports what cortex really injected. It needs no labels and no model.
+- **Where it reads:** Claude Code's `~/.claude/projects/<project>/` (or `$CLAUDE_CONFIG_DIR`) and Pi's `~/.pi/agent/sessions/<project>/`.
+- **What it reports:**
+  - the share of prompts given a recall block, and memories per block;
+  - the share of injected memories the conversation already held (an earlier block's, or a line of the surface it held), with a compaction resetting what is held;
+  - bytes per prompt and per session;
+  - sessions given the same surface twice, the failure PR #43 fixed.
+- **How it groups:** interactive and headless sessions are kept apart. Interactive sessions get a by-week table, so the effect of a change that shipped shows up in it.
+- **Replay:** `--replay` runs the same interactive prompts through today's hook, over a snapshot of today's memory, and folds the result the same way. Recorded and replayed differ in code *and* memory, so read the replay as "what today's hook does with these prompts", not as a measured change.
+
+```bash
+bun engine/src/cli.ts eval-turns bench [--write-baseline]
+bun engine/src/cli.ts eval-turns observe [--cwd=<project> | --all] [--since=YYYY-MM-DD] [--last=N] [--replay]
+```
+
+What it says today: the benchmark's numbers are in `engine/eval/turn-bench/baseline.json`, and its by-kind table is printed by `eval-turns bench`. Findings that motivated it (2026-12-03):
+- **Real conversations got memories they already held.** `observe --all` over every transcript on the author's machine: 2,845 interactive sessions, 69% of prompts given a block, and 18% of the injected memories already in context. In some weeks it was 30–55%, and the record shows prompts given over 5 memories (more than one block per prompt). Most of that predates PRs #39–#43: `--replay` of 60 recent sessions of one project gives a block to 22% of prompts instead of 67%, repeats 1% instead of 39%, and injects 122 bytes per prompt instead of 2.4 KB. The hook still has no memory of what it injected earlier in the conversation, so `turn.repeat` guards it.
+- **Headless sessions get memory.** 5,177 headless sessions were given a surface or a recall block. Cortex runs its own LLM calls through `claude -p` with `CORTEX_EXTRACTING=1`, and only the `SessionEnd` hook checks that variable.
+- **On the benchmark, few answers come fresh from the block.** The block brings an answer the conversation lacked on about a third of the turns that needed one (`turn.fresh_hit`), and the surface's memories bear on about 6% of what a conversation asks (`surface.used`).
+
 ## Configuration
 
 ### Environment Variables
@@ -720,6 +772,8 @@ bun engine/src/cli.ts eval-recall judge <run> [--depth=10] [--fresh] [--dry-run]
 bun engine/src/cli.ts eval-recall report <run> [<run>]
 bun engine/src/cli.ts eval-recall sweep <run> [--split=practice|held_out|all]
 bun engine/src/cli.ts eval-recall bench [--write-baseline]   # the committed benchmark; CI gates on it
+bun engine/src/cli.ts eval-turns bench [--write-baseline]    # the turn benchmark; CI gates on it
+bun engine/src/cli.ts eval-turns observe [--cwd=<project> | --all] [--since=YYYY-MM-DD] [--last=N] [--replay]
 ```
 
 ### Testing Strategy

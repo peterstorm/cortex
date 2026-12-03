@@ -31,7 +31,12 @@ engine/src/
 │   ├── recall-judge.ts     eval-recall: relevance judge prompt, reply parsing
 │   ├── recall-eval-run.ts  eval-recall: run manifest, settings field table, per-case results
 │   ├── recall-report.ts    eval-recall: scoring a run, report, comparison, sweep table
-│   └── recall-bench.ts     eval-recall: benchmark corpus parsing, baseline gate, bench verdict
+│   ├── recall-bench.ts     eval-recall: benchmark corpus parsing, baseline gate, bench verdict
+│   ├── metric-gate.ts      both benchmarks: baseline file, regressions by per-metric tolerance, verdict
+│   ├── report-table.ts     eval reports: fixed-width tables, mean cells
+│   ├── turn-eval.ts        eval-turns: conversations, turn and conversation scoring, metric registries
+│   ├── turn-bench.ts       eval-turns: benchmark run, gate, report
+│   └── turn-observe.ts     eval-turns: transcript lines, the session fold, observed summary and report
 │
 ├── infra/          ← I/O boundary. Side effects live here.
 │   ├── db.ts           SQLite CRUD, schema, FTS5, embedding serialization
@@ -65,6 +70,10 @@ engine/src/
 │   ├── recall-eval-adapters.ts  eval-recall: retrieval through the hook's and /recall's own code
 │   ├── recall-eval-cli.ts     eval-recall: argument parsing, handlers
 │   ├── recall-bench.ts        eval-recall: the committed benchmark, in memory
+│   ├── cli-flags.ts           eval CLIs: per-subcommand flag parsing
+│   ├── turn-bench.ts          eval-turns: the committed conversations, replayed through the hook
+│   ├── turn-observe.ts        eval-turns: transcript discovery and reading, replay over a snapshot
+│   ├── turn-eval-cli.ts       eval-turns: argument parsing, handlers
 │   └── backfill.ts     Batch embedding queue processing
 │
 ├── cli.ts          ← Entry point. Thin dispatcher: subcommand → handler.
@@ -530,6 +539,7 @@ SessionStart fast path. Checks cache and serves if fresh (<24h); on cache miss o
 | Telemetry | `<repository root>/.memory/telemetry.json` — maintenance cadence state, read and merged by `lifecycle` (`last_lifecycle_at`) and `ai-prune` (`last_ai_prune_at`); also the file `inspect` reads | Yes |
 | Eval | `<repository root>/.memory/eval/` by default, beside the memory it measures (`--dir` overrides); `recall/` holds `eval-recall`'s cases, labels and runs | Yes |
 | Recall benchmark | `engine/eval/recall-bench/` (memories, cases, qrels, `baseline.json`), committed: CI gates on it | No |
+| Turn benchmark | `engine/eval/turn-bench/` (conversations over the recall benchmark's memory, `baseline.json`), committed: CI gates on it | No |
 | Pipeline logs | `/tmp/cortex-{extract,backfill,maintenance}.<pid>.log` per session end, `/tmp/cortex-load-surface.<pid>.log` for a failed session start; removed after 7 days | N/A |
 | Pi detached log | `<session directory>/.memory/logs/pi-detached.log` — every detached Pi child, one dated header per run; rotated to `.log.1` past 5 MiB | Yes |
 

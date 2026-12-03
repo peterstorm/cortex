@@ -4,7 +4,6 @@ import { gainOf, isRelevant, RELEVANCES, type Relevance } from './recall-eval.js
 import {
   bootstrapInterval,
   dcg,
-  FLOAT_EPSILON,
   improvement,
   isRelevantJudgement,
   judgeBy,
@@ -20,6 +19,7 @@ import {
   summarize,
   type Judgement,
 } from './recall-metrics.js';
+import { FLOAT_EPSILON } from './metric-gate.js';
 import {
   caseLabels,
   caseMetricsListArb,

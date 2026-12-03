@@ -19,6 +19,7 @@
  */
 
 import type { CaseId, Split } from './eval-set.js';
+import { FLOAT_EPSILON, gainOf as gainBy } from './metric-gate.js';
 import { gainOf, isRelevant, type CaseLabels, type RecallCaseKind, type Relevance } from './recall-eval.js';
 
 // ============================================================================
@@ -40,11 +41,6 @@ export type Judgement = Relevance | 'unjudged';
 /** A judgement that counts toward recall: answering or related, never unjudged. */
 export const isRelevantJudgement = (judgement: Judgement): boolean => judgement !== 'unjudged' && isRelevant(judgement);
 
-/**
- * How close two means may sit and still be the same number: far below the
- * 1e-4 grid baselines and reports round to, far above floating-point error.
- */
-export const FLOAT_EPSILON = 1e-9;
 
 /** How a case's labels judge a memory: unlabelled is irrelevant in a complete set, unjudged in a pooled one. */
 export const judgeBy =
@@ -255,7 +251,7 @@ export function metricById(id: string): MetricDef | undefined {
 }
 
 /** How much a change of `delta` improved `metric`: positive is better, by the metric's own direction. */
-export const improvement = (metric: MetricDef, delta: number): number => (metric.better === 'higher' ? delta : -delta);
+export const improvement = (metric: MetricDef, delta: number): number => gainBy(metric.better, delta);
 
 // ============================================================================
 // AGGREGATION

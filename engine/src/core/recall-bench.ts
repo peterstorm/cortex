@@ -7,10 +7,18 @@
  * the files, embeds and retrieves.
  */
 
-import { match } from 'ts-pattern';
-import { parseJsonObject, type ParseResult, type Row } from './eval-set.js';
+import type { ParseResult, Row } from './eval-set.js';
+import {
+  gateVerdict,
+  onBaselineGrid,
+  parseBaselineFor,
+  regressionsFor,
+  type Baseline as GateBaseline,
+  type GateRequest,
+  type GateVerdict,
+} from './metric-gate.js';
 import type { HumanLabel, MemoryStanding, RecallCase } from './recall-eval.js';
-import { FLOAT_EPSILON, improvement, metricById, METRICS, summarize, type CaseMetrics, type MetricId } from './recall-metrics.js';
+import { metricById, METRICS, summarize, type CaseMetrics, type MetricId } from './recall-metrics.js';
 import { hasNoNotes, renderNoteFlags, type ScoredRun } from './recall-report.js';
 import { isMemoryType, type MemoryType } from './types.js';
 
@@ -105,43 +113,27 @@ export function danglingReferences(bench: Bench): readonly string[] {
 // ============================================================================
 
 /** Each metric's mean over every benchmark case, by metric id. */
-export type Baseline = ReadonlyMap<MetricId, number>;
+export type Baseline = GateBaseline<MetricId>;
 
 /** How far a metric may move the wrong way before the benchmark fails. */
 export const BASELINE_TOLERANCE = 0.02;
 
-/** Every metric's mean over all cases, rounded to four places so the file diffs cleanly. */
+/** The command that accepts the current numbers as the baseline. */
+const ACCEPT_WITH = 'eval-recall bench --write-baseline';
+
+/** Every metric's mean over all cases, on the baseline grid. */
 export function baselineOf(metrics: readonly CaseMetrics[]): Baseline {
   const summary = summarize(metrics);
   return new Map(
     METRICS.flatMap((m) => {
       const mean = summary.get(m.id)?.mean ?? null;
-      return mean === null ? [] : [[m.id, Math.round(mean * 1e4) / 1e4] as const];
+      return mean === null ? [] : [[m.id, onBaselineGrid(mean)] as const];
     }),
   );
 }
 
-export const baselineToText = (baseline: Baseline, embeddingModel: string): string =>
-  `${JSON.stringify({ embedding_model: embeddingModel, metrics: Object.fromEntries(baseline) }, null, 2)}\n`;
-
 /** baseline.json's metrics: every entry a known metric id with a finite number. */
-export function parseBaseline(text: string): ParseResult<Baseline> {
-  const parsed = parseJsonObject(text);
-  if (parsed.kind === 'err') return parsed;
-  const metrics: unknown = parsed.value.metrics;
-  if (typeof metrics !== 'object' || metrics === null || Array.isArray(metrics)) {
-    return { kind: 'err', errors: [{ line: 1, message: 'metrics must be an object' }] };
-  }
-  const entries = Object.entries(metrics).map(([id, v]: [string, unknown]) => {
-    const metric = metricById(id);
-    return { id, parsed: metric !== undefined && typeof v === 'number' && Number.isFinite(v) ? ([metric.id, v] as const) : null };
-  });
-  const bad = entries.filter((e) => e.parsed === null);
-  if (bad.length > 0) {
-    return { kind: 'err', errors: bad.map(({ id }) => ({ line: 1, message: `metrics.${id} is not a known metric with a number` })) };
-  }
-  return { kind: 'ok', value: new Map(entries.flatMap((e) => (e.parsed === null ? [] : [e.parsed]))) };
-}
+export const parseBaseline = (text: string): ParseResult<Baseline> => parseBaselineFor(text, metricById);
 
 /**
  * Metrics that moved the wrong way by more than `tolerance`, one line each;
@@ -149,27 +141,20 @@ export function parseBaseline(text: string): ParseResult<Baseline> {
  * produces counts as moved; so does one the run produces and the baseline
  * does not hold, which nothing would otherwise guard.
  */
-export function regressions(baseline: Baseline, current: Baseline, tolerance: number = BASELINE_TOLERANCE): readonly string[] {
-  return METRICS.flatMap((metric) => {
-    const before = baseline.get(metric.id);
-    const now = current.get(metric.id);
-    if (before === undefined && now === undefined) return [];
-    if (before === undefined) return [`${metric.id}: no baseline value (accept with \`eval-recall bench --write-baseline\`)`];
-    if (now === undefined) return [`${metric.id}: was ${before}, now has no value`];
-    // Baselines sit on a 1e-4 grid; the epsilon keeps a move of exactly `tolerance`
-    // (0.5 -> 0.48 is 0.020000000000000018 in floating point) from counting.
-    return -improvement(metric, now - before) > tolerance + FLOAT_EPSILON
-      ? [`${metric.id}: ${before} -> ${now} (${metric.better} is better)`]
-      : [];
-  });
-}
+export const regressions = (baseline: Baseline, current: Baseline, tolerance: number = BASELINE_TOLERANCE): readonly string[] =>
+  regressionsFor(
+    METRICS.map((m) => ({ id: m.id, better: m.better, tolerance })),
+    baseline,
+    current,
+    ACCEPT_WITH,
+  );
 
 // ============================================================================
 // THE VERDICT
 // ============================================================================
 
 /** What `eval-recall bench` was asked: check the run against the baseline, or accept it as the new one. */
-export type BenchRequest = Readonly<{ kind: 'check'; baseline: Baseline }> | Readonly<{ kind: 'write' }>;
+export type BenchRequest = GateRequest<MetricId>;
 
 /**
  * What one benchmark run decides. A run with any scoring note (a case
@@ -177,27 +162,12 @@ export type BenchRequest = Readonly<{ kind: 'check'; baseline: Baseline }> | Rea
  * something other than the corpus, so it is refused in both modes: it can
  * neither pass the check nor become the baseline.
  */
-export type BenchVerdict =
-  | Readonly<{ kind: 'held' }>
-  | Readonly<{ kind: 'regressed'; lines: readonly string[] }>
-  | Readonly<{ kind: 'accepted'; baseline: Baseline }>
-  | Readonly<{ kind: 'degraded'; reasons: readonly string[] }>;
+export type BenchVerdict = GateVerdict<MetricId>;
 
-export function benchVerdict(scored: ScoredRun, request: BenchRequest): BenchVerdict {
-  if (!hasNoNotes(scored.notes)) return { kind: 'degraded', reasons: renderNoteFlags(scored.notes) };
-  const current = baselineOf(scored.metrics);
-  if (request.kind === 'write') return { kind: 'accepted', baseline: current };
-  const lines = regressions(request.baseline, current);
-  return lines.length === 0 ? { kind: 'held' } : { kind: 'regressed', lines };
-}
-
-/** The verdict as the report's last lines. */
-export function renderVerdict(verdict: BenchVerdict): string {
-  const indented = (lines: readonly string[]) => lines.map((l) => `  ${l}`).join('\n');
-  return match(verdict)
-    .with({ kind: 'held' }, () => 'baseline: held')
-    .with({ kind: 'accepted' }, () => 'baseline: written')
-    .with({ kind: 'regressed' }, ({ lines }) => `baseline: REGRESSED\n${indented(lines)}`)
-    .with({ kind: 'degraded' }, ({ reasons }) => `baseline: NOT CHECKED, the run is degraded\n${indented(reasons)}`)
-    .exhaustive();
-}
+export const benchVerdict = (scored: ScoredRun, request: BenchRequest): BenchVerdict =>
+  gateVerdict(
+    hasNoNotes(scored.notes) ? [] : renderNoteFlags(scored.notes),
+    baselineOf(scored.metrics),
+    request,
+    (baseline, current) => regressions(baseline, current),
+  );

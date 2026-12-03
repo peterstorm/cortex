@@ -3,17 +3,16 @@ import * as fc from 'fast-check';
 import {
   BASELINE_TOLERANCE,
   baselineOf,
-  baselineToText,
   danglingReferences,
   parseBaseline,
   parseBenchMemoryRow,
   benchVerdict,
   regressions,
-  renderVerdict,
   type Bench,
   type BenchMemory,
   type Baseline,
 } from './recall-bench.js';
+import { baselineToText, renderVerdict } from './metric-gate.js';
 import { parseHumanLabelRow, type HumanLabel } from './recall-eval.js';
 import { METRICS, summarize, type MetricId } from './recall-metrics.js';
 import type { ReportNotes, ScoredRun } from './recall-report.js';

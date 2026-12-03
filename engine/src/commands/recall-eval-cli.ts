@@ -13,9 +13,11 @@ import { parseRunName, type RunName, type Split } from '../core/eval-set.js';
 import { resolveGlobalDbPath } from '../infra/global-db.js';
 import { getCurrentBranch } from '../infra/git-context.js';
 import { locate, mergeStrayProjectDbs } from '../project-session.js';
+import { splitArgs, type FlagShapes } from './cli-flags.js';
 import { defaultEvalDir } from './eval.js';
 import { endpointLlm, resolveEvalEndpoint, snapshotMemory } from './eval-adapters.js';
-import { benchVerdict, renderVerdict, type BenchVerdict } from '../core/recall-bench.js';
+import { renderVerdict } from '../core/metric-gate.js';
+import { benchVerdict, type BenchVerdict } from '../core/recall-bench.js';
 import { renderSweep } from '../core/recall-report.js';
 import { benchMemory, loadBench, readBaseline, renderBench, runBench, writeBaseline } from './recall-bench.js';
 import {
@@ -61,10 +63,6 @@ export const EVAL_RECALL_USAGE = [
   '  eval-recall bench [--write-baseline]',
 ].join('\n');
 
-/** A flag takes a value (`--dir=x`) or is a switch (`--fresh`). */
-type FlagShape = 'value' | 'switch';
-type FlagShapes = Readonly<Record<string, FlagShape>>;
-
 const LOCATED_FLAGS: FlagShapes = { cwd: 'value', dir: 'value' };
 
 const FLAGS: Readonly<Record<EvalRecallCommand['kind'], FlagShapes>> = {
@@ -78,33 +76,6 @@ const FLAGS: Readonly<Record<EvalRecallCommand['kind'], FlagShapes>> = {
 };
 
 const isKind = (sub: string | undefined): sub is EvalRecallCommand['kind'] => sub !== undefined && Object.hasOwn(FLAGS, sub);
-
-type SplitArgs = Readonly<{ values: ReadonlyMap<string, string>; switches: ReadonlySet<string>; positional: readonly string[] }>;
-
-/** Split arguments by the flags `allowed` declares, or say which one does not fit. */
-function splitArgs(rest: readonly string[], allowed: FlagShapes): SplitArgs | string {
-  const values = new Map<string, string>();
-  const switches = new Set<string>();
-  const positional: string[] = [];
-  for (const arg of rest) {
-    if (!arg.startsWith('--')) {
-      positional.push(arg);
-      continue;
-    }
-    const eq = arg.indexOf('=');
-    const name = eq === -1 ? arg.slice(2) : arg.slice(2, eq);
-    const shape = Object.hasOwn(allowed, name) ? allowed[name] : undefined;
-    if (shape === undefined) return `unknown flag --${name}`;
-    if (shape === 'switch') {
-      if (eq !== -1) return `--${name} takes no value`;
-      switches.add(name);
-    } else {
-      if (eq === -1 || eq === arg.length - 1) return `--${name} needs a value: --${name}=<value>`;
-      values.set(name, arg.slice(eq + 1));
-    }
-  }
-  return { values, switches, positional };
-}
 
 const parseDepth = (raw: string | undefined): PoolDepth | null =>
   raw === undefined ? DEFAULT_POOL_DEPTH : parsePoolDepth(Number(raw));

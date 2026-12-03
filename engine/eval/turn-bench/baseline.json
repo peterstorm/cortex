@@ -1,0 +1,19 @@
+{
+  "embedding_model": "minishlab/potion-retrieval-32M",
+  "metrics": {
+    "turn.precision": 0.7037,
+    "turn.fresh_hit": 0.375,
+    "turn.held_answer": 0.7746,
+    "turn.held_recall": 0.5109,
+    "turn.false_injection": 0,
+    "turn.repeat": 0.0674,
+    "turn.noise": 0.1011,
+    "turn.stale": 0.0787,
+    "turn.count": 0.3371,
+    "turn.bytes": 118.2135,
+    "conversation.repeat_rate": 0.1333,
+    "conversation.bytes": 751.5,
+    "surface.used": 0.0625,
+    "surface.stale": 0
+  }
+}

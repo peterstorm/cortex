@@ -9,7 +9,8 @@
  */
 
 import { afterAll, beforeAll, describe, expect, test } from 'vitest';
-import { benchVerdict, renderVerdict } from '../core/recall-bench.js';
+import { renderVerdict } from '../core/metric-gate.js';
+import { benchVerdict } from '../core/recall-bench.js';
 import type { ScoredRun } from '../core/recall-report.js';
 import { disposeLocalModel } from '../infra/local-embed.js';
 import { benchMemory, loadBench, readBaseline, runBench } from './recall-bench.js';

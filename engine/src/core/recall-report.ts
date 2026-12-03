@@ -10,18 +10,18 @@ import { SPLITS, type CaseId, type Split } from './eval-set.js';
 import { RECALL_CASE_KINDS, type CaseLabels, type RecallCase } from './recall-eval.js';
 import type { CaseResult, NumericSetting, RecallRunManifest, RetrievalSettings, RunDifference } from './recall-eval-run.js';
 import {
-  FLOAT_EPSILON,
   improvement,
   METRICS,
   pairedChange,
   scoreCase,
   summarize,
   type CaseMetrics,
-  type Mean,
   type MetricDef,
   type MetricId,
   type Summary,
 } from './recall-metrics.js';
+import { FLOAT_EPSILON } from './metric-gate.js';
+import { fmt, meanCell, table } from './report-table.js';
 
 // ============================================================================
 // SCORING A RUN
@@ -95,15 +95,6 @@ export function scoreRun(
   };
 }
 
-const fmt = (value: number | null, digits = 2): string => (value === null ? '–' : value.toFixed(digits));
-const cell = (m: Mean | undefined): string => (m === undefined || m.mean === null ? '–' : `${fmt(m.mean)} (${m.n})`);
-
-function table(header: readonly string[], rows: readonly (readonly string[])[]): string {
-  const widths = header.map((h, i) => Math.max(h.length, ...rows.map((r) => r[i].length)));
-  const line = (cells: readonly string[]) => cells.map((c, i) => c.padEnd(widths[i])).join('  ').trimEnd();
-  return [line(header), line(widths.map((w) => '-'.repeat(w))), ...rows.map(line)].join('\n');
-}
-
 const arrow = (metric: MetricDef): string => (metric.better === 'higher' ? '↑' : '↓');
 
 /** Every metric's mean over all cases and per split. */
@@ -115,7 +106,7 @@ export function renderSummary(metrics: readonly CaseMetrics[]): string {
   const summaries = columns.map(([, cases]) => summarize(cases));
   return table(
     ['metric', ...columns.map(([name, cases]) => `${name} [${cases.length}]`)],
-    METRICS.map((metric) => [`${metric.id} ${arrow(metric)}`, ...summaries.map((s) => cell(s.get(metric.id)))]),
+    METRICS.map((metric) => [`${metric.id} ${arrow(metric)}`, ...summaries.map((s) => meanCell(s.get(metric.id)))]),
   );
 }
 
@@ -135,7 +126,7 @@ export function renderByKind(metrics: readonly CaseMetrics[]): string {
   const summaries = kinds.map((k) => summarize(metrics.filter((m) => m.kind === k)));
   return table(
     ['metric', ...kinds.map((k) => `${k} [${metrics.filter((m) => m.kind === k).length}]`)],
-    KIND_METRICS.map((id) => [id, ...summaries.map((s) => cell(s.get(id)))]),
+    KIND_METRICS.map((id) => [id, ...summaries.map((s) => meanCell(s.get(id)))]),
   );
 }
 
@@ -243,8 +234,8 @@ function renderChangeTable(before: readonly CaseMetrics[], after: readonly CaseM
       const marker = ciExcludesZero ? (improved ? ' better' : ' WORSE') : '';
       return [
         `${metric.id} ${arrow(metric)}`,
-        cell(beforeMeans.get(metric.id)),
-        cell(afterMeans.get(metric.id)),
+        meanCell(beforeMeans.get(metric.id)),
+        meanCell(afterMeans.get(metric.id)),
         String(change.n),
         change.delta === null ? '–' : `${change.delta >= 0 ? '+' : ''}${fmt(change.delta)}${marker}`,
         change.low === null ? '–' : `[${fmt(change.low)}, ${fmt(change.high)}]`,
