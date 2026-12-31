@@ -116,7 +116,7 @@ This writes a small plugin to `<project>/.agents/plugins/cortex/` or `~/.gemini/
     local root
     if root=$(git rev-parse --show-toplevel 2>/dev/null); then
       # From /: bun runs what a bunfig.toml in its directory names, and the repository may be a stranger's.
-      (cd / && bun <cortex>/engine/src/cli.ts agy-install --workspace="$root" </dev/null >/dev/null) ||
+      bun --cwd=/ <cortex>/engine/src/cli.ts agy-install --workspace="$root" </dev/null >/dev/null ||
         echo "cortex: agy-install failed; starting agy anyway" >&2
     fi
     command agy "$@"
@@ -688,6 +688,8 @@ What it says today: the benchmark's numbers are in `engine/eval/turn-bench/basel
 ## Configuration
 
 ### Environment Variables
+
+Set these where your harness starts, in the shell or its settings. A project's `.env` is not read: the hooks and commands start `bun` in `/`, because in a repository `bun` would run whatever its `bunfig.toml` preloads and load its `.env`, and the repository may be a stranger's.
 
 | Variable | Purpose | Required |
 |---|---|---|

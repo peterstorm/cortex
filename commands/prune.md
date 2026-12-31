@@ -25,13 +25,13 @@ Note: an automated `ai-prune` also runs in the SessionEnd pipeline (via the head
 Run this to get every active memory (project + global):
 
 ```bash
-bun ${CLAUDE_PLUGIN_ROOT}/engine/src/cli.ts inspect <cwd>
+bun --cwd=/ ${CLAUDE_PLUGIN_ROOT}/engine/src/cli.ts inspect <cwd>
 ```
 
 Then query the databases directly for full detail. The project root is the `memory at` path `inspect` prints on its first line: the repository's main worktree, not necessarily `<cwd>`.
 
 ```bash
-bun -e "
+bun --cwd=/ -e "
 import Database from 'bun:sqlite';
 const db = new Database('<project root>/.memory/cortex.db', { readonly: true });
 const rows = db.query(\"SELECT id, memory_type, summary, confidence, access_count, pinned, created_at FROM memories WHERE status = 'active' ORDER BY memory_type, created_at\").all();
@@ -78,7 +78,7 @@ Wait for user confirmation before proceeding.
 After user confirms, archive efficiently via direct DB update:
 
 ```bash
-bun -e "
+bun --cwd=/ -e "
 import Database from 'bun:sqlite';
 const db = new Database('<project root>/.memory/cortex.db');
 const ids = [/* list of full UUIDs */];
@@ -94,7 +94,7 @@ db.close();
 ### Step 5: Regenerate surface
 
 ```bash
-bun ${CLAUDE_PLUGIN_ROOT}/engine/src/cli.ts generate <cwd>
+bun --cwd=/ ${CLAUDE_PLUGIN_ROOT}/engine/src/cli.ts generate <cwd>
 ```
 
 ## Guidelines

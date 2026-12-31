@@ -18,9 +18,9 @@ Applies Team0's "Measure before you build" to cortex's read path. Each case in `
 ## CLI Command
 
 ```bash
-bun ${CLAUDE_PLUGIN_ROOT}/engine/src/cli.ts eval validate --cwd=<cwd>
-bun ${CLAUDE_PLUGIN_ROOT}/engine/src/cli.ts eval answer <run> [--condition=cortex|none] --cwd=<cwd>
-bun ${CLAUDE_PLUGIN_ROOT}/engine/src/cli.ts eval score <run> [<run>] [--dry-run] --cwd=<cwd>
+bun --cwd=/ ${CLAUDE_PLUGIN_ROOT}/engine/src/cli.ts eval validate --cwd=<cwd>
+bun --cwd=/ ${CLAUDE_PLUGIN_ROOT}/engine/src/cli.ts eval answer <run> [--condition=cortex|none] --cwd=<cwd>
+bun --cwd=/ ${CLAUDE_PLUGIN_ROOT}/engine/src/cli.ts eval score <run> [<run>] [--dry-run] --cwd=<cwd>
 ```
 
 ## Arguments
@@ -32,7 +32,7 @@ bun ${CLAUDE_PLUGIN_ROOT}/engine/src/cli.ts eval score <run> [<run>] [--dry-run]
 **Optional:**
 - `--condition=none` - answer with no memory: the baseline
 - `--dry-run` - for `score`, show what would be judged without calling a model
-- `--dir=<path>` - eval directory (default `<repository root>/.memory/eval`, beside the memory that gets snapshotted). A subdirectory or a linked worktree of the repository resolves to the same directory as the root, so every run uses the same eval set.
+- `--dir=<path>` - eval directory, an absolute path (default `<repository root>/.memory/eval`, beside the memory that gets snapshotted). A subdirectory or a linked worktree of the repository resolves to the same directory as the root, so every run uses the same eval set.
 
 ## Usage Example
 

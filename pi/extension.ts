@@ -81,7 +81,7 @@ export default function (
 
     // 1. Resolve ${CLAUDE_PLUGIN_ROOT} for cortex commands
     const systemPrompt = event.systemPrompt
-      + `\n\n# Cortex Memory CLI\nWhen cortex commands reference \`\${CLAUDE_PLUGIN_ROOT}\`, use this resolved path instead:\n\`${PACKAGE_ROOT}\`\nFor example: \`bun ${CLI_PATH} recall ${cwd} "query"\`\n`;
+      + `\n\n# Cortex Memory CLI\nWhen cortex commands reference \`\${CLAUDE_PLUGIN_ROOT}\`, use this resolved path instead:\n\`${PACKAGE_ROOT}\`\nFor example: \`bun --cwd=/ ${CLI_PATH} recall ${cwd} "query"\`\n`;
 
     // 2. The memory surface (the checkout's), reloaded first if a `git switch`
     // since it was written left it naming another branch: the same check and
@@ -92,7 +92,7 @@ export default function (
     const parts: string[] = [];
     const shown = showSurface(cwd, {
       reload: (dir) => {
-        cli.run(["load-surface", dir], { cwd: dir, timeout: SURFACE_RELOAD_TIMEOUT_MS });
+        cli.run(["load-surface", dir], { timeout: SURFACE_RELOAD_TIMEOUT_MS });
       },
       warn: (message) => recallLog(`[cortex] WARN: ${message}`),
     });
@@ -121,7 +121,6 @@ export default function (
       const recall = cli.run(["prompt-recall"], {
         stdin: JSON.stringify({ prompt: event.prompt, cwd }),
         timeout: 5_000,
-        cwd,
       });
       if (!recall.ok) recallLog(`[cortex] WARN: ${recall.error}`);
       else if (recall.output) parts.push(recall.output);
@@ -157,7 +156,7 @@ export default function (
     // A refresh that lands after the first turn changes the text, and the
     // next turn injects it.
     const cwd = ctx.cwd;
-    cli.runDetached(["load-surface", cwd], { cwd });
+    cli.runDetached(["load-surface", cwd], { logProject: cwd });
   });
 
   // ─── Compaction and tree moves: the surface may be gone from context ──
@@ -214,7 +213,7 @@ export default function (
       );
       cli.runDetached(["ingest-session"], {
         stdin: hookInput,
-        cwd,
+        logProject: cwd,
         env: llmEnv,
       });
       return;
@@ -238,7 +237,7 @@ export default function (
   pi.registerCommand("cortex-status", {
     description: "Show cortex memory health and stats",
     handler: async (_args, ctx) => {
-      const result = cli.run(["inspect", ctx.cwd], { timeout: 10_000, cwd: ctx.cwd });
+      const result = cli.run(["inspect", ctx.cwd], { timeout: 10_000 });
       if (!result.ok) {
         ctx.ui.notify(`Cortex status failed: ${result.error}`, "error");
       } else if (result.output) {

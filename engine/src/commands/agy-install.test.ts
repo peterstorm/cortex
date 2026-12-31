@@ -47,7 +47,7 @@ describe('installing', () => {
       expect(skill).toStartWith(`---\nname: ${name}\n`);
       expect(skill).not.toContain('CLAUDE_PLUGIN_ROOT');
     }
-    expect(tree(target).map(([, text]) => text).join('')).toContain(`bun ${ROOT}/engine/src/cli.ts recall`);
+    expect(tree(target).map(([, text]) => text).join('')).toContain(`bun --cwd=/ ${ROOT}/engine/src/cli.ts recall`);
   });
 
   test('the script its hooks run is there', () => {

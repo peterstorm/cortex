@@ -177,7 +177,7 @@ describe('Cortex Pi extension shutdown', () => {
     await handlers.get('session_start')?.({ reason: 'startup' }, context);
 
     expect(cli.detached).toEqual([
-      { args: ['load-surface', cwd], options: { cwd } },
+      { args: ['load-surface', cwd], options: { logProject: cwd } },
     ]);
     cli.detached.length = 0;
 
@@ -187,7 +187,7 @@ describe('Cortex Pi extension shutdown', () => {
     const [ingest] = cli.detached;
     expect(ingest.args).toEqual(['ingest-session']);
     expect(ingest.options).toMatchObject({
-      cwd,
+      logProject: cwd,
       env: {
         CORTEX_PI_PROVIDER: 'openai-codex',
         CORTEX_PI_MODEL: 'gpt-5.6-sol',
@@ -533,7 +533,6 @@ describe('Cortex Pi extension diagnostics and surface contract', () => {
       const result = await agentStart(registerHandlers(cli.runner), cwd);
 
       expect(cli.runs.map((run) => run.args)).toEqual([['load-surface', cwd]]);
-      expect(cli.runs[0].options).toMatchObject({ cwd });
       expect(result.message?.content).toBe(surfaceFor('main').trim());
       expect(result.message?.content).not.toContain('old-branch');
     });

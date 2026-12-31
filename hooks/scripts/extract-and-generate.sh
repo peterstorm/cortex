@@ -66,11 +66,11 @@ main() {
 
   # Parse cwd from stdin JSON for generate command
   local cwd
-  cwd=$(echo "$stdin_json" | bun -e "console.log(JSON.parse(require('fs').readFileSync(0, 'utf8')).cwd)" 2>/dev/null || echo "")
+  cwd=$(echo "$stdin_json" | bun --cwd=/ -e "console.log(JSON.parse(require('fs').readFileSync(0, 'utf8')).cwd)" 2>/dev/null || echo "")
 
   # Step 1: Extract (pipe stdin JSON to CLI)
   local extract_ok=true
-  if ! echo "$stdin_json" | bun "$CLI_PATH" extract 2>&1 | tee "$EXTRACT_LOG"; then
+  if ! echo "$stdin_json" | bun --cwd=/ "$CLI_PATH" extract 2>&1 | tee "$EXTRACT_LOG"; then
     log_error "Extract failed (see $EXTRACT_LOG)"
     extract_ok=false
   fi
@@ -78,7 +78,7 @@ main() {
   # Step 2: Backfill embeddings only if extraction succeeded (FR-046)
   if [[ "$extract_ok" == true ]] && [[ -n "$cwd" ]]; then
     log_info "Backfilling embeddings for cwd: $cwd"
-    if ! bun "$CLI_PATH" backfill "$cwd" 2>&1 | tee "$BACKFILL_LOG"; then
+    if ! bun --cwd=/ "$CLI_PATH" backfill "$cwd" 2>&1 | tee "$BACKFILL_LOG"; then
       log_error "Backfill failed (see $BACKFILL_LOG)"
     fi
   fi
@@ -88,7 +88,7 @@ main() {
   # AI-prune, and generate processes.
   if [[ -n "$cwd" ]]; then
     log_info "Running locked maintenance pipeline for cwd: $cwd"
-    if ! bun "$CLI_PATH" maintenance "$cwd" >"$MAINTENANCE_LOG" 2>&1; then
+    if ! bun --cwd=/ "$CLI_PATH" maintenance "$cwd" >"$MAINTENANCE_LOG" 2>&1; then
       log_error "Maintenance failed (see $MAINTENANCE_LOG)"
     fi
   else
@@ -128,14 +128,15 @@ if [[ -z "$stdin_json" ]]; then
   exit 0
 fi
 
-SCRIPT_PATH="${BASH_SOURCE[0]}"
+# Absolute: bun, which starts the worker where there is no setsid, runs in /.
+SCRIPT_PATH="${SCRIPT_DIR}/$(basename "${BASH_SOURCE[0]}")"
 TMP_INPUT="$(mktemp /tmp/cortex-hook-input-XXXXXX.json)"
 printf '%s' "$stdin_json" > "$TMP_INPUT"
 
 if command -v setsid >/dev/null 2>&1; then
   setsid bash "$SCRIPT_PATH" --worker "$TMP_INPUT" >/dev/null 2>&1 &
 else
-  bun -e '
+  bun --cwd=/ -e '
     const { spawn } = require("node:child_process");
     const child = spawn("bash", [process.argv[1], "--worker", process.argv[2]], {
       detached: true,

@@ -21,15 +21,15 @@ Creates an explicit memory with type, priority, scope, and tags. Bypasses extrac
 
 ```bash
 # Store memory, backfill embeddings, regenerate surface (all in one)
-bun ${CLAUDE_PLUGIN_ROOT}/engine/src/cli.ts remember <cwd> <content> [options] && \
-bun ${CLAUDE_PLUGIN_ROOT}/engine/src/cli.ts backfill <cwd> && \
-bun ${CLAUDE_PLUGIN_ROOT}/engine/src/cli.ts generate <cwd>
+bun --cwd=/ ${CLAUDE_PLUGIN_ROOT}/engine/src/cli.ts remember <cwd> <content> [options] && \
+bun --cwd=/ ${CLAUDE_PLUGIN_ROOT}/engine/src/cli.ts backfill <cwd> && \
+bun --cwd=/ ${CLAUDE_PLUGIN_ROOT}/engine/src/cli.ts generate <cwd>
 ```
 
 ## Arguments
 
 **Required:**
-- `<cwd>` - Project working directory (usually `$PWD`)
+- `<cwd>` - Project working directory (absolute path, usually `$PWD`)
 - `<content>` - Memory content (quote if contains spaces)
 
 **Optional:**

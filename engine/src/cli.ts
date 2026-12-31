@@ -493,7 +493,8 @@ async function handleIndexCode(args: string[]): Promise<CommandResult> {
       'manual-index',
       projectDb,
       globalDb,
-      project.name
+      project.name,
+      args[0]
     );
 
     if (!result.success) {

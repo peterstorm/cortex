@@ -39,7 +39,7 @@ source "${SCRIPT_DIR}/lib/cortex-log.sh"
 
 exec 3>&1
 recall_status=0
-recall_stderr="$(cat | bun "$CLI_PATH" prompt-recall 2>&1 1>&3)" || recall_status=$?
+recall_stderr="$(cat | bun --cwd=/ "$CLI_PATH" prompt-recall 2>&1 1>&3)" || recall_status=$?
 exec 3>&-
 
 if (( recall_status != 0 )) && [[ -n "$recall_stderr" ]]; then

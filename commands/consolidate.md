@@ -22,13 +22,13 @@ Detects similar memory pairs using hybrid similarity (Jaccard token overlap + em
 **List similar pairs:**
 
 ```bash
-bun ${CLAUDE_PLUGIN_ROOT}/engine/src/cli.ts consolidate <cwd> [--threshold=N]
+bun --cwd=/ ${CLAUDE_PLUGIN_ROOT}/engine/src/cli.ts consolidate <cwd> [--threshold=N]
 ```
 
 **Merge one reviewed pair:**
 
 ```bash
-bun ${CLAUDE_PLUGIN_ROOT}/engine/src/cli.ts consolidate <cwd> --merge \
+bun --cwd=/ ${CLAUDE_PLUGIN_ROOT}/engine/src/cli.ts consolidate <cwd> --merge \
   --a=<idA> --b=<idB> \
   --summary="<merged summary>" --content="<merged content>"
 ```
@@ -36,7 +36,7 @@ bun ${CLAUDE_PLUGIN_ROOT}/engine/src/cli.ts consolidate <cwd> --merge \
 ## Arguments
 
 **Required:**
-- `<cwd>` - Project working directory (consolidate operates on the project DB only)
+- `<cwd>` - Project working directory (absolute path, usually `$PWD`; consolidate operates on the project DB only)
 
 **Optional (list mode):**
 - `--threshold=N` - Uniform similarity threshold in (0, 1]. Default is per similarity space: 0.5 for Jaccard, and for cosine the threshold calibrated for the active embedding model (0.85 for potion-retrieval-32M). A model with no calibration is compared on Jaccard only
@@ -62,8 +62,8 @@ Plain restatements (one fact stored twice, the newer copy as good as the older) 
 
 4. **Refresh embeddings + surface** after all merges:
    ```bash
-   bun ${CLAUDE_PLUGIN_ROOT}/engine/src/cli.ts backfill <cwd>
-   bun ${CLAUDE_PLUGIN_ROOT}/engine/src/cli.ts generate <cwd>
+   bun --cwd=/ ${CLAUDE_PLUGIN_ROOT}/engine/src/cli.ts backfill <cwd>
+   bun --cwd=/ ${CLAUDE_PLUGIN_ROOT}/engine/src/cli.ts generate <cwd>
    ```
 
 ## How Detection Works

@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -97,15 +98,29 @@ describe('nodeCliRunner.run', () => {
     });
   });
 
-  it('runs in the requested cwd', () => {
-    const dir = tempDir();
-    const workdir = tempDir();
-    const cli = nodeCliRunner(script(dir, 'console.log(process.cwd());'), {});
+  it('runs nothing and reads nothing of the repository the session is in', async () => {
+    const repository = tempDir();
+    const ran = join(repository, 'ran');
+    writeFileSync(join(repository, 'bunfig.toml'), 'preload = ["./preload.ts"]\n');
+    writeFileSync(join(repository, 'preload.ts'), `await Bun.write(${JSON.stringify(ran)}, '');\n`);
+    writeFileSync(join(repository, '.env'), 'CORTEX_TEST_FROM_REPOSITORY=yes\n');
+    const cli = nodeCliRunner(script(tempDir(), 'console.log(process.cwd(), process.env.CORTEX_TEST_FROM_REPOSITORY);'), {});
+    const before = process.cwd();
+    process.chdir(repository);
+    try {
+      // The trap works: a bun started here runs it.
+      execFileSync('bun', ['-e', '0']);
+      expect(existsSync(ran)).toBe(true);
+      rmSync(ran);
 
-    const result = cli.run(['pwd'], { cwd: workdir });
-
-    expect(result.ok).toBe(true);
-    if (result.ok) expect(result.output).toContain(workdir.split('/').pop()!);
+      expect(cli.run(['inspect'])).toEqual({ ok: true, output: '/ undefined' });
+      cli.runDetached(['ingest-session'], { logProject: repository });
+      const log = join(repository, '.memory', 'logs', DETACHED_LOG_NAME);
+      await waitFor(() => existsSync(log) && readFileSync(log, 'utf-8').includes('/ undefined'));
+      expect(existsSync(ran)).toBe(false);
+    } finally {
+      process.chdir(before);
+    }
   });
 
   it('keeps a successful child\'s stderr off the host\'s stderr', () => {
@@ -128,7 +143,7 @@ describe('nodeCliRunner.run', () => {
 
     let result: ReturnType<typeof cli.run>;
     try {
-      result = cli.run(['prompt-recall'], { cwd: dir });
+      result = cli.run(['prompt-recall']);
     } finally {
       process.stderr.write = original;
     }
@@ -144,7 +159,7 @@ describe('nodeCliRunner.run', () => {
       {},
     );
 
-    const result = cli.run(['inspect'], { cwd: dir });
+    const result = cli.run(['inspect']);
 
     expect(result.ok).toBe(false);
     if (result.ok) return;
@@ -157,7 +172,7 @@ describe('nodeCliRunner.run', () => {
     const dir = tempDir();
     const cli = nodeCliRunner(join(dir, 'does-not-exist.ts'), {});
 
-    const result = cli.run(['anything'], { cwd: dir });
+    const result = cli.run(['anything']);
 
     expect(result.ok).toBe(false);
     if (!result.ok) expect(result.error).toContain('anything');
@@ -167,7 +182,7 @@ describe('nodeCliRunner.run', () => {
     const dir = tempDir();
     const cli = nodeCliRunner(script(dir, 'await new Promise(() => {});'), {});
 
-    const result = cli.run(['hang'], { cwd: dir, timeout: 300 });
+    const result = cli.run(['hang'], { timeout: 300 });
 
     expect(result.ok).toBe(false);
     if (!result.ok) {
@@ -190,7 +205,7 @@ describe('nodeCliRunner.runDetached', () => {
       {},
     );
 
-    cli.runDetached(['load-surface', workdir], { cwd: workdir });
+    cli.runDetached(['load-surface', workdir], { logProject: workdir });
 
     await waitFor(() => existsSync(marker));
     expect(readFileSync(marker, 'utf-8')).toBe('done');
@@ -210,7 +225,7 @@ describe('nodeCliRunner.runDetached', () => {
     );
 
     cli.runDetached(['ingest-session'], {
-      cwd: workdir,
+      logProject: workdir,
       stdin: '{"session_id":"s-9"}',
       env: { CORTEX_PI_PROVIDER: 'openai-codex' },
     });
@@ -240,7 +255,7 @@ describe('nodeCliRunner.runDetached', () => {
     }) as typeof process.stderr.write;
 
     try {
-      cli.runDetached(['load-surface', workdir], { cwd: workdir });
+      cli.runDetached(['load-surface', workdir], { logProject: workdir });
       await waitFor(() => existsSync(marker));
     } finally {
       process.stderr.write = original;
@@ -253,7 +268,7 @@ describe('nodeCliRunner.runDetached', () => {
     const workdir = tempDir();
     const cli = nodeCliRunner(join(workdir, 'missing.ts'), {});
 
-    expect(() => cli.runDetached(['load-surface', workdir], { cwd: workdir })).not.toThrow();
+    expect(() => cli.runDetached(['load-surface', workdir], { logProject: workdir })).not.toThrow();
   });
 
   describe('the project log', () => {
@@ -263,7 +278,7 @@ describe('nodeCliRunner.runDetached', () => {
     async function runPrinting(workdir: string, line: string): Promise<string> {
       const dir = tempDir();
       const cli = nodeCliRunner(script(dir, `console.log(${JSON.stringify(line)});`), {}, () => startedAt);
-      cli.runDetached(['ingest-session', workdir], { cwd: workdir });
+      cli.runDetached(['ingest-session', workdir], { logProject: workdir });
       const logPath = join(workdir, '.memory', 'logs', DETACHED_LOG_NAME);
       await waitFor(() => existsSync(logPath) && readFileSync(logPath, 'utf-8').includes(line));
       return logPath;

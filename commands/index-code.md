@@ -19,14 +19,14 @@ Creates a prose-code memory pair in ONE command: embeds the prose summary for se
 ## CLI Command
 
 ```bash
-bun ${CLAUDE_PLUGIN_ROOT}/engine/src/cli.ts index-code <cwd> <filePath> <summary> [--start=N] [--end=N] [--scope=project|global] [--tags=tag1,tag2] [--session=ID]
+bun --cwd=/ ${CLAUDE_PLUGIN_ROOT}/engine/src/cli.ts index-code <cwd> <filePath> <summary> [--start=N] [--end=N] [--scope=project|global] [--tags=tag1,tag2] [--session=ID]
 ```
 
 ## Arguments
 
 **Required:**
 - `<cwd>` - Project working directory (absolute path)
-- `<filePath>` - Path to the code file to index
+- `<filePath>` - Path to the code file to index, absolute or relative to `<cwd>`
 - `<summary>` - Prose description of the code (this is what gets embedded and searched)
 
 **Optional flags:**
@@ -41,7 +41,7 @@ bun ${CLAUDE_PLUGIN_ROOT}/engine/src/cli.ts index-code <cwd> <filePath> <summary
 Single command — no separate `/remember` step needed:
 
 ```bash
-bun ${CLAUDE_PLUGIN_ROOT}/engine/src/cli.ts index-code /path/to/project ./engine/src/core/ranking.ts "Pure ranking function computing composite score from confidence, priority, centrality, and access" --start=40 --end=95 --tags=ranking,core
+bun --cwd=/ ${CLAUDE_PLUGIN_ROOT}/engine/src/cli.ts index-code /path/to/project ./engine/src/core/ranking.ts "Pure ranking function computing composite score from confidence, priority, centrality, and access" --start=40 --end=95 --tags=ranking,core
 ```
 
 ## What Gets Stored
@@ -89,5 +89,5 @@ Returns the code memory ID and confirms the prose-code link (plus how many old v
 ## Integration with Other Skills
 
 - Use `/recall` to find prose descriptions of code
-- Use the traverse CLI to explore code relationships via edges: `bun ${CLAUDE_PLUGIN_ROOT}/engine/src/cli.ts traverse <cwd> <memoryId> [maxDepth]`
+- Use the traverse CLI to explore code relationships via edges: `bun --cwd=/ ${CLAUDE_PLUGIN_ROOT}/engine/src/cli.ts traverse <cwd> <memoryId> [maxDepth]`
 - Use `/forget` to archive if code is refactored away

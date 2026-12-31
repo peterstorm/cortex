@@ -20,13 +20,13 @@ Displays telemetry, memory counts, embedding queue status, and system health met
 ## CLI Command
 
 ```bash
-bun ${CLAUDE_PLUGIN_ROOT}/engine/src/cli.ts inspect <cwd>
+bun --cwd=/ ${CLAUDE_PLUGIN_ROOT}/engine/src/cli.ts inspect <cwd>
 ```
 
 ## Arguments
 
 **Required:**
-- `<cwd>` - Project working directory
+- `<cwd>` - Project working directory (absolute path, usually `$PWD`)
 
 **Optional:**
 - None

@@ -20,13 +20,13 @@ Archives a memory by ID or fuzzy query. Archived memories don't appear in search
 ## CLI Command
 
 ```bash
-bun ${CLAUDE_PLUGIN_ROOT}/engine/src/cli.ts forget <cwd> <idOrQuery>
+bun --cwd=/ ${CLAUDE_PLUGIN_ROOT}/engine/src/cli.ts forget <cwd> <idOrQuery>
 ```
 
 ## Arguments
 
 **Required:**
-- `<cwd>` - Project working directory
+- `<cwd>` - Project working directory (absolute path, usually `$PWD`)
 - `<idOrQuery>` - Memory ID (exact match) or text query (fuzzy search)
 
 ## Usage Examples

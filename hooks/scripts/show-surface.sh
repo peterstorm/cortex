@@ -22,7 +22,7 @@
 #
 # Usage (invoked by the UserPromptSubmit hook):
 # echo '{"session_id":"...","cwd":"...","prompt":"..."}' | ./show-surface.sh
-# Falls back to ./show-surface.sh [cwd] (default $PWD) when run without stdin.
+# Falls back to ./show-surface.sh [absolute cwd] (default $PWD) when run without stdin.
 
 # An extraction child (cortex's own `claude -p` call) gets no memory in its prompt.
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -94,7 +94,7 @@ fi
 # surface it was shown at start, so printing the file here would repeat it.
 exec 3>&1
 show_status=0
-show_stderr="$(printf '%s' "$input" | bun "$HOOK_ENTRY" prompt "${1:-$PWD}" 2>&1 1>&3)" || show_status=$?
+show_stderr="$(printf '%s' "$input" | bun --cwd=/ "$HOOK_ENTRY" prompt "${1:-$PWD}" 2>&1 1>&3)" || show_status=$?
 exec 3>&-
 
 [[ -n "$show_stderr" ]] && printf '%s\n' "$show_stderr" >&2
