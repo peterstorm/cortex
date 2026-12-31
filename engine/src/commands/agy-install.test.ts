@@ -108,7 +108,13 @@ describe('installing', () => {
       for (let i = 0; ; i++) {
         mkdirSync(beside + i);
         writeFileSync(beside + i + '/.cortex-generated', '');
-        try { renameSync(target, beside + i + '.old'); renameSync(beside + i, target); } catch {}
+        try {
+          renameSync(target, beside + i + '.old');
+          renameSync(beside + i, target);
+        } catch (error) {
+          // The install under test moved its own plugin away, or into place, in between.
+          if (!['ENOENT', 'ENOTEMPTY', 'EEXIST'].includes(error.code)) throw error;
+        }
         if (i === 0) console.log('replacing');
       }
     `, target, path.join(ws, 'other-')], { stdout: 'pipe', stderr: 'inherit' });
