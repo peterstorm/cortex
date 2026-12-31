@@ -1,6 +1,6 @@
 # Cortex: How It Works
 
-Cortex is a persistent memory plugin for Claude Code. It automatically learns from your coding sessions and surfaces relevant knowledge when you start new ones.
+Cortex is a persistent memory plugin for Claude Code, Pi and Antigravity CLI (`agy`). It automatically learns from your coding sessions and surfaces relevant knowledge when you start new ones.
 
 ## The 30-Second Version
 
@@ -42,9 +42,9 @@ The surface file lives at the top of the session's checkout — the worktree the
 
 ### 2. During Session
 
-Both harnesses keep injected context in the conversation, so the surface is not repeated per prompt. **Every prompt** triggers two `UserPromptSubmit` hooks: one (`show-surface.sh`) checks the surface against the checked-out branch, reloads it when a `git switch` left it naming another one, and prints it only when that reload changed it; the other (`prompt-recall.sh`) runs recall against your prompt. Pi does the same through one extension: before each agent start it injects the surface only when its text differs from what it last injected (the first turn, after a branch switch or regeneration, and after a new session, a compaction or a move in the session tree), and runs prompt recall every turn. Prompt recall is semantic-first: the prompt is embedded, memories from both databases that are not already in the surface are ranked by cosine, and only hits at or above 0.48 and within 0.15 of the best are kept (max 3). Strict keyword AND matches (every prompt keyword present) supplement them, unless their own embedding scores under 0.35 against the prompt: conversational prompts ("fix them all in a worktree") contain every keyword of many unrelated status memories. Broad keyword OR search is not used on the healthy path — it matched any single generic word and injected unrelated memories every turn — and survives only as the degraded path when the embedder fails.
+Every harness keeps injected context in the conversation, so the surface is not repeated per prompt. **Every prompt** triggers two `UserPromptSubmit` hooks: one (`show-surface.sh`) checks the surface against the checked-out branch, reloads it when a `git switch` left it naming another one, and prints it only when that reload changed it; the other (`prompt-recall.sh`) runs recall against your prompt. Pi does the same through one extension: before each agent start it injects the surface only when its text differs from what it last injected (the first turn, after a branch switch or regeneration, and after a new session, a compaction or a move in the session tree), and runs prompt recall every turn. Under Antigravity CLI one hook does both before the first model call of a turn; it reads from the conversation's transcript which surface it still holds, and injects one when it holds none for the checked-out branch. Prompt recall is semantic-first: the prompt is embedded, memories from both databases that are not already in the surface are ranked by cosine, and only hits at or above 0.48 and within 0.15 of the best are kept (max 3). Strict keyword AND matches (every prompt keyword present) supplement them, unless their own embedding scores under 0.35 against the prompt: conversational prompts ("fix them all in a worktree") contain every keyword of many unrelated status memories. Broad keyword OR search is not used on the healthy path — it matched any single generic word and injected unrelated memories every turn — and survives only as the degraded path when the embedder fails.
 
-A degraded recall still injects a block, so from inside the session it looks like a healthy one that found worse memories, and it exits 0, so neither harness keeps its stderr (Claude Code drops a hook's stderr; Pi's extension pipes it and keeps it only on failure). The CLI therefore appends each of its own warnings — `prompt-recall fell back to keyword search: <why>`, a database that would not open, malformed hook input — timestamped, to `${CORTEX_LOG_DIR:-${XDG_STATE_HOME:-~/.local/state}/cortex}/prompt-recall.log` (`engine/src/infra/prompt-recall-log.ts`; past 1 MiB it moves to `prompt-recall.log.1`). A CLI that crashes cannot, so the Claude Code shim logs a non-zero exit's stderr there and Pi's extension logs a failed run there. A healthy recall writes nothing, so an empty or missing log means every prompt, under either harness, took the semantic path. The surface hooks write to the same log for the same reason: a warning from finding the checkout (git there but unable to answer, so a session in a subdirectory misses its checkout's surface), hook input with no usable `cwd`, a surface that cannot be read, and, from `show-surface.sh`, a bun that failed outright; under Pi the extension passes its recall log for these.
+A degraded recall still injects a block, so from inside the session it looks like a healthy one that found worse memories, and it exits 0, so no harness keeps its stderr (Claude Code drops a hook's stderr; Pi's extension and the `agy` hook keep it only on failure). The CLI therefore appends each of its own warnings — `prompt-recall fell back to keyword search: <why>`, a database that would not open, malformed hook input — timestamped, to `${CORTEX_LOG_DIR:-${XDG_STATE_HOME:-~/.local/state}/cortex}/prompt-recall.log` (`engine/src/infra/prompt-recall-log.ts`; past 1 MiB it moves to `prompt-recall.log.1`). A CLI that crashes cannot, so the Claude Code shim logs a non-zero exit's stderr there, and Pi's extension and the `agy` hook log a failed run there. A healthy recall writes nothing, so an empty or missing log means every prompt, under any harness, took the semantic path. The surface hooks write to the same log for the same reason: a warning from finding the checkout (git there but unable to answer, so a session in a subdirectory misses its checkout's surface), hook input with no usable `cwd`, a surface that cannot be read, and, from `show-surface.sh`, a bun that failed outright; under Pi the extension passes its recall log for these.
 
 Recall embeds the whole prompt, and the static model averages its tokens, so whatever else the prompt carries dilutes the question. A harness that wraps instructions around the user's message (a personality, a system preamble) should pass them as a system prompt instead (`--append-system-prompt` in both Claude Code and Pi; Pi's extension ranks `event.prompt`, which never contains it); otherwise recall matches the instructions, not the question.
 
@@ -68,7 +68,7 @@ When your session ends, the hook detaches a background worker (so nothing blocks
 
 1. **Read transcript** — the JSONL file Claude Code writes during the session. A session that ended before writing its first line has no file; that is an empty input, so extraction succeeds with nothing extracted and the pipeline carries on. Any other read error fails extraction
 2. **Resume from checkpoint** — the transcript is first projected to what the model actually saw (message role/content plus compaction summaries; subagent `details`, tool-result siblings and file-history snapshots are dropped, ~96% of bytes on subagent-heavy sessions). Extraction then advances in 100KB chunks OF THAT PROJECTION, streaming from a stored raw byte offset so cost is proportional to new bytes, and picks up where it left off; an invocation processes at most five chunks, and the rest waits for the next run on the same session (Pi's ingestion worker, below, retries within its budgets)
-3. **Send to the LLM** — prefer the configured direct OpenAI-compatible endpoint with thinking disabled; fall back to `claude -p --model haiku`, or `pi -p --thinking off` under the pi agent (`--thinking low` for a Claude 5.5 model, which refuses `off`). A provider refusal (HTTP 4xx other than 408, unknown provider, failed API key, unsupported model) fails the chunk without a retry; the cursor stays on it for the next run
+3. **Send to the LLM** — prefer the configured direct OpenAI-compatible endpoint with thinking disabled; fall back to `claude -p --model haiku`, or `pi -p --thinking off` under the pi agent (`--thinking low` for a Claude 5.5 model, which refuses `off`), or a tool-less `agy` agent under Antigravity CLI. A provider refusal (HTTP 4xx other than 408, unknown provider, failed API key, unsupported model) fails the chunk without a retry; the cursor stays on it for the next run
 4. **Parse response** — validate each memory/entity candidate (type, confidence, priority). Any invalid candidate makes the whole response a retryable parse failure: the checkpoint covers the chunk, so keeping only the valid ones would consume the rest for good. One exception: an entity whose type is a label outside the vocabulary (`product`, `service`, …) is filed under `other` and logged, because that label alone used to fail 12% of extraction responses. Global-scoped memories go to the global DB
 5. **Store in DB** — insert memories, retain the chunk checkpoint on any memory/fact write failure, and compute similarity edges; entity-only or global-only responses get a deterministic project-local provenance memory so facts always have a valid source
    Once the transcript's end is reached, extraction also runs a lifecycle pass (decay/archive/prune)
@@ -280,7 +280,10 @@ Memories are inserted without embeddings (to avoid blocking extraction). A backg
   global.db                # Global SQLite database, shared by every harness
 
 ~/.local/state/cortex/     # ($CORTEX_LOG_DIR, else $XDG_STATE_HOME/cortex)
-  prompt-recall.log        # per-prompt warnings, both harnesses (degraded recall, DB open failures, crashes; the surface hooks' failures)
+  agy-queue/               # Antigravity CLI conversations waiting to be extracted from
+  agy-ingest.log           # what their worker did
+  agy-llm/                 # where cortex's own agy calls run (holds their agent)
+  prompt-recall.log        # per-prompt warnings, every harness (degraded recall, DB open failures, crashes; the surface hooks' failures)
 
 ~/.claude/
   plugins/
@@ -294,6 +297,7 @@ Memories are inserted without embeddings (to avoid blocking extraction). A backg
           load-surface.sh          # SessionStart hook (refreshes the surface and prints it)
           show-surface.sh          # UserPromptSubmit hook (prints the surface only after a branch switch changed it)
           prompt-recall.sh         # UserPromptSubmit hook (semantic-first recall)
+          agy-hook.sh              # Antigravity CLI's PreInvocation and Stop hooks
       engine/src/          # TypeScript source
       commands/            # Skill markdown files
 ```
@@ -306,10 +310,11 @@ Memories are inserted without embeddings (to avoid blocking extraction). A backg
 |---|---|---|
 | `CORTEX_ONNX_LD_PATH` | Directory holding a 64-bit `libstdc++.so.6` for onnxruntime. Hooks probe the nix store when unset; needed on NixOS, a no-op elsewhere | No |
 | `CORTEX_GLOBAL_DB` | Path of the global database shared by every harness (default `${XDG_DATA_HOME:-~/.local/share}/cortex/global.db`) | No |
-| `CORTEX_LOG_DIR` | Directory of the prompt-recall warning log, `prompt-recall.log` (prompt recall and the surface hooks), under Claude Code and Pi (default `${XDG_STATE_HOME:-~/.local/state}/cortex`) | No |
+| `CORTEX_LOG_DIR` | Directory of the prompt-recall warning log, `prompt-recall.log` (prompt recall and the surface hooks), in every harness, and of the Antigravity CLI adapter's queue (default `${XDG_STATE_HOME:-~/.local/state}/cortex`) | No |
+| `CORTEX_AGY_QUIET_SECONDS` | How long an `agy` conversation must be left alone before cortex extracts from it (default 300) | No |
 | `CORTEX_LLM_API_URL` | Base URL (or `/chat/completions` URL) for an explicit OpenAI-compatible LLM endpoint | No |
 | `CORTEX_LLM_API_KEY` | API key for the explicit OpenAI-compatible LLM endpoint | Required with `CORTEX_LLM_API_URL` |
-| `CORTEX_LLM_BINARY` | Force the headless LLM binary (`claude` or `pi`) | No (auto-detected) |
+| `CORTEX_LLM_BINARY` | Force the headless LLM binary (`claude`, `pi` or `agy`) | No (auto-detected) |
 | `CORTEX_LLM_MODEL` | Model for explicit direct endpoint configuration, or override passed to the fallback LLM binary | Required with explicit direct endpoint config; otherwise no |
 | `CLAUDE_PLUGIN_ROOT` | Plugin directory (set by Claude Code) | Auto |
 

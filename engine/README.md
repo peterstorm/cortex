@@ -187,7 +187,7 @@ SessionEnd hook (JSON stdin: {session_id, transcript_path, cwd})
         4. For each chunk:
            a. buildExtractionPrompt(chunk, git, project, entities) [pure]
            b. LLM: direct OpenAI-compatible endpoint, else headless CLI
-              (claude -p --model haiku, or pi -p) → raw response
+              (claude -p --model haiku, pi -p, or agy) → raw response
            c. parseExtractionResponse(response) → memories + entity facts [pure]
            d. Route candidates by scope: global-scoped → global DB,
               everything else → project DB
@@ -513,7 +513,24 @@ Batch embedding processing. Fetches active memories with no usable vector (none,
 
 ### show-surface (hook entry, not a subcommand)
 
-`bun show-surface-hook.ts start|prompt [cwd]`: the surface hooks' entry. It reads the session directory from the hook's JSON on stdin (`cwd`), else the argument, else its own directory (stdin that holds something without a usable `cwd` is logged before that fallback; an empty stdin is a manual run and stays quiet), and shows that session's surface: `<surfaceDir>/.claude/cortex-memory.local.md`, at the top of the session's checkout. Both harnesses keep injected context in the conversation, so it is not printed per prompt. `start` (run by `load-surface.sh` at `SessionStart`) prints it; `prompt` (run by `show-surface.sh` at `UserPromptSubmit`) prints it only when a branch reload just changed its text, and nothing otherwise — a failed or no-op reload is no change. `show-surface.sh` skips bun altogether when no surface file exists in the session directory or any directory above it up to the checkout top, which is where the surface always is (up to `/` when git is there but cannot answer, so the engine runs and logs why). When the surface's `**Branch:**` header is not the header the renderer would write for the checked-out branch (`surfaceIsForBranch`), it first runs `cli.ts load-surface <cwd>`. The comparison is between renderings because the renderer escapes and trims branch names (`<`, a leading `#`, CORTEX markers, more than 200 characters); comparing against the raw name reloaded such a branch on every prompt. The pi extension calls the same `showSurface` before each agent start, with its own CLI runner as the reload, and injects the surface only when its text differs from what it last injected (`pi/surface-injection.ts`; forgotten on `session_start`, `session_compact` and `session_tree`). Neither harness keeps this process's stderr, so its warnings (git could not say where the checkout is, unusable hook input) and an unreadable surface go to the prompt-recall log too, `${CORTEX_LOG_DIR:-${XDG_STATE_HOME:-~/.local/state}/cortex}/prompt-recall.log`; under Pi the extension passes its recall log, and `show-surface.sh` logs a bun that failed outright. It is a separate entry rather than a `cli.ts` subcommand so that a process that runs on every prompt and at every session start does not load the whole engine (about 40 ms per start against 105 ms).
+`bun show-surface-hook.ts start|prompt [cwd]`: the surface hooks' entry. It reads the session directory from the hook's JSON on stdin (`cwd`), else the argument, else its own directory (stdin that holds something without a usable `cwd` is logged before that fallback; an empty stdin is a manual run and stays quiet), and shows that session's surface: `<surfaceDir>/.claude/cortex-memory.local.md`, at the top of the session's checkout. Every harness keeps injected context in the conversation, so it is not printed per prompt. `start` (run by `load-surface.sh` at `SessionStart`) prints it; `prompt` (run by `show-surface.sh` at `UserPromptSubmit`) prints it only when a branch reload just changed its text, and nothing otherwise — a failed or no-op reload is no change. `show-surface.sh` skips bun altogether when no surface file exists in the session directory or any directory above it up to the checkout top, which is where the surface always is (up to `/` when git is there but cannot answer, so the engine runs and logs why). When the surface's `**Branch:**` header is not the header the renderer would write for the checked-out branch (`surfaceIsForBranch`), it first runs `cli.ts load-surface <cwd>`. The comparison is between renderings because the renderer escapes and trims branch names (`<`, a leading `#`, CORTEX markers, more than 200 characters); comparing against the raw name reloaded such a branch on every prompt. The pi extension calls the same `showSurface` before each agent start, with its own CLI runner as the reload, and injects the surface only when its text differs from what it last injected (`pi/surface-injection.ts`; forgotten on `session_start`, `session_compact` and `session_tree`). Neither harness keeps this process's stderr, so its warnings (git could not say where the checkout is, unusable hook input) and an unreadable surface go to the prompt-recall log too, `${CORTEX_LOG_DIR:-${XDG_STATE_HOME:-~/.local/state}/cortex}/prompt-recall.log`; under Pi the extension passes its recall log, and `show-surface.sh` logs a bun that failed outright. It is a separate entry rather than a `cli.ts` subcommand so that a process that runs on every prompt and at every session start does not load the whole engine (about 40 ms per start against 105 ms).
+
+### agy-hook (hook entry, not a subcommand)
+
+`bun agy-hook.ts pre-invocation|stop`: Antigravity CLI's hooks, run by `hooks/scripts/agy-hook.sh`. The shim answers `{}` without starting bun for an extraction child, for a model call after a turn's first, and for a turn that still waits for a subagent. It always prints exactly one JSON object and exits 0, because `agy` parses the output strictly.
+
+| Part | Where |
+|---|---|
+| What a transcript line is | `core/agy-transcript.ts` (also used by extraction's projection and `eval-turns observe`) |
+| What to inject | `core/agy-hook.ts`: folds the transcript into what the model still holds, then compares |
+| When to ingest | `core/agy-queue.ts` (policy), `infra/agy-queue-store.ts` (files), `infra/process-lock.ts` (one worker; the lock ends with its process), `commands/agy-ingest.ts` (loop), `agy-worker.ts` (process) |
+| The LLM call | `infra/agy-llm.ts`, through `infra/claude-llm.ts` |
+
+A conversation is taken from the queue by renaming its file to `.claimed`. A turn that ends during its ingestion therefore queues it afresh, and the next worker puts back what a dead one had claimed.
+
+### agy-install, agy-uninstall
+
+Write or remove the `agy` plugin. Args: `[--workspace=<dir> | --global]`. `core/agy-plugin.ts` renders it from `commands/*.md`; `.cortex-generated` marks a folder cortex may replace. See the README's "Antigravity CLI" section.
 
 ### load-surface
 
@@ -550,11 +567,11 @@ SessionStart fast path. Checks cache and serves if fresh (<24h); on cache miss o
 | Variable | Purpose | Required |
 |---|---|---|
 | `CORTEX_ONNX_LD_PATH` | Directory holding a 64-bit `libstdc++.so.6` for `onnxruntime-node` (local embeddings). Hooks probe the nix store when unset | No (needed on NixOS only) |
-| `CORTEX_LLM_BINARY` | Force headless LLM binary (`claude` or `pi`) | No (auto-detected) |
-| `CORTEX_LLM_MODEL` | Override model for the LLM binary | No (`haiku` for claude; none for pi) |
+| `CORTEX_LLM_BINARY` | Force headless LLM binary (`claude`, `pi` or `agy`) | No (auto-detected) |
+| `CORTEX_LLM_MODEL` | Override model for the LLM binary | No (`haiku` for claude; `gemini-4-hydrogen-low` for agy; none for pi) |
 | `CLAUDE_PLUGIN_ROOT` | Plugin directory | Auto-set by Claude Code |
 
-Extraction, AI prune, and edge classification shell out to a headless coding-agent CLI: `claude -p --model haiku` by default, or `pi -p` when running under the pi agent (no `--model` flag — pi's configured provider default is used). Embeddings need no key or network service: they are computed in-process. If the embedder cannot load or embed, `recall` falls back to keyword search and backfill reports the memories as failed; extraction still works.
+Extraction, AI prune, and edge classification shell out to a headless coding-agent CLI: `claude -p --model haiku` by default, or `pi -p` when running under the pi agent (no `--model` flag — pi's configured provider default is used), or `agy` under Antigravity CLI. Embeddings need no key or network service: they are computed in-process. If the embedder cannot load or embed, `recall` falls back to keyword search and backfill reports the memories as failed; extraction still works.
 
 ## Testing
 

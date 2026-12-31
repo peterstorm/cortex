@@ -1,6 +1,6 @@
 {
   "name": "cortex",
   "version": "0.2.0",
-  "description": "Persistent memory plugin for Claude Code - extracts session knowledge, surfaces ranked context, provides semantic recall",
+  "description": "Persistent memory plugin for Claude Code, Pi and Antigravity CLI - extracts session knowledge, surfaces ranked context, provides semantic recall",
   "author": { "name": "peterstorm" }
 }

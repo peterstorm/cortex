@@ -8,6 +8,7 @@ import { MEMORY_TYPES } from './types.js';
 import { SUMMARY_MAX_CHARS } from '../config.js';
 import type { EntityFactCandidate, EntityProfile } from './entities.js';
 import { isEntityType, isValidEntityFactCandidate } from './entities.js';
+import { RECALL_END_MARKER, RECALL_START_MARKER, SURFACE_END_MARKER, SURFACE_START_MARKER } from './injected-blocks.js';
 import { extractJsonSlice } from './json-utils.js';
 
 /** Result of parsing an extraction response — memories and optional entity-facts */
@@ -116,6 +117,11 @@ export function truncateTranscript(
   };
 }
 
+/** No marker holds a character that means something in a pattern. */
+const blocksBetween = (start: string, end: string): RegExp => new RegExp(`${start}[\\s\\S]*?${end}`, 'g');
+const SURFACE_BLOCKS = blocksBetween(SURFACE_START_MARKER, SURFACE_END_MARKER);
+const RECALL_BLOCKS = blocksBetween(RECALL_START_MARKER, RECALL_END_MARKER);
+
 /**
  * Strip injected cortex memory surface blocks from transcript content.
  * The UserPromptSubmit hook re-injects the surface markdown on every user
@@ -126,15 +132,7 @@ export function truncateTranscript(
  * ever land. Strip the marker-bracketed blocks before building the prompt.
  */
 export function stripInjectedMemorySurface(content: string): string {
-  return content
-    .replace(
-      /<!-- CORTEX_MEMORY_START -->[\s\S]*?<!-- CORTEX_MEMORY_END -->/g,
-      ""
-    )
-    .replace(
-      /<!-- CORTEX_RECALL_START -->[\s\S]*?<!-- CORTEX_RECALL_END -->/g,
-      ""
-    );
+  return content.replace(SURFACE_BLOCKS, '').replace(RECALL_BLOCKS, '');
 }
 
 /**
@@ -175,7 +173,7 @@ export function buildExtractionPrompt(
 
   const knownEntitiesBlock = formatKnownEntities(knownEntities);
 
-  return `Extract memories from this Claude Code session transcript.
+  return `Extract memories from this coding agent session transcript.
 
 Git Context:
 ${contextBlock}

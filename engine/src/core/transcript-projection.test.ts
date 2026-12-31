@@ -12,6 +12,41 @@ import {
   MAX_UNPARSEABLE_LINE_BYTES,
 } from './transcript-projection.js';
 
+describe('projectTranscriptLine — Antigravity CLI steps', () => {
+  const step = (fields: Readonly<Record<string, unknown>>): string =>
+    JSON.stringify({ step_index: 3, status: 'DONE', created_at: '2026-12-31T09:00:00Z', ...fields });
+  const projected = (fields: Readonly<Record<string, unknown>>): unknown => {
+    const line = projectTranscriptLine(step(fields));
+    return line === null ? null : JSON.parse(line);
+  };
+
+  it('gives the prompt its role and drops what agy wrapped around it', () => {
+    expect(projected({ source: 'USER_EXPLICIT', type: 'USER_INPUT', content: '<USER_REQUEST>\nfix it\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\ntime\n</ADDITIONAL_METADATA>' }))
+      .toEqual({ role: 'user', content: 'fix it' });
+  });
+
+  it('keeps a model step that only calls tools, which has no content at all', () => {
+    expect(projected({ source: 'MODEL', type: 'PLANNER_RESPONSE', thinking: 'secret', tool_calls: [{ name: 'run_command', args: { CommandLine: 'ls' } }] }))
+      .toEqual({ role: 'assistant', content: [{ type: 'tool_use', name: 'run_command', input: { CommandLine: 'ls' } }] });
+  });
+
+  it('keeps tool output, clamped, and the summary of a compaction', () => {
+    const output = projected({ source: 'MODEL', type: 'GENERIC', content: 'x'.repeat(MAX_PROJECTED_STRING_BYTES * 2) }) as { role: string; content: string };
+    expect(output.role).toBe('tool');
+    expect(output.content.length).toBeLessThan(MAX_PROJECTED_STRING_BYTES + 100);
+    expect(projected({ source: 'SYSTEM', type: 'CHECKPOINT', content: '# Resuming' })).toEqual({ role: 'compaction', content: '# Resuming' });
+  });
+
+  it.each(['<!-- CORTEX_MEMORY_START -->', '<!-- CORTEX_RECALL_START -->'])('drops the message that injected %s: extracting from it would teach cortex its own memory', (marker) => {
+    expect(projected({ source: 'SYSTEM_SDK', type: 'SYSTEM_MESSAGE', content: `injected by a hook:\n${marker}\n- a memory` })).toBeNull();
+    expect(projected({ source: 'SYSTEM', type: 'SYSTEM_MESSAGE', content: 'a subagent reports: done' })).toEqual({ role: 'system', content: 'a subagent reports: done' });
+  });
+
+  it('drops an API error', () => {
+    expect(projected({ source: 'SYSTEM', type: 'ERROR_MESSAGE', error: 'HTTP 503', content: 'HTTP 503' })).toBeNull();
+  });
+});
+
 describe('projectTranscriptLine — drops what no model saw', () => {
   it('drops pi message.details (the 96%-of-bytes case)', () => {
     const line = JSON.stringify({

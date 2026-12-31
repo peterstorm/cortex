@@ -78,7 +78,7 @@ export function describeRefusal(refusal: ProviderRefusal): string {
   return match(refusal)
     .with({ kind: 'http-status' }, ({ status }) => `HTTP ${status}`)
     .with({ kind: 'unknown-provider' }, () => 'unknown provider')
-    .with({ kind: 'auth-failed' }, () => 'API key auth failed')
+    .with({ kind: 'auth-failed' }, () => 'authentication failed')
     .with({ kind: 'model-unsupported' }, () => 'model not supported for this account')
     .exhaustive();
 }

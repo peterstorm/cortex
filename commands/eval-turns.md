@@ -1,7 +1,7 @@
 ---
 name: eval-turns
 version: "1.0.0"
-description: "Score what conversations accumulate from the memory cortex injects on every turn: the committed turn benchmark (repeats, fresh answers, chatter, block size, surface use) and what real Claude Code and Pi transcripts were actually given. USE before and after changing what the hooks inject per turn, and when the user asks whether per-turn injection is working."
+description: "Score what conversations accumulate from the memory cortex injects on every turn: the committed turn benchmark (repeats, fresh answers, chatter, block size, surface use) and what real Claude Code, Pi and Antigravity CLI transcripts were actually given. USE before and after changing what the hooks inject per turn, and when the user asks whether per-turn injection is working."
 ---
 
 # /eval-turns - Measure What Every Turn Injects
@@ -13,7 +13,7 @@ description: "Score what conversations accumulate from the memory cortex injects
 
 ## Description
 
-`/eval-recall` scores one prompt at a time. `/eval-turns` scores conversations. Both harnesses keep every injected block in context, so a turn is scored against what the conversation already holds: the surface from its start plus every earlier block.
+`/eval-recall` scores one prompt at a time. `/eval-turns` scores conversations. Every harness keeps every injected block in context, so a turn is scored against what the conversation already holds: the surface from its start plus every earlier block.
 
 - **`bench`:** replays the committed conversations (`engine/eval/turn-bench/`) over the recall benchmark's memory, turn by turn, through the hook's own code. It scores each turn against its topic's complete answer key and fails when a metric falls past its tolerance from `baseline.json`. CI runs the same check.
 - **`observe`:** reads the harnesses' own transcripts and reports what cortex really injected. It needs no labels and no model. With `--replay`, it also shows what today's hook would inject for the same prompts.
@@ -33,7 +33,7 @@ bun ${CLAUDE_PLUGIN_ROOT}/engine/src/cli.ts eval-turns observe [--cwd=<cwd> | --
   - `--write-baseline`: accept today's numbers as the new baseline.
 - `observe`: report what real sessions were given.
   - `--cwd=<dir>`: the project whose transcripts to read. Defaults to the working directory.
-  - `--all`: every project's transcripts, for both harnesses. Cannot be combined with `--cwd` or `--replay`.
+  - `--all`: every project's transcripts, in every harness. Cannot be combined with `--cwd` or `--replay`.
   - `--since=YYYY-MM-DD`: only sessions started on or after this date.
   - `--last=N`: only the latest N sessions.
   - `--replay`: also run the interactive prompts through today's hook, over a snapshot of the project's memory.

@@ -1,6 +1,6 @@
 # Cortex
 
-Persistent memory plugin for [Claude Code](https://docs.anthropic.com/en/docs/claude-code). Automatically learns from your coding sessions and surfaces relevant knowledge in future ones.
+Persistent memory plugin for [Claude Code](https://docs.anthropic.com/en/docs/claude-code), Pi and [Antigravity CLI](#antigravity-cli-agy) (`agy`), which share one memory. Automatically learns from your coding sessions and surfaces relevant knowledge in future ones.
 
 ```
 Session ends  → reads transcript → extracts memories → stores in SQLite
@@ -30,7 +30,7 @@ Claude Code reads `.claude/cortex-memory.local.md` as context, giving it "memory
 
 ### Session Start
 
-A `SessionStart` hook loads a cached "surface" — a compact markdown summary of the most relevant memories — and prints it into context. The surface file lives at the top of the session's checkout (`<checkout>/.claude/cortex-memory.local.md`: the worktree the session runs in, so a session in a subdirectory shares it; a standalone workspace's own root; the session directory outside git). The cache is keyed by `sha256(branch:checkout)` and valid for 24 hours. If stale or missing, it regenerates from the database — but only for projects that already have a project database, or a stray one waiting to be merged (the hook never creates databases in untouched projects). The hook's stdout is the surface and nothing else; the CLI's own output goes to a per-process log kept only on failure. Both harnesses keep injected context in the conversation, so the surface is shown once, not per prompt: at session start, and again whenever `SessionStart` fires (resume, `/clear`, after compaction). A `UserPromptSubmit` hook (`show-surface.sh`) prints it mid-session only when a `git switch` changed it: it reloads a surface that names another branch, and prints the result if the text changed. In Pi the cache refresh is detached so startup and `/new` do not wait on the engine CLI (an existing surface remains readable until the atomic refresh completes), and the extension injects the surface before an agent start only when its text differs from what it last injected — on the first turn, after a change, and after a new session, a compaction or a move in the session tree — through the same engine function, `commands/show-surface.ts`. A second `UserPromptSubmit` hook (`prompt-recall.sh`) runs recall against your prompt — semantic-first (cosine floor 0.48, within a 0.15 band of the best hit, memories already in the surface excluded before ranking), supplemented by strict keyword AND matches whose own embedding does not score them under 0.35. Broad keyword OR search only runs as the degraded path when the embedder is unavailable, and every degradation is logged with its cause, by the engine itself so Pi runs are covered too, to `${CORTEX_LOG_DIR:-~/.local/state/cortex}/prompt-recall.log` — an empty log means every prompt took the semantic path.
+A `SessionStart` hook loads a cached "surface" — a compact markdown summary of the most relevant memories — and prints it into context. The surface file lives at the top of the session's checkout (`<checkout>/.claude/cortex-memory.local.md`: the worktree the session runs in, so a session in a subdirectory shares it; a standalone workspace's own root; the session directory outside git). The cache is keyed by `sha256(branch:checkout)` and valid for 24 hours. If stale or missing, it regenerates from the database — but only for projects that already have a project database, or a stray one waiting to be merged (the hook never creates databases in untouched projects). The hook's stdout is the surface and nothing else; the CLI's own output goes to a per-process log kept only on failure. Every harness keeps injected context in the conversation, so the surface is shown once, not per prompt: at session start, and again whenever `SessionStart` fires (resume, `/clear`, after compaction). A `UserPromptSubmit` hook (`show-surface.sh`) prints it mid-session only when a `git switch` changed it: it reloads a surface that names another branch, and prints the result if the text changed. In Pi the cache refresh is detached so startup and `/new` do not wait on the engine CLI (an existing surface remains readable until the atomic refresh completes), and the extension injects the surface before an agent start only when its text differs from what it last injected — on the first turn, after a change, and after a new session, a compaction or a move in the session tree — through the same engine function, `commands/show-surface.ts`. A second `UserPromptSubmit` hook (`prompt-recall.sh`) runs recall against your prompt — semantic-first (cosine floor 0.48, within a 0.15 band of the best hit, memories already in the surface excluded before ranking), supplemented by strict keyword AND matches whose own embedding does not score them under 0.35. Broad keyword OR search only runs as the degraded path when the embedder is unavailable, and every degradation is logged with its cause, by the engine itself so Pi runs are covered too, to `${CORTEX_LOG_DIR:-~/.local/state/cortex}/prompt-recall.log` — an empty log means every prompt took the semantic path.
 
 ### During a Session
 
@@ -51,14 +51,22 @@ Steps 3-6 run through one per-project-locked `maintenance` command. Simultaneous
 
 The Pi extension launches extract → backfill → maintenance as one detached `ingest-session` worker. Its `session_shutdown` handler returns immediately, so `/new` and `/q` do not wait for transcript ingestion. Ephemeral sessions — subagent spawns run `pi -p --no-session` — have no persisted transcript, so their shutdown spawns **nothing** (no extraction, no maintenance): nothing new entered the store, and running ai-prune would only spend LLM budget competing with the live agents that spawned the session. The spawning session's own ingestion pipeline maintains the store, and manual `bun engine/src/cli.ts maintenance <cwd>` remains available for catch-up.
 
-Nested extraction LLMs inherit `CORTEX_EXTRACTING=1`, the extraction marker (`engine/src/core/extraction-marker.ts`; Claude Code's hooks check it through `hooks/scripts/lib/extraction-child.sh`). Such a child is cortex asking a model to extract or classify, not a user's session, so every cortex hook in both harnesses leaves it alone. It gets no surface and no recall block in its prompt, refreshes no surface, and its shutdown is a terminal no-op. The last of these prevents a headless extraction process from recursively spawning another maintenance pipeline. All hooks remain non-blocking and never fail the parent session.
+Nested extraction LLMs inherit `CORTEX_EXTRACTING=1`, the extraction marker (`engine/src/core/extraction-marker.ts`; Claude Code's hooks check it through `hooks/scripts/lib/extraction-child.sh`). Such a child is cortex asking a model to extract or classify, not a user's session, so every cortex hook in every harness leaves it alone. It gets no surface and no recall block in its prompt, refreshes no surface, and its shutdown is a terminal no-op. The last of these prevents a headless extraction process from recursively spawning another maintenance pipeline. All hooks remain non-blocking and never fail the parent session.
+
+### Under Antigravity CLI
+
+`agy` has other events, so the same steps hang on other hooks (`hooks/scripts/agy-hook.sh` → `engine/src/agy-hook.ts`):
+
+- **Memory goes in at the first model call of a turn** (`PreInvocation`, call 0). `agy`'s `SessionStart` fires neither on resume nor after a compaction, so cortex reads the conversation's own transcript instead. It injects the surface when the conversation does not hold the one for the checked-out branch: at the start, after a compaction, after a `git switch`. Every new prompt gets prompt recall. Later model calls of the turn and subagents get nothing.
+- **A session counts as over once nobody has continued it for five minutes.** `agy` reports the end of each turn (`Stop`) and never the end of a session. Each turn's end queues the conversation in `${CORTEX_LOG_DIR:-~/.local/state/cortex}/agy-queue/` and makes sure one background worker runs. The worker waits out the quiet period (`CORTEX_AGY_QUIET_SECONDS`), then runs the `ingest-session` pipeline Pi uses. A conversation continued later is queued again, and extraction resumes from its checkpoint. A failed ingestion is tried three times. What a reboot leaves in the queue is picked up after the next turn in any project that has cortex installed. The worker logs to `agy-ingest.log` beside the queue.
+- **`agy` answers cortex's own LLM calls** when no direct endpoint is configured: an agent without tools or customizations, on `gemini-4-hydrogen-low` (`CORTEX_LLM_MODEL` overrides). Cortex deletes the conversation each call leaves in your history. A call killed by its timeout or ending without a result reports no conversation id, so that one stays.
 
 ## Installation
 
 ### Prerequisites
 
 - [Bun](https://bun.sh) runtime
-- Claude Code CLI (provides `claude` binary on PATH)
+- Claude Code CLI (provides `claude` binary on PATH), Pi, or Antigravity CLI (`agy`)
 
 ### Setup (marketplace install)
 
@@ -86,6 +94,41 @@ Then install engine dependencies inside the installed plugin's `engine/` directo
    ```
 
 3. Restart Claude Code — the plugin registers automatically via `plugin.json` and `hooks.json`.
+
+### Antigravity CLI (`agy`)
+
+From a clone (or the installed Claude Code plugin's directory), with the engine's dependencies installed:
+
+```bash
+bun engine/src/cli.ts agy-install --workspace=<project>   # one project; default: the current directory
+bun engine/src/cli.ts agy-install --global                # every agy session
+bun engine/src/cli.ts agy-uninstall [--workspace=<project> | --global]
+```
+
+This writes a small plugin to `<project>/.agents/plugins/cortex/` or `~/.gemini/config/plugins/cortex/`: the hooks, and each cortex command as a skill (`/recall`, `/remember`, …), because `agy` loads no plugin commands. Start a new `agy` session to load it.
+
+- **The engine stays where it is.** The plugin holds absolute paths to this checkout, so an engine update takes effect by itself. Run `agy-install` again after the commands or hooks changed or the checkout moved. A Claude Code marketplace update moves it.
+- **It can run at every start.** An install that is up to date changes nothing and takes about 0.1 s, so a shell function can keep every repository you open `agy` in current:
+
+  ```bash
+  # ~/.bashrc or ~/.zshrc; replace <cortex> with this checkout
+  agy() {
+    local root
+    if root=$(git rev-parse --show-toplevel 2>/dev/null); then
+      # From /: bun runs what a bunfig.toml in its directory names, and the repository may be a stranger's.
+      (cd / && bun <cortex>/engine/src/cli.ts agy-install --workspace="$root" </dev/null >/dev/null) ||
+        echo "cortex: agy-install failed; starting agy anyway" >&2
+    fi
+    command agy "$@"
+  }
+  ```
+
+  `agy` started in a subdirectory finds the plugin at the repository's root. `command agy` starts it without the function.
+- **It is not committed.** A `.gitignore` inside the plugin keeps it out of the project's repository, since the paths are this machine's.
+- **Nothing of yours is overwritten.** The commands refuse a `cortex` plugin they did not write.
+- **`--global` and Loom:** Loom refuses `agy` as a subagent backend while `~/.gemini/config/plugins` holds anything. Use `--workspace` if you rely on that.
+
+Written against `agy` 1.6.1. The transcript and the conversation index cortex reads are undocumented and may change with a release.
 
 ## Commands
 
@@ -180,7 +223,7 @@ Cortex follows a **Functional Core / Imperative Shell** design:
 │  db.ts           SQLite CRUD, schema, FTS5            │
 │  filesystem.ts   PID locking, surface write           │
 │  git-context.ts  Branch, commits, changed files       │
-│  claude-llm.ts   Headless LLM CLI client (claude/pi)  │
+│  claude-llm.ts   Headless LLM CLI (claude/pi/agy)     │
 │  local-embed.ts  Local embedder (transformers.js)     │
 └───────────────────────────────────────────────────────┘
                           ↕
@@ -242,7 +285,7 @@ A subdirectory database in a directory no session starts from again is not found
 | Service | Purpose | Required |
 |---|---|---|
 | OpenAI-compatible LLM endpoint | Preferred transport for memory extraction, AI pruning, and the manual `semantic-edges` command; configure `CORTEX_LLM_API_URL`, `CORTEX_LLM_API_KEY`, and `CORTEX_LLM_MODEL`, or a compatible Pi provider | No (falls back to a headless CLI) |
-| Headless agent CLI (`claude -p --model haiku`, or `pi -p` under the Pi agent) | Fallback transport when no direct OpenAI-compatible endpoint is configured, or a single direct call fails | No (required only when the direct endpoint is unavailable; override with `CORTEX_LLM_BINARY`/`CORTEX_LLM_MODEL`. After 3 consecutive direct failures the fallback is suppressed — the server is saturated and escalation would only add load — and the work is deferred to the next run; tune with `CORTEX_LLM_MAX_DIRECT_FAILURES`. A provider refusal reported by the CLI — an HTTP 4xx other than 408, an unknown provider, a failed API key, a model the account may not use — ends the run's LLM work the same way, since the same request would be refused again) |
+| Headless agent CLI (`claude -p --model haiku`, `pi -p` under the Pi agent, or `agy` under Antigravity CLI) | Fallback transport when no direct OpenAI-compatible endpoint is configured, or a single direct call fails | No (required only when the direct endpoint is unavailable; override with `CORTEX_LLM_BINARY`/`CORTEX_LLM_MODEL`. After 3 consecutive direct failures the fallback is suppressed — the server is saturated and escalation would only add load — and the work is deferred to the next run; tune with `CORTEX_LLM_MAX_DIRECT_FAILURES`. A provider refusal reported by the CLI — an HTTP 4xx other than 408, an unknown provider, a failed API key, a model the account may not use — ends the run's LLM work the same way, since the same request would be refused again) |
 | @huggingface/transformers (model2vec static model) | Local embedding (`minishlab/potion-retrieval-32M`, 512-dim, CPU-only) | Bundled |
 
 ## Memory Model
@@ -593,7 +636,7 @@ What the benchmark says today. The all-case numbers are `baseline.json`; the per
 
 ### Turn eval (`eval-turns`)
 
-`eval-recall` scores each prompt on its own. Injection happens on every turn, though, and both harnesses keep what was injected in the conversation. So a memory injected on turn 2 is still in context on turn 5, and injecting it again costs context and adds nothing. A follow-up ("and the staging one?") leans on the turns before it, and chatter ("ok do it") should get nothing. `eval-turns` scores what a conversation *accumulates*: each turn against what the conversation already held, which is the surface from its start plus every earlier block.
+`eval-recall` scores each prompt on its own. Injection happens on every turn, though, and every harness keeps what was injected in the conversation. So a memory injected on turn 2 is still in context on turn 5, and injecting it again costs context and adds nothing. A follow-up ("and the staging one?") leans on the turns before it, and chatter ("ok do it") should get nothing. `eval-turns` scores what a conversation *accumulates*: each turn against what the conversation already held, which is the surface from its start plus every earlier block.
 
 It has two parts:
 - **The benchmark** (`bench`): labelled, synthetic, and a CI gate.
@@ -622,7 +665,7 @@ It has two parts:
 | `surface.used` / `surface.stale` | Share of the surface's memories relevant to at least one turn; surface memories that are stale for some turn, shown as current all conversation |
 
 **The observer.** `observe` reads the harnesses' own session transcripts and reports what cortex really injected. It needs no labels and no model.
-- **Where it reads:** Claude Code's `~/.claude/projects/<project>/` (or `$CLAUDE_CONFIG_DIR`) and Pi's `~/.pi/agent/sessions/<project>/`.
+- **Where it reads:** Claude Code's `~/.claude/projects/<project>/` (or `$CLAUDE_CONFIG_DIR`), Pi's `~/.pi/agent/sessions/<project>/`, and Antigravity CLI's `~/.gemini/antigravity-cli/brain/<conversation>/`, matched to a project through its conversation index. An `agy` transcript does not say whether `agy -p` or a person sent a prompt, so its sessions all count as interactive.
 - **What it reports:**
   - the share of prompts given a recall block, and memories per block;
   - the share of injected memories the conversation already held (an earlier block's, or a line of the surface it held), with a compaction resetting what is held;
@@ -650,11 +693,12 @@ What it says today: the benchmark's numbers are in `engine/eval/turn-bench/basel
 |---|---|---|
 | `CORTEX_ONNX_LD_PATH` | Directory holding a 64-bit `libstdc++.so.6` for onnxruntime. Hooks probe the nix store when unset; needed on NixOS, a no-op elsewhere | No |
 | `CORTEX_GLOBAL_DB` | Path of the global database shared by every harness (default `${XDG_DATA_HOME:-~/.local/share}/cortex/global.db`) | No |
-| `CORTEX_LOG_DIR` | Directory of the prompt-recall warning log, `prompt-recall.log` (prompt recall and the surface hooks), under Claude Code and Pi (default `${XDG_STATE_HOME:-~/.local/state}/cortex`) | No |
+| `CORTEX_LOG_DIR` | Directory of the prompt-recall warning log, `prompt-recall.log` (prompt recall and the surface hooks), in every harness, and of what the Antigravity CLI adapter keeps: `agy-queue/`, `agy-ingest.log`, `agy-llm/` (default `${XDG_STATE_HOME:-~/.local/state}/cortex`) | No |
+| `CORTEX_AGY_QUIET_SECONDS` | How long an `agy` conversation must be left alone before cortex extracts from it | No (default 300) |
 | `CORTEX_LLM_API_URL` | Base URL (or `/chat/completions` URL) for an explicit OpenAI-compatible LLM endpoint | No |
 | `CORTEX_LLM_API_KEY` | API key for the explicit OpenAI-compatible LLM endpoint | Required with `CORTEX_LLM_API_URL` |
-| `CORTEX_LLM_BINARY` | Force the headless LLM binary (`claude` or `pi`) | No (auto-detected) |
-| `CORTEX_LLM_MODEL` | Model for explicit direct endpoint configuration, or override passed to the fallback LLM binary | Required with explicit direct endpoint config; otherwise no (`haiku` for claude; none for pi) |
+| `CORTEX_LLM_BINARY` | Force the headless LLM binary (`claude`, `pi` or `agy`) | No (auto-detected) |
+| `CORTEX_LLM_MODEL` | Model for explicit direct endpoint configuration, or override passed to the fallback LLM binary | Required with explicit direct endpoint config; otherwise no (`haiku` for claude; `gemini-4-hydrogen-low` for agy; none for pi) |
 | `CORTEX_LLM_MAX_DIRECT_FAILURES` | Consecutive direct-endpoint failures after which the headless-CLI fallback is suppressed (work is deferred instead of escalating load on a saturated server) | No (default 3) |
 | `CORTEX_LLM_MAX_CONCURRENCY` | Max in-flight LLM calls per engine process (extraction, edge classification, AI prune, and any subprocess fallback share the pool) so background work stays a bounded share of a server live agents rely on | No (default 2; 1 is most conservative) |
 | `CORTEX_LLM_REASONING_EFFORT` | Reasoning effort for background calls: `low`, `medium`, `high`, `max`, or `none` to send no effort. Unset means automatic: a served model with no thinking off-switch (GLM on Hyperflare ignores `thinking: disabled` and treats a request without an effort as `max`) is asked for `low`, in the direct request and as `pi --thinking low` in the subprocess fallback; every other model is asked to disable thinking exactly as before. Whenever an effort is sent, the direct request also caps the reasoning with `thinking_token_budget` (`low` 1,024, `medium` 4,096, `high` 8,192, `max` 16,384 tokens) and raises `max_tokens` by the same amount, so thinking can never use up the answer's tokens | No (automatic) |
@@ -662,7 +706,7 @@ What it says today: the benchmark's numbers are in `engine/eval/turn-bench/basel
 | `CORTEX_EVAL_JUDGE_API_URL` / `_API_KEY` / `_MODEL` | Endpoint for the `/eval` judge | No (all three or none; default: cortex's direct endpoint) |
 | `CLAUDE_PLUGIN_ROOT` | Plugin directory | Auto-set by Claude Code |
 
-Extraction, AI pruning, and `semantic-edges` prefer a **direct OpenAI-compatible endpoint** when one is configured: `CORTEX_LLM_API_URL`, `CORTEX_LLM_API_KEY`, and `CORTEX_LLM_MODEL` (or the pi provider config in `~/.pi/agent/models.json` — the active provider's `baseUrl`/`apiKey`/first model). Calls disable model thinking and use schema-guided JSON output where supported. Without a configured endpoint they fall back to a headless coding-agent CLI: `claude -p --model haiku` by default, or `pi -p --thinking off` when running under the pi agent. Under pi the provider's inexpensive model is used where one is known (a `github-copilot` session extracts with `claude-haiku-5.5`, not the session's own model), and a Claude 5.5 model gets `--thinking low` instead of `off`, because it refuses `thinking: disabled` with a 400. When the CLI reports that the provider refused the request (an HTTP 4xx other than 408, an unknown provider, a failed API key, a model the account may not use), the batch loops stop asking for the rest of the run: the same request would be refused again, and each retry spends quota. A single direct-call failure still falls back, but once failures reach the saturation threshold (default 3, `CORTEX_LLM_MAX_DIRECT_FAILURES`) the fallback is suppressed and the call throws: a saturated local server (empty content, timeouts) would only get worse from full agent-loop subprocesses, so the caller defers the work (unmarked edges, un-advanced checkpoints) and retries on the next run. All LLM calls also draw from a per-process concurrency pool (default 2, `CORTEX_LLM_MAX_CONCURRENCY`), so background work cannot flood a shared server — even when the server merely queues rather than errors. The decision whether a model needs an effort bound comes from the model the endpoint reports serving (`/models`, cached for a minute), not from the configured name: local routing servers answer with whatever weights are loaded, so a session pinned to one model can be served another.
+Extraction, AI pruning, and `semantic-edges` prefer a **direct OpenAI-compatible endpoint** when one is configured: `CORTEX_LLM_API_URL`, `CORTEX_LLM_API_KEY`, and `CORTEX_LLM_MODEL` (or the pi provider config in `~/.pi/agent/models.json` — the active provider's `baseUrl`/`apiKey`/first model). Calls disable model thinking and use schema-guided JSON output where supported. Without a configured endpoint they fall back to a headless coding-agent CLI: `claude -p --model haiku` by default, `pi -p --thinking off` when running under the pi agent, or `agy` with a tool-less agent of cortex's own when running under Antigravity CLI. `agy` silently cuts a message above about 190 KB, so cortex refuses to send one. Under pi the provider's inexpensive model is used where one is known (a `github-copilot` session extracts with `claude-haiku-5.5`, not the session's own model), and a Claude 5.5 model gets `--thinking low` instead of `off`, because it refuses `thinking: disabled` with a 400. When the CLI reports that the provider refused the request (an HTTP 4xx other than 408, an unknown provider, a failed API key, a model the account may not use), the batch loops stop asking for the rest of the run: the same request would be refused again, and each retry spends quota. A single direct-call failure still falls back, but once failures reach the saturation threshold (default 3, `CORTEX_LLM_MAX_DIRECT_FAILURES`) the fallback is suppressed and the call throws: a saturated local server (empty content, timeouts) would only get worse from full agent-loop subprocesses, so the caller defers the work (unmarked edges, un-advanced checkpoints) and retries on the next run. All LLM calls also draw from a per-process concurrency pool (default 2, `CORTEX_LLM_MAX_CONCURRENCY`), so background work cannot flood a shared server — even when the server merely queues rather than errors. The decision whether a model needs an effort bound comes from the model the endpoint reports serving (`/models`, cached for a minute), not from the configured name: local routing servers answer with whatever weights are loaded, so a session pinned to one model can be served another.
 
 ### Key Constants
 
@@ -709,6 +753,8 @@ Extraction, AI pruning, and `semantic-edges` prefer a **direct OpenAI-compatible
           load-surface.sh           # SessionStart hook (refreshes the surface and prints it)
           show-surface.sh           # UserPromptSubmit hook (prints the surface only after a branch switch changed it)
           prompt-recall.sh          # UserPromptSubmit hook (semantic-first recall)
+          agy-hook.sh               # Antigravity CLI's PreInvocation and Stop hooks
+          lib/                      # What the hooks share
       engine/src/               # TypeScript source
       commands/                 # Skill markdown files
 ```
@@ -749,6 +795,10 @@ bun engine/src/cli.ts backfill <cwd>
 bun engine/src/cli.ts lifecycle <cwd> --if-needed
 bun engine/src/cli.ts ai-prune <cwd> --if-needed
 bun engine/src/cli.ts maintenance <cwd>
+
+# Antigravity CLI
+bun engine/src/cli.ts agy-install [--workspace=<dir> | --global]
+bun engine/src/cli.ts agy-uninstall [--workspace=<dir> | --global]
 
 # Manual commands
 bun engine/src/cli.ts semantic-edges <cwd>   # LLM edge typing; maintenance never runs it

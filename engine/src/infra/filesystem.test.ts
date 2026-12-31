@@ -347,7 +347,7 @@ describe('filesystem', () => {
 // Regression tests: findings 4 and 5 — atomic surface writes + marker splice
 // ============================================================================
 
-import { SURFACE_START_MARKER, SURFACE_END_MARKER } from '../core/surface.js';
+import { SURFACE_START_MARKER, SURFACE_END_MARKER } from '../core/injected-blocks.js';
 
 describe('writeSurface atomicity and marker contract (findings 4, 5)', () => {
   const wrap = (body: string) => `${SURFACE_START_MARKER}\n${body}\n${SURFACE_END_MARKER}`;
