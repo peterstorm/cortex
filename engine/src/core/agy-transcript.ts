@@ -18,7 +18,7 @@
  */
 
 import { hasCortexMarker } from './injected-blocks.js';
-import { isObject, type JsonObject } from './json-input.js';
+import { isObject, parseJsonObject, type JsonObject } from './json-input.js';
 
 export type AgyToolCall = Readonly<{ name: string; args: unknown }>;
 
@@ -86,12 +86,7 @@ export function parseAgyStep(entry: JsonObject): AgyRecord | null {
 
 /** One line of the file as a step; null for a line that is no agy step, a half-written last line included. */
 export function parseAgyLine(line: string): AgyRecord | null {
-  let raw: unknown;
-  try {
-    raw = JSON.parse(line);
-  } catch {
-    // unread-failure: a line cut short while agy was writing it holds nothing readable yet
-    return null;
-  }
-  return isObject(raw) ? parseAgyStep(raw) : null;
+  const parsed = parseJsonObject(line);
+  // unread-failure: a line cut short while agy was writing it holds nothing readable yet
+  return parsed.ok ? parseAgyStep(parsed.value) : null;
 }
