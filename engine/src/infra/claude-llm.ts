@@ -4,7 +4,7 @@
  * Prefers the direct OpenAI-compatible endpoint (see llm-client.ts — ~30x
  * faster with thinking disabled). Callers request either JSON mode or strict
  * schema-guided decoding as appropriate. Falls back to the `claude -p` /
- * `pi -p` subprocess path when no endpoint is configured or a single direct
+ * `pi -p` / `agy` subprocess path when no endpoint is configured or a single direct
  * call fails. Once consecutive direct failures reach the saturation threshold
  * (default 3, CORTEX_LLM_MAX_DIRECT_FAILURES) the fallback is suppressed and
  * the call throws instead: a saturated server answers with empty content or
@@ -27,7 +27,8 @@ import { isEdgeRelation, EDGE_RELATIONS } from '../core/types.js';
 import { extractJsonSlice } from '../core/json-utils.js';
 import { markedAsExtractionChild } from '../core/extraction-marker.js';
 import { resolveOpenAiCompatEndpoint, chatCompletionText, backgroundThinking, type BackgroundThinking } from './llm-client.js';
-import { LlmEndpointSaturatedError, LlmProviderRefusedError, providerRefusalIn } from './llm-failure.js';
+import { AGY_DEFAULT_MODEL, AGY_MAX_PROMPT_BYTES, agyLlmArgs, agyRefusalIn, forgetAgyConversation, parseAgyAnswer, prepareAgyWorkdir } from './agy-llm.js';
+import { LlmEndpointSaturatedError, LlmProviderRefusedError, providerRefusalIn, type ProviderRefusal } from './llm-failure.js';
 import { readFileSync } from 'node:fs';
 
 const EXTRACTION_TIMEOUT_MS = 90_000;
@@ -110,9 +111,11 @@ export function thinkingLevelFor(model: string | undefined, requested: Backgroun
  * names its model. `pi` carries the `--thinking` level it actually sends,
  * which differs from the one asked for on a model that refuses `off`, so
  * whatever reports the call reads that decision instead of re-deriving it.
+ * `agy` names its effort in the model.
  */
 export type LlmInvocation =
   | Readonly<{ binary: 'claude'; args: readonly string[]; model: string }>
+  | Readonly<{ binary: 'agy'; args: readonly string[]; model: string }>
   | Readonly<{
       binary: 'pi';
       args: readonly string[];
@@ -122,11 +125,15 @@ export type LlmInvocation =
     }>;
 
 /** Detect which CLI binary to use for headless LLM calls. An explicit
- * CORTEX_LLM_BINARY override always wins; otherwise the active pi harness
- * implies `pi`, and the default is `claude`. */
-function getLlmBinary(env: NodeJS.ProcessEnv): 'claude' | 'pi' {
+ * CORTEX_LLM_BINARY override always wins; otherwise the active harness's own
+ * binary, and the default is `claude`. Cortex's Pi extension names its session's
+ * provider, so that settles it for Pi. Without it, agy's conversation id goes
+ * before Pi's variables, which an agy that Pi started inherits. */
+function getLlmBinary(env: NodeJS.ProcessEnv): LlmInvocation['binary'] {
   const override = env.CORTEX_LLM_BINARY;
-  if (override === 'claude' || override === 'pi') return override;
+  if (override === 'claude' || override === 'pi' || override === 'agy') return override;
+  if (env.CORTEX_PI_PROVIDER) return 'pi';
+  if (env.ANTIGRAVITY_CONVERSATION_ID) return 'agy';
   return env.PI_CODING_AGENT_DIR || env.PI_CODING_AGENT ? 'pi' : 'claude';
 }
 
@@ -170,13 +177,17 @@ function getDefaultProvider(env: NodeJS.ProcessEnv): string | undefined {
  * `thinking` is `off` unless the caller knows the model cannot turn thinking off
  * (GLM on Hyperflare ignores `--thinking off` and runs at maximum effort); see
  * backgroundThinking in llm-client.ts. A model that refuses `off` outright gets
- * `low` instead (thinkingLevelFor). Ignored for the `claude` binary.
+ * `low` instead (thinkingLevelFor). Ignored for the `claude` and `agy` binaries.
  */
 export function buildLlmInvocation(env: NodeJS.ProcessEnv, thinking: BackgroundThinking = 'off'): LlmInvocation {
   const binary = getLlmBinary(env);
   if (binary === 'claude') {
     const model = env.CORTEX_LLM_MODEL || 'haiku';
     return { binary, args: [binary, '-p', '--model', model, '--output-format', 'text'], model };
+  }
+  if (binary === 'agy') {
+    const model = env.CORTEX_LLM_MODEL || AGY_DEFAULT_MODEL;
+    return { binary, args: agyLlmArgs(model), model };
   }
 
   const activeProvider = env.CORTEX_PI_PROVIDER || env.PI_PROVIDER;
@@ -210,8 +221,77 @@ export function isClaudeLlmAvailable(): boolean {
   return Bun.which(getLlmBinary(env), { PATH: env.PATH }) !== null;
 }
 
+type HeadlessRun = Readonly<{ exitCode: number; stdout: string; stderr: string }>;
+
+/** Run a headless CLI to its end with `prompt` on its stdin. @throws Error on timeout */
+async function runHeadless(
+  args: readonly string[],
+  prompt: string,
+  timeoutMs: number,
+  env: NodeJS.ProcessEnv,
+  cwd?: string,
+): Promise<HeadlessRun> {
+  const proc = Bun.spawn([...args], { stdin: 'pipe', stdout: 'pipe', stderr: 'pipe', env, cwd });
+
+  // Write prompt to stdin, then close to signal EOF
+  proc.stdin.write(prompt);
+  proc.stdin.end();
+
+  // Start draining stdout/stderr immediately to prevent pipe buffer deadlock.
+  // Linux pipes hold 64KB — if claude -p writes more than that before we read,
+  // it blocks on write and proc.exited never resolves. Classic deadlock.
+  const stdoutPromise = new Response(proc.stdout).text();
+  const stderrPromise = new Response(proc.stderr).text();
+
+  // Race between process completion and timeout.
+  // Timer must be cleared after resolution to prevent keeping the event loop alive.
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      proc.kill('SIGKILL');
+      reject(new Error(`LLM CLI timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
+  });
+
+  try {
+    const exitCode = await Promise.race([proc.exited, timeout]);
+    return { exitCode, stdout: await stdoutPromise, stderr: await stderrPromise };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** The error for a failed call: a refusal when the provider refused, which the batch loops stop on. */
+function callFailure(refusal: ProviderRefusal | null, exitCode: number, reported: string): Error {
+  const detail = `Extraction LLM CLI exited with code ${exitCode}: ${reported.slice(0, 500)}`;
+  return refusal === null ? new Error(detail) : new LlmProviderRefusedError(refusal, detail);
+}
+
+/** One call through `claude -p` or `pi -p`, which print the answer as it is. */
+async function runTextPrompt(args: readonly string[], prompt: string, timeoutMs: number, env: NodeJS.ProcessEnv): Promise<string> {
+  const { exitCode, stdout, stderr } = await runHeadless(args, prompt, timeoutMs, env);
+  if (exitCode !== 0) throw callFailure(providerRefusalIn(stderr), exitCode, stderr);
+  return stdout;
+}
+
+/** One call through `agy`, whose answer and whose errors both come as JSON (infra/agy-llm.ts). */
+async function runAgyPrompt(args: readonly string[], prompt: string, timeoutMs: number, env: NodeJS.ProcessEnv): Promise<string> {
+  const bytes = Buffer.byteLength(prompt, 'utf8');
+  if (bytes > AGY_MAX_PROMPT_BYTES) {
+    throw new Error(`the prompt is ${bytes} bytes and agy silently cuts one above ${AGY_MAX_PROMPT_BYTES}`);
+  }
+  const { exitCode, stdout, stderr } = await runHeadless(args, prompt, timeoutMs, env, prepareAgyWorkdir(env));
+  const answer = parseAgyAnswer(stdout);
+  if (answer.kind !== 'no-result' && answer.conversationId !== null) {
+    await forgetAgyConversation(answer.conversationId, env, (message) => process.stderr.write(`[cortex:llm] WARN: ${message}\n`));
+  }
+  if (answer.kind === 'answered') return answer.text;
+  const error = answer.kind === 'failed' ? answer.error : stderr;
+  throw callFailure(agyRefusalIn(error), exitCode, error);
+}
+
 /**
- * Run a prompt through the headless LLM CLI (claude -p / pi -p) and return raw response text.
+ * Run a prompt through the headless LLM CLI (claude -p / pi -p / agy) and return raw response text.
  * Shared by extraction and edge classification fallbacks and ai-prune with
  * configurable timeout.
  *
@@ -245,49 +325,14 @@ export async function runLlmPrompt(
   // The child is cortex's own call: marked so that no cortex hook in it injects
   // memory or starts another pipeline (core/extraction-marker.ts).
   const { CLAUDECODE: _nested, ...childEnv } = markedAsExtractionChild(process.env);
-  const proc = Bun.spawn([...invocation.args], { stdin: 'pipe', stdout: 'pipe', stderr: 'pipe', env: childEnv });
+  const run = invocation.binary === 'agy' ? runAgyPrompt : runTextPrompt;
+  const text = await run(invocation.args, prompt, timeoutMs, childEnv);
 
-  // Write prompt to stdin, then close to signal EOF
-  proc.stdin.write(prompt);
-  proc.stdin.end();
-
-  // Start draining stdout/stderr immediately to prevent pipe buffer deadlock.
-  // Linux pipes hold 64KB — if claude -p writes more than that before we read,
-  // it blocks on write and proc.exited never resolves. Classic deadlock.
-  const stdoutPromise = new Response(proc.stdout).text();
-  const stderrPromise = new Response(proc.stderr).text();
-
-  // Race between process completion and timeout.
-  // Timer must be cleared after resolution to prevent keeping the event loop alive.
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const timeout = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => {
-      proc.kill('SIGKILL');
-      reject(new Error(`LLM CLI timed out after ${timeoutMs}ms`));
-    }, timeoutMs);
-  });
-
-  let result: number;
-  try {
-    result = await Promise.race([proc.exited, timeout]);
-  } finally {
-    clearTimeout(timer);
+  if (!text.trim()) {
+    throw new Error(`Empty response from ${invocation.binary} CLI`);
   }
 
-  if (result !== 0) {
-    const stderr = await stderrPromise;
-    const detail = `Extraction LLM CLI exited with code ${result}: ${stderr.slice(0, 500)}`;
-    const refusal = providerRefusalIn(stderr);
-    throw refusal === null ? new Error(detail) : new LlmProviderRefusedError(refusal, detail);
-  }
-
-  const stdout = await stdoutPromise;
-
-  if (!stdout.trim()) {
-    throw new Error('Empty response from Claude CLI');
-  }
-
-  return stdout;
+  return text;
 }
 
 /** Shared option shape for the direct-endpoint LLM calls and their fallback. */

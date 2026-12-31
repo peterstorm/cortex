@@ -3,15 +3,15 @@
  * harnesses' own session transcripts: no labels, no model, only what the
  * conversation was given and what it already held.
  *
- * Both harnesses record what cortex injects. Claude Code keeps each hook's
+ * Every harness records what cortex injects. Claude Code keeps each hook's
  * output as an attachment after the prompt it answered (SessionStart's before
  * the first prompt); Pi keeps the extension's `cortex-memory` message after
- * its prompt. A transcript line is parsed into a TranscriptEvent, and a
+ * its prompt, and Antigravity CLI (`agy`) a system message. A transcript line is parsed into a TranscriptEvent, and a
  * session's events are folded into what each turn was given:
  *
  * - **recall lines**: the prompt-recall block's memory lines.
  * - **repeat**: a recall line the conversation already held, from an earlier
- *   block or the surface. Both harnesses keep injected context, so a repeat
+ *   block or the surface. Every harness keeps injected context, so a repeat
  *   costs context and adds nothing.
  * - **surface repeat**: the surface injected again while the conversation
  *   held the very same text (what PR #43 stopped).
@@ -32,7 +32,10 @@
  * Pure functional core: no I/O. The shell is commands/turn-observe.ts.
  */
 
+import { match } from 'ts-pattern';
+import { parseAgyStep } from './agy-transcript.js';
 import type { IsoDate } from './eval-set.js';
+import { hasCortexMarker, RECALL_END_MARKER, RECALL_START_MARKER, SURFACE_END_MARKER, SURFACE_START_MARKER } from './injected-blocks.js';
 import { ratio } from './recall-metrics.js';
 import { fmt, table } from './report-table.js';
 
@@ -40,7 +43,7 @@ import { fmt, table } from './report-table.js';
 // TRANSCRIPT LINES
 // ============================================================================
 
-export type Harness = 'claude-code' | 'pi';
+export type Harness = 'claude-code' | 'pi' | 'agy';
 
 /** What one transcript line says about injected memory. */
 export type TranscriptEvent =
@@ -54,11 +57,6 @@ export type TranscriptEvent =
   | Readonly<{ kind: 'malformed' }>
   /** Anything else. */
   | Readonly<{ kind: 'other' }>;
-
-const SURFACE_START = '<!-- CORTEX_MEMORY_START -->';
-const SURFACE_END = '<!-- CORTEX_MEMORY_END -->';
-const RECALL_START = '<!-- CORTEX_RECALL_START -->';
-const RECALL_END = '<!-- CORTEX_RECALL_END -->';
 
 const OTHER: TranscriptEvent = { kind: 'other' };
 const MALFORMED: TranscriptEvent = { kind: 'malformed' };
@@ -79,9 +77,6 @@ function parseLine(line: string): ParsedLine {
   }
   return isObject(raw) ? { kind: 'object', entry: raw } : { kind: 'not-object' };
 }
-
-
-const hasCortexMarker = (text: string): boolean => text.includes(SURFACE_START) || text.includes(RECALL_START);
 
 /** The text a prompt's content holds: a string, or its text parts; null when it is a tool result or empty. */
 function promptText(content: unknown): string | null {
@@ -141,8 +136,32 @@ export function parsePiLine(line: string): TranscriptEvent {
   return text === null ? OTHER : { kind: 'prompt', text, at: stringOrNull(entry.timestamp), headless: false };
 }
 
+/**
+ * One line of an Antigravity CLI transcript (core/agy-transcript.ts). It does
+ * not say whether a person or `agy -p` sent a prompt, so none counts as
+ * headless; cortex's own `agy` calls get no memory and are deleted again.
+ */
+export function parseAgyTranscriptLine(line: string): TranscriptEvent {
+  if (!line.includes('"USER_INPUT"') && !line.includes('CORTEX_') && !line.includes('"CHECKPOINT"')) return OTHER;
+  const parsed = parseLine(line);
+  if (parsed.kind !== 'object') return parsed.kind === 'not-json' ? MALFORMED : OTHER;
+  const step = parseAgyStep(parsed.entry);
+  if (step === null) return OTHER;
+  return match(step)
+    .returnType<TranscriptEvent>()
+    .with({ kind: 'user' }, ({ text, at }) => ({ kind: 'prompt', text, at, headless: false }))
+    .with({ kind: 'system' }, ({ text }) => (hasCortexMarker(text) ? { kind: 'injected', text } : OTHER))
+    .with({ kind: 'compaction' }, () => ({ kind: 'boundary' }))
+    .with({ kind: 'assistant' }, { kind: 'tool-result' }, { kind: 'other' }, () => OTHER)
+    .exhaustive();
+}
+
 export const parseTranscriptLine = (harness: Harness, line: string): TranscriptEvent =>
-  harness === 'pi' ? parsePiLine(line) : parseClaudeCodeLine(line);
+  match(harness)
+    .with('claude-code', () => parseClaudeCodeLine(line))
+    .with('pi', () => parsePiLine(line))
+    .with('agy', () => parseAgyTranscriptLine(line))
+    .exhaustive();
 
 // ============================================================================
 // INJECTED BLOCKS
@@ -164,8 +183,8 @@ export type InjectedBlocks = Readonly<{
 
 /** The surface and the recall block one injection holds. A recall memory line is `- [type] summary`. */
 export function blocksIn(text: string): InjectedBlocks {
-  const surface = between(text, SURFACE_START, SURFACE_END);
-  const recall = between(text, RECALL_START, RECALL_END);
+  const surface = between(text, SURFACE_START_MARKER, SURFACE_END_MARKER);
+  const recall = between(text, RECALL_START_MARKER, RECALL_END_MARKER);
   return {
     surface,
     recall:

@@ -4,6 +4,7 @@
 import type { Memory, MemoryType } from './types.js';
 import { isMemoryType } from './types.js';
 import type { EntityProfile } from './entities.js';
+import { SURFACE_END_MARKER, SURFACE_START_MARKER } from './injected-blocks.js';
 import { SUMMARY_MAX_CHARS, UNTRUSTED_MEMORY_WARNING } from '../config.js';
 
 // Ranked memory - memory with rank attached by ranking module
@@ -351,8 +352,7 @@ function estimateLines(text: string): number {
 }
 
 /** Surface block delimiters (FR-024). */
-export const SURFACE_START_MARKER = '<!-- CORTEX_MEMORY_START -->';
-export const SURFACE_END_MARKER = '<!-- CORTEX_MEMORY_END -->';
+export { SURFACE_START_MARKER, SURFACE_END_MARKER };
 
 /**
  * Wrap content in CORTEX_MEMORY markers (FR-024).

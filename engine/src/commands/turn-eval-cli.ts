@@ -29,7 +29,7 @@ import { splitArgs, type FlagShapes } from './cli-flags.js';
 import { gateCommandResult } from './gate-result.js';
 import { benchMemory } from './recall-bench.js';
 import { loadTurnBench, readTurnBaseline, renderTurnBenchRun, runTurnBench, writeTurnBaseline } from './turn-bench.js';
-import { allSources, openTodaysMemory, projectSources, readSessions, replaySessions, transcriptRoots } from './turn-observe.js';
+import { allTranscripts, openTodaysMemory, projectTranscripts, readSessions, replaySessions, transcriptRoots } from './turn-observe.js';
 
 export type EvalTurnsCommand =
   | Readonly<{ kind: 'bench'; writeBaseline: boolean }>
@@ -98,11 +98,11 @@ async function handleBench(command: Extract<EvalTurnsCommand, { kind: 'bench' }>
 
 async function handleObserve(command: Extract<EvalTurnsCommand, { kind: 'observe' }>, log: (line: string) => void): Promise<CommandResult> {
   const roots = transcriptRoots();
-  const sources = command.scope.kind === 'all' ? allSources(roots) : projectSources(command.scope.cwd, roots);
+  const transcripts = command.scope.kind === 'all' ? allTranscripts(roots) : projectTranscripts(command.scope.cwd, roots, log);
   const scope = command.scope.kind === 'all' ? 'every project' : command.scope.cwd;
-  if (sources.length === 0) return { kind: 'failed', error: `no Claude Code or Pi transcripts for ${scope}` };
-  const sessions = selectSessions(readSessions(sources, log), command.selection);
-  const report = renderObserved(sessions, `${scope}, ${sources.length} transcript folder(s)`);
+  if (transcripts.length === 0) return { kind: 'failed', error: `no Claude Code, Pi or Antigravity CLI transcripts for ${scope}` };
+  const sessions = selectSessions(readSessions(transcripts, log), command.selection);
+  const report = renderObserved(sessions, `${scope}, ${transcripts.length} transcript(s)`);
   if (command.scope.kind === 'all' || !command.scope.replay) return { kind: 'succeeded', output: report };
 
   const interactive = sessions.filter((s) => !s.headless);

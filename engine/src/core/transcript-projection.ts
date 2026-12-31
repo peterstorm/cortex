@@ -25,7 +25,16 @@
  * (`details`) and Claude Code (`toolUseResult`, `snapshot`, …) without either
  * being named — and it is lossless with respect to what extraction is
  * documented to reason about.
+ *
+ * Antigravity CLI (`agy`) writes no such envelope, so its steps are recognised
+ * by their own shape (core/agy-transcript.ts) and projected into this one. What
+ * cortex injected is left out there: agy records it as a message of its own,
+ * and extracting from it would teach cortex its own memory again.
  */
+
+import { match } from 'ts-pattern';
+import { parseAgyStep, type AgyRecord } from './agy-transcript.js';
+import { hasCortexMarker } from './injected-blocks.js';
 
 /**
  * Projection contract version. Stored alongside each extraction checkpoint.
@@ -36,6 +45,9 @@
  * checkpoints back to 0. Re-extraction is safe: dedup absorbs it. Silently
  * reusing a cursor across projection versions would resume mid-content and skip
  * transcript permanently.
+ *
+ * Projecting agy's steps did not bump it: no agy transcript had a checkpoint
+ * before that, and what Claude Code's and Pi's lines project to is unchanged.
  */
 export const PROJECTION_VERSION = 2;
 
@@ -92,6 +104,26 @@ function clampStrings(value: unknown, maxBytes: number, depth = 0): unknown {
   return value;
 }
 
+type ProjectedEntry = Readonly<{ role: string; content: unknown }>;
+
+/** An agy step in the {role, content} envelope, tool calls as Claude Code writes them; null when no memory is in it. */
+const agyEntry = (step: AgyRecord): ProjectedEntry | null =>
+  match(step)
+    .returnType<ProjectedEntry | null>()
+    .with({ kind: 'user' }, ({ text }) => ({ role: 'user', content: text }))
+    .with({ kind: 'assistant' }, ({ text, toolCalls }) => ({
+      role: 'assistant',
+      content: [
+        ...(text.trim() === '' ? [] : [{ type: 'text', text }]),
+        ...toolCalls.map(({ name, args }) => ({ type: 'tool_use', name, input: args })),
+      ],
+    }))
+    .with({ kind: 'tool-result' }, ({ text }) => ({ role: 'tool', content: text }))
+    .with({ kind: 'system' }, ({ text }) => (hasCortexMarker(text) ? null : { role: 'system', content: text }))
+    .with({ kind: 'compaction' }, ({ summary }) => ({ role: 'compaction', content: summary }))
+    .with({ kind: 'other' }, () => null)
+    .exhaustive();
+
 /**
  * Project a single raw JSONL transcript line to the model-visible subset.
  *
@@ -116,6 +148,12 @@ export function projectTranscriptLine(raw: string): string | null {
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
 
   const obj = parsed as Record<string, unknown>;
+
+  const agyStep = parseAgyStep(obj);
+  if (agyStep !== null) {
+    const entry = agyEntry(agyStep);
+    return entry === null ? null : JSON.stringify({ role: entry.role, content: clampStrings(entry.content, MAX_PROJECTED_STRING_BYTES) });
+  }
 
   // Content lives under `message` in pi and Claude Code session logs, but some
   // transcript writers emit a bare {role, content} envelope with no wrapper.

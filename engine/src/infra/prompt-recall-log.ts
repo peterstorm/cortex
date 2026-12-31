@@ -17,6 +17,7 @@
 import { appendFileSync, mkdirSync, renameSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
+import type { Env } from '../config.js';
 
 /** Past this size the log moves to `<log>.1` (one previous generation kept). */
 export const PROMPT_RECALL_LOG_MAX_BYTES = 1_048_576;
@@ -28,14 +29,19 @@ export type PromptRecallLogEnvironment = Readonly<{
 }>;
 
 /**
- * Pure: the log file path. Mirrors the shim's
- * `${CORTEX_LOG_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/cortex}`, where an
- * empty variable counts as unset.
+ * Pure: the directory of cortex's per-user state: its logs, and what the
+ * Antigravity CLI adapter keeps between processes. Mirrors the shims'
+ * `${CORTEX_LOG_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/cortex}`
+ * (hooks/scripts/lib/cortex-log.sh), where an empty variable counts as unset.
  */
-export function promptRecallLogPath(env: PromptRecallLogEnvironment, fallbackHome: string): string {
+export function cortexStateDir(env: Env, fallbackHome: string): string {
   const stateHome = env.XDG_STATE_HOME || join(env.HOME || fallbackHome, '.local', 'state');
-  return join(env.CORTEX_LOG_DIR || join(stateHome, 'cortex'), 'prompt-recall.log');
+  return env.CORTEX_LOG_DIR || join(stateHome, 'cortex');
 }
+
+/** Pure: the log file path. */
+export const promptRecallLogPath = (env: PromptRecallLogEnvironment, fallbackHome: string): string =>
+  join(cortexStateDir(env, fallbackHome), 'prompt-recall.log');
 
 /** Pure: UTC to the second, the shim's `date -u +%Y-%m-%dT%H:%M:%SZ`. */
 export function logStamp(at: Date): string {

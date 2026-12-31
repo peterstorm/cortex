@@ -12,7 +12,7 @@
  *
  * Subcommands:
  * - extract: Session-end extraction (Stop hook)
- * - ingest-session: Detached extract + backfill + maintenance pipeline for Pi
+ * - ingest-session: Detached extract + backfill + maintenance pipeline for Pi and Antigravity CLI (agy)
  * - generate: Push surface generation
  * - recall: Semantic search
  * - remember: Explicit memory creation
@@ -33,6 +33,7 @@
  * - eval: Score agent answers from memory against an eval set
  * - eval-recall: Score which memories the hook injects and /recall ranks, against relevance labels
  * - eval-turns: Score what conversations accumulate turn by turn: the committed benchmark, and real transcripts
+ * - agy-install / agy-uninstall: Put cortex into Antigravity CLI (agy), for one project or for every session
  */
 
 import { Database } from 'bun:sqlite';
@@ -120,6 +121,7 @@ import {
 } from './commands/eval-adapters.js';
 import { handleEvalRecall } from './commands/recall-eval-cli.js';
 import { handleEvalTurns } from './commands/turn-eval-cli.js';
+import { installAgyPlugin, parseAgyInstallArgs, uninstallAgyPlugin } from './commands/agy-install.js';
 import { describeEvalSet, type EvalCase, type EvalSettings } from './core/eval-set.js';
 import { renderReport } from './core/eval-rubric.js';
 import { getCurrentBranch } from './infra/git-context.js';
@@ -1430,6 +1432,15 @@ async function handleIngestSession(): Promise<CommandResult> {
 // MAIN DISPATCH
 // ============================================================================
 
+/** `agy-install` / `agy-uninstall`: cortex as an Antigravity CLI plugin. */
+const handleAgyPlugin =
+  (command: 'agy-install' | 'agy-uninstall') =>
+  async (args: string[]): Promise<CommandResult> => {
+    const scope = parseAgyInstallArgs(command, args, process.cwd());
+    if (typeof scope === 'string') return { kind: 'failed', error: scope };
+    return command === 'agy-install' ? installAgyPlugin(scope) : uninstallAgyPlugin(scope);
+  };
+
 /**
  * Every subcommand and its handler. The usage line is derived from the keys,
  * so the list a user sees cannot drift from the commands that exist.
@@ -1457,6 +1468,8 @@ const SUBCOMMANDS = {
   eval: handleEval,
   'eval-recall': handleEvalRecall,
   'eval-turns': handleEvalTurns,
+  'agy-install': handleAgyPlugin('agy-install'),
+  'agy-uninstall': handleAgyPlugin('agy-uninstall'),
 } as const satisfies Readonly<Record<string, (args: string[]) => Promise<CommandResult>>>;
 
 type Subcommand = keyof typeof SUBCOMMANDS;

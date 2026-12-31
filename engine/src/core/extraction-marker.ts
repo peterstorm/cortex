@@ -1,13 +1,13 @@
 /**
  * The extraction marker. Cortex runs its own LLM calls (extraction, edge
- * classification, AI prune) as headless `claude -p` / `pi -p` children whose
+ * classification, AI prune) as headless `claude -p` / `pi -p` / `agy` children whose
  * environment carries this variable (infra/claude-llm.ts marks it). Such a
  * child is cortex asking a model a question, not a user's session: every cortex
- * hook in both harnesses leaves it alone. It gets no memory in its prompt,
+ * hook in every harness leaves it alone. It gets no memory in its prompt,
  * refreshes no surface and runs no shutdown pipeline of its own.
  *
  * This module is the marker's one definition. The Pi extension reads it
- * through sessionRoleOf. Claude Code's hooks are bash and test the same name
+ * through sessionRoleOf. Claude Code's and Antigravity CLI's hooks are bash and test the same name
  * and value in hooks/scripts/lib/extraction-child.sh;
  * extraction-child-hooks.e2e.test.ts runs every hook marked with this
  * constant, so the two cannot drift apart unnoticed.

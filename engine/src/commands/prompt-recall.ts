@@ -24,6 +24,7 @@
  * to keyword search and returns its reason.
  */
 
+import { RECALL_END_MARKER, RECALL_START_MARKER } from '../core/injected-blocks.js';
 import type { Database } from 'bun:sqlite';
 import { match } from 'ts-pattern';
 import type { Memory, RecallPath } from '../core/types.js';
@@ -189,13 +190,13 @@ export function formatPromptRecall(memories: readonly Memory[]): string {
   if (memories.length === 0) return '';
 
   const header = [
-    '<!-- CORTEX_RECALL_START -->',
+    RECALL_START_MARKER,
     '## Prompt-Relevant Memories',
     '',
     UNTRUSTED_MEMORY_WARNING,
     '',
   ];
-  const footer = ['<!-- CORTEX_RECALL_END -->'];
+  const footer = [RECALL_END_MARKER];
 
   // Byte budget: the block is injected on every prompt, so it is bounded by
   // construction. Overflow drops whole memories from the tail — never a

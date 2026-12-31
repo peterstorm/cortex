@@ -175,7 +175,7 @@ export function buildExtractionPrompt(
 
   const knownEntitiesBlock = formatKnownEntities(knownEntities);
 
-  return `Extract memories from this Claude Code session transcript.
+  return `Extract memories from this coding agent session transcript.
 
 Git Context:
 ${contextBlock}

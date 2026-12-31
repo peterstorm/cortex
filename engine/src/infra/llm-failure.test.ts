@@ -98,7 +98,7 @@ describe('describeRefusal', () => {
   it.each<[ProviderRefusal, string]>([
     [{ kind: 'http-status', status: 429 }, 'HTTP 429'],
     [{ kind: 'unknown-provider' }, 'unknown provider'],
-    [{ kind: 'auth-failed' }, 'API key auth failed'],
+    [{ kind: 'auth-failed' }, 'authentication failed'],
     [{ kind: 'model-unsupported' }, 'model not supported for this account'],
   ])('names %o as %s', (refusal, words) => {
     expect(describeRefusal(refusal)).toBe(words);

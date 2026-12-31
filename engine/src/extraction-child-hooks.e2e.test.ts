@@ -45,9 +45,10 @@ let calls: string;
 beforeEach(() => {
   root = mkdtempSync(path.join(tmpdir(), 'cortex-extraction-child-'));
   mkdirSync(path.join(root, 'engine', 'src'), { recursive: true });
-  for (const script of [...INJECTING_HOOKS.map(([s]) => s), 'extract-and-generate.sh']) installHook(root, script);
+  for (const script of [...INJECTING_HOOKS.map(([s]) => s), 'extract-and-generate.sh', 'agy-hook.sh']) installHook(root, script);
   writeFileSync(path.join(root, 'engine', 'src', 'cli.ts'), STAND_IN);
   writeFileSync(path.join(root, 'engine', 'src', 'show-surface-hook.ts'), STAND_IN);
+  writeFileSync(path.join(root, 'engine', 'src', 'agy-hook.ts'), STAND_IN);
   // A project that uses cortex: show-surface.sh skips bun where no surface could be.
   session = path.join(root, 'project');
   mkdirSync(path.join(session, '.claude'), { recursive: true });
@@ -57,9 +58,9 @@ beforeEach(() => {
 
 afterEach(() => rmSync(root, { recursive: true, force: true }));
 
-function runHook(script: string, event: string, marker: string | undefined) {
+function runHook(script: string, event: string, marker: string | undefined, args: readonly string[] = []) {
   const { [EXTRACTION_MARKER.name]: _inherited, ...inherited } = process.env;
-  return spawnSync('bash', [path.join(root, 'hooks', 'scripts', script)], {
+  return spawnSync('bash', [path.join(root, 'hooks', 'scripts', script), ...args], {
     cwd: root,
     input: JSON.stringify({ session_id: 's', transcript_path: path.join(root, 't.jsonl'), cwd: session, hook_event_name: event, prompt: 'what did we decide?' }),
     env: {
@@ -84,6 +85,13 @@ describe('in an extraction child (marked with EXTRACTION_MARKER)', () => {
     expect(engineCalls()).toEqual([]);
   });
 
+  test.each(['pre-invocation', 'stop'])('agy-hook.sh %s answers {} and never starts the engine', (event) => {
+    const run = runHook('agy-hook.sh', event, EXTRACTION_MARKER.value, [event]);
+    expect(run.status).toBe(0);
+    expect(run.stdout).toBe('{}\n');
+    expect(engineCalls()).toEqual([]);
+  });
+
   test('extract-and-generate.sh (SessionEnd) starts no extraction', () => {
     const run = runHook('extract-and-generate.sh', 'SessionEnd', EXTRACTION_MARKER.value);
     expect(run.status).toBe(0);
@@ -97,6 +105,13 @@ describe('in a user session', () => {
     expect(run.status).toBe(0);
     expect(run.stdout).toContain('- [gotcha] injected');
     expect(engineCalls().length).toBeGreaterThan(0);
+  });
+
+  test.each(['pre-invocation', 'stop'])('agy-hook.sh %s runs the engine and passes its answer on', (event) => {
+    const run = runHook('agy-hook.sh', event, undefined, [event]);
+    expect(run.status).toBe(0);
+    expect(run.stdout).toContain('- [gotcha] injected');
+    expect(engineCalls()).toEqual([expect.stringContaining(`agy-hook.ts ${event}`)]);
   });
 
   test("another value of the marker's variable is not an extraction child", () => {

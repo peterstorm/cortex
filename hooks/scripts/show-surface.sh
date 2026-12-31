@@ -16,7 +16,7 @@
 #
 # Claude Code drops a hook's stderr when it exits 0, so failures go to the
 # cortex log, ${CORTEX_LOG_DIR:-${XDG_STATE_HOME:-~/.local/state}/cortex}/prompt-recall.log,
-# which prompt-recall.sh and engine/src/infra/prompt-recall-log.ts resolve
+# which lib/cortex-log.sh and engine/src/infra/prompt-recall-log.ts resolve
 # the same way. The engine logs its own warnings there; this shim logs only
 # what the engine cannot: bun failing outright.
 #
@@ -29,13 +29,12 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=lib/extraction-child.sh
 source "${SCRIPT_DIR}/lib/extraction-child.sh"
 is_extraction_child && exit 0
+# shellcheck source=lib/cortex-log.sh
+source "${SCRIPT_DIR}/lib/cortex-log.sh"
 
 PLUGIN_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 HOOK_ENTRY="${PLUGIN_ROOT}/engine/src/show-surface-hook.ts"
 SURFACE_FILE=".claude/cortex-memory.local.md"
-LOG_DIR="${CORTEX_LOG_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/cortex}"
-LOG_FILE="${LOG_DIR}/prompt-recall.log"
-LOG_MAX_BYTES=1048576
 
 input=""
 [[ -t 0 ]] || input="$(cat)"
@@ -89,23 +88,6 @@ if [[ -n "$cwd" ]]; then
   surface_on_the_way_up "$here" "$top" || exit 0
 fi
 
-# Append each line of $1, stamped, to the cortex log (rotated past 1 MiB, one
-# previous file kept). POSIX forms only, as in prompt-recall.sh: `stat -c`
-# and `date -I` are GNU-only and would fail silently on macOS.
-append_to_log() {
-  {
-    mkdir -p "$LOG_DIR"
-    if [[ -f "$LOG_FILE" ]] && (( $(wc -c < "$LOG_FILE") > LOG_MAX_BYTES )); then
-      mv -f "$LOG_FILE" "${LOG_FILE}.1"
-    fi
-    local stamp line
-    stamp="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-    while IFS= read -r line; do
-      printf '%s %s\n' "$stamp" "$line"
-    done <<< "$1" >> "$LOG_FILE"
-  } 2>/dev/null || true
-}
-
 # stdout (the surface, when a branch switch changed it) goes to Claude Code
 # untouched (fd 3); stderr is kept, passed on, and logged when bun failed
 # outright (missing, crashed): that prints nothing, and the session keeps the
@@ -117,7 +99,7 @@ exec 3>&-
 
 [[ -n "$show_stderr" ]] && printf '%s\n' "$show_stderr" >&2
 if (( show_status != 0 )); then
-  append_to_log "[cortex] WARN: show-surface hook exited ${show_status}; a branch switch since session start goes unshown${show_stderr:+
+  append_to_cortex_log "[cortex] WARN: show-surface hook exited ${show_status}; a branch switch since session start goes unshown${show_stderr:+
 ${show_stderr}}"
 fi
 exit 0

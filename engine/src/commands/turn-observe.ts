@@ -7,6 +7,9 @@
  *   `$CLAUDE_CONFIG_DIR/projects/<cwd, every non-alphanumeric as ->/`
  *   (default `~/.claude`).
  * - Pi keeps them in `~/.pi/agent/sessions/-<cwd, / as ->--/`.
+ * - Antigravity CLI (`agy`) keeps a directory per conversation, whatever the
+ *   project, and records each one's workspace in a database
+ *   (infra/agy-conversations.ts).
  *
  * Replay re-runs every interactive prompt through the hook's own code
  * (gatherPromptRecall, selectPromptRecall, formatPromptRecall) over a
@@ -34,14 +37,17 @@ import {
   type ObservedSession,
   type ReplayedPrompt,
 } from '../core/turn-observe.js';
+import { homeDir } from '../config.js';
+import { agyConversationsIn } from '../infra/agy-conversations.js';
+import { agyDataDir, conversationTranscript } from '../infra/agy-home.js';
 import { resolveGlobalDbPath } from '../infra/global-db.js';
 import { getCurrentBranch } from '../infra/git-context.js';
 import { locate, mergeStrayProjectDbs } from '../project-session.js';
 import { snapshotMemory } from './eval-adapters.js';
 import { currentSettings, injectionFor, openRunMemory, type RunMemory } from './recall-eval-adapters.js';
 
-/** A directory of one harness's session transcripts. */
-export type TranscriptSource = Readonly<{ harness: Harness; dir: string }>;
+/** The transcript of one session. */
+export type TranscriptFile = Readonly<{ harness: Harness; session: string; path: string }>;
 
 /** Claude Code's directory name for a project: its path with every non-alphanumeric character as `-`. */
 export const claudeCodeProjectDir = (cwd: string): string => cwd.replace(/[^A-Za-z0-9]/g, '-');
@@ -50,56 +56,64 @@ export const claudeCodeProjectDir = (cwd: string): string => cwd.replace(/[^A-Za
 export const piProjectDir = (cwd: string): string => `-${cwd.replace(/\//g, '-')}--`;
 
 /** Where each harness keeps its sessions, from the environment. */
-export type TranscriptRoots = Readonly<{ claudeCode: string; pi: string }>;
+export type TranscriptRoots = Readonly<{ claudeCode: string; pi: string; agy: string }>;
 
 export function transcriptRoots(env: NodeJS.ProcessEnv = process.env): TranscriptRoots {
-  // os.homedir() ignores $HOME under Bun; the environment is what a test or a user sets.
-  const home = env.HOME ?? '';
+  const home = homeDir(env);
   return {
     claudeCode: path.join(env.CLAUDE_CONFIG_DIR ?? path.join(home, '.claude'), 'projects'),
     pi: path.join(home, '.pi', 'agent', 'sessions'),
+    agy: agyDataDir(env),
   };
 }
 
-/** The transcript directories of one project, whichever exist. */
-export function projectSources(cwd: string, roots: TranscriptRoots): readonly TranscriptSource[] {
-  const candidates: readonly TranscriptSource[] = [
-    { harness: 'claude-code', dir: path.join(roots.claudeCode, claudeCodeProjectDir(cwd)) },
-    { harness: 'pi', dir: path.join(roots.pi, piProjectDir(cwd)) },
-  ];
-  return candidates.filter((s) => existsSync(s.dir));
-}
+/** The transcripts in one directory of Claude Code's or Pi's, a file per session; none when there is no such directory. */
+const transcriptsIn = (harness: 'claude-code' | 'pi', dir: string): readonly TranscriptFile[] =>
+  existsSync(dir)
+    ? readdirSync(dir)
+        .filter((f) => f.endsWith('.jsonl'))
+        .map((f) => ({ harness, session: f.replace(/\.jsonl$/, ''), path: path.join(dir, f) }))
+    : [];
 
-/** Every project's transcript directory, for both harnesses. */
-export function allSources(roots: TranscriptRoots): readonly TranscriptSource[] {
-  const under = (harness: Harness, root: string): readonly TranscriptSource[] =>
-    existsSync(root)
-      ? readdirSync(root, { withFileTypes: true })
-          .filter((d) => d.isDirectory())
-          .map((d) => ({ harness, dir: path.join(root, d.name) }))
-      : [];
-  return [...under('claude-code', roots.claudeCode), ...under('pi', roots.pi)];
-}
+/** The transcripts of these agy conversations, for those that have one. */
+const agyTranscripts = (dataDir: string, conversations: readonly string[]): readonly TranscriptFile[] =>
+  conversations
+    .map((session): TranscriptFile => ({ harness: 'agy', session, path: conversationTranscript(dataDir, session) }))
+    .filter((t) => existsSync(t.path));
+
+const directoriesIn = (root: string): readonly string[] =>
+  existsSync(root) ? readdirSync(root, { withFileTypes: true }).filter((d) => d.isDirectory()).map((d) => d.name) : [];
+
+/** The transcripts of one project's sessions, in every harness. */
+export const projectTranscripts = (cwd: string, roots: TranscriptRoots, warn: (line: string) => void): readonly TranscriptFile[] => [
+  ...transcriptsIn('claude-code', path.join(roots.claudeCode, claudeCodeProjectDir(cwd))),
+  ...transcriptsIn('pi', path.join(roots.pi, piProjectDir(cwd))),
+  ...agyTranscripts(roots.agy, agyConversationsIn(roots.agy, cwd, warn)),
+];
+
+/** Every project's transcripts, in every harness. */
+export const allTranscripts = (roots: TranscriptRoots): readonly TranscriptFile[] => [
+  ...directoriesIn(roots.claudeCode).flatMap((d) => transcriptsIn('claude-code', path.join(roots.claudeCode, d))),
+  ...directoriesIn(roots.pi).flatMap((d) => transcriptsIn('pi', path.join(roots.pi, d))),
+  ...agyTranscripts(roots.agy, directoriesIn(path.join(roots.agy, 'brain'))),
+];
 
 /**
- * Every session in `sources` that cortex injected something into. A
+ * Every session in `transcripts` that cortex injected something into. A
  * transcript that cannot be read is named through `warn` and skipped.
  */
-export function readSessions(sources: readonly TranscriptSource[], warn: (line: string) => void): readonly ObservedSession[] {
+export function readSessions(transcripts: readonly TranscriptFile[], warn: (line: string) => void): readonly ObservedSession[] {
   const sessions: ObservedSession[] = [];
-  for (const { harness, dir } of sources) {
-    for (const file of readdirSync(dir).filter((f) => f.endsWith('.jsonl'))) {
-      let text: string;
-      try {
-        text = readFileSync(path.join(dir, file), 'utf8');
-      } catch (err) {
-        warn(`skipped ${path.join(dir, file)}: ${err instanceof Error ? err.message : String(err)}`);
-        continue;
-      }
-      const events = text.split('\n').map((line) => parseTranscriptLine(harness, line));
-      const session = observeSession(file.replace(/\.jsonl$/, ''), harness, events);
-      if (injectedAnything(session)) sessions.push(session);
+  for (const { harness, session: id, path: file } of transcripts) {
+    let text: string;
+    try {
+      text = readFileSync(file, 'utf8');
+    } catch (err) {
+      warn(`skipped ${file}: ${err instanceof Error ? err.message : String(err)}`);
+      continue;
     }
+    const session = observeSession(id, harness, text.split('\n').map((line) => parseTranscriptLine(harness, line)));
+    if (injectedAnything(session)) sessions.push(session);
   }
   return sessions;
 }

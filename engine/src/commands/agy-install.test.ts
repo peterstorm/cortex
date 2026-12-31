@@ -1,0 +1,119 @@
+import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
+import { spawnSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { git, initRepo, runCli } from '../test-support.js';
+import { installAgyPlugin, parseAgyInstallArgs, uninstallAgyPlugin } from './agy-install.js';
+
+const ROOT = fileURLToPath(new URL('../../../', import.meta.url)).replace(/\/$/, '');
+
+let ws: string;
+let target: string;
+
+beforeEach(() => {
+  ws = mkdtempSync(path.join(tmpdir(), 'cortex-agy-install-'));
+  target = path.join(ws, '.agents', 'plugins', 'cortex');
+});
+afterEach(() => rmSync(ws, { recursive: true, force: true }));
+
+const here = () => ({ kind: 'workspace', dir: ws }) as const;
+const tree = (dir: string): readonly (readonly [string, string])[] =>
+  (readdirSync(dir, { recursive: true }) as string[])
+    .filter((f) => statSync(path.join(dir, f)).isFile())
+    .sort()
+    .map((f) => [f, readFileSync(path.join(dir, f), 'utf8')] as const);
+
+describe('parseAgyInstallArgs', () => {
+  test('defaults to the current directory', () => {
+    expect(parseAgyInstallArgs('agy-install', [], '/w')).toEqual({ kind: 'workspace', dir: '/w' });
+    expect(parseAgyInstallArgs('agy-install', ['--workspace=sub'], '/w')).toEqual({ kind: 'workspace', dir: '/w/sub' });
+    expect(parseAgyInstallArgs('agy-install', ['--global'], '/w')).toEqual({ kind: 'global' });
+  });
+
+  test.each([[['--global', '--workspace=/x']], [['/x']], [['--globl']], [['--workspace']]])('%j is refused with the usage', (args) => {
+    expect(parseAgyInstallArgs('agy-install', args, '/w')).toContain('Usage: agy-install');
+  });
+});
+
+describe('installing', () => {
+  test('every command is a skill that runs this checkout, with no plugin variable left', () => {
+    expect(installAgyPlugin(here())).toMatchObject({ kind: 'succeeded' });
+    const commands = readdirSync(path.join(ROOT, 'commands')).map((f) => f.replace(/\.md$/, '')).sort();
+    expect(readdirSync(path.join(target, 'skills')).sort()).toEqual(commands);
+    for (const name of commands) {
+      const skill = readFileSync(path.join(target, 'skills', name, 'SKILL.md'), 'utf8');
+      expect(skill).toStartWith(`---\nname: ${name}\n`);
+      expect(skill).not.toContain('CLAUDE_PLUGIN_ROOT');
+    }
+    expect(tree(target).map(([, text]) => text).join('')).toContain(`bun ${ROOT}/engine/src/cli.ts recall`);
+  });
+
+  test('the script its hooks run is there', () => {
+    installAgyPlugin(here());
+    const hooks = JSON.parse(readFileSync(path.join(target, 'hooks.json'), 'utf8')).cortex;
+    for (const event of ['PreInvocation', 'Stop']) expect(existsSync(hooks[event][0].command.split(' ')[1])).toBe(true);
+  });
+
+  test('again changes nothing, and takes away what is no longer part of it', () => {
+    installAgyPlugin(here());
+    const first = tree(target);
+    mkdirSync(path.join(target, 'skills', 'retired'));
+    writeFileSync(path.join(target, 'skills', 'retired', 'SKILL.md'), 'old');
+    expect(installAgyPlugin(here())).toMatchObject({ kind: 'succeeded', output: expect.stringContaining('Updated') });
+    expect(tree(target)).toEqual(first);
+    expect(readdirSync(path.dirname(target))).toEqual(['cortex']);
+  });
+
+  test('leaves a repository with nothing to commit: the plugin holds paths of this machine', () => {
+    initRepo(ws);
+    installAgyPlugin(here());
+    const status = spawnSync('git', ['-C', ws, 'status', '--porcelain', '--untracked-files=all'], { encoding: 'utf8' });
+    expect(status.stdout).toBe('');
+    git(ws, 'add', '-A');
+  });
+
+  test('never touches a plugin somebody else put there, a link included', () => {
+    mkdirSync(target, { recursive: true });
+    writeFileSync(path.join(target, 'plugin.json'), 'mine');
+    expect(installAgyPlugin(here())).toMatchObject({ kind: 'failed' });
+    expect(uninstallAgyPlugin(here())).toMatchObject({ kind: 'failed' });
+    expect(tree(target)).toEqual([['plugin.json', 'mine']]);
+
+    rmSync(target, { recursive: true });
+    const elsewhere = path.join(ws, 'elsewhere');
+    installAgyPlugin({ kind: 'workspace', dir: ws });
+    mkdirSync(elsewhere);
+    rmSync(target, { recursive: true });
+    writeFileSync(path.join(elsewhere, '.cortex-generated'), '');
+    symlinkSync(elsewhere, target);
+    expect(installAgyPlugin(here())).toMatchObject({ kind: 'failed' });
+    expect(readdirSync(elsewhere)).toEqual(['.cortex-generated']);
+  });
+
+  test('a directory that is not there is refused, not made', () => {
+    const gone = path.join(ws, 'gone');
+    expect(installAgyPlugin({ kind: 'workspace', dir: gone })).toMatchObject({ kind: 'failed' });
+    expect(existsSync(gone)).toBe(false);
+  });
+
+  test('uninstalling removes it, and again is no error', () => {
+    installAgyPlugin(here());
+    expect(uninstallAgyPlugin(here())).toMatchObject({ kind: 'succeeded' });
+    expect(existsSync(target)).toBe(false);
+    expect(uninstallAgyPlugin(here())).toMatchObject({ kind: 'succeeded' });
+  });
+});
+
+test('through the CLI, --global goes to the home directory and says what it costs', () => {
+  const env = { HOME: ws };
+  const installed = runCli(['agy-install', '--global'], { env });
+  expect(installed.status).toBe(0);
+  expect(installed.stdout).toContain('Loom');
+  const plugin = path.join(ws, '.gemini', 'config', 'plugins', 'cortex');
+  expect(existsSync(path.join(plugin, 'hooks.json'))).toBe(true);
+  expect(runCli(['agy-uninstall', '--global'], { env }).status).toBe(0);
+  expect(existsSync(plugin)).toBe(false);
+  expect(runCli(['agy-install', '--nope'], { env }).status).toBe(1);
+});
