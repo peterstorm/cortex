@@ -1,5 +1,6 @@
 # shellcheck shell=bash
-# Sourced by the hooks that inject memory.
+# Sourced by prompt-recall.sh, show-surface.sh and agy-hook.sh. load-surface.sh
+# keeps a log of its own under /tmp.
 #
 # The cortex log, prompt-recall.log: where a hook leaves what nobody would see
 # on its stderr. The engine appends its own warnings to the same file, whose

@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'vitest';
 import * as fc from 'fast-check';
-import { heldContext, injectionOutput, isNewPrompt, parsePreInvocation, parseStop, surfaceToInject } from './agy-hook.js';
+import { heldContext, injectionOutput, isNewPrompt, parsePreInvocation, parseStop, planInjection, readTranscript, surfaceToInject } from './agy-hook.js';
 import type { AgyRecord } from './agy-transcript.js';
 import { renderBranchHeader, wrapInMarkers } from './surface.js';
 
@@ -9,7 +9,7 @@ const payload = (fields: Readonly<Record<string, unknown>> = {}): string =>
   JSON.stringify({ conversationId: ID, rootConversationId: ID, cwd: '/w', workspacePaths: ['/w'], transcriptPath: '/t.jsonl', lastUserInput: 'why?', ...fields });
 
 const surface = (branch: string, body = 'a memory'): string => wrapInMarkers(`${renderBranchHeader(branch)}\n\n- ${body}`);
-const injected = (text: string): AgyRecord => ({ kind: 'system', text: `<SYSTEM_MESSAGE>\ninjected by a PreInvocation hook:\n${text}\n</SYSTEM_MESSAGE>` });
+const injected = (text: string): AgyRecord => ({ kind: 'injected', text: `<SYSTEM_MESSAGE>\ninjected by a PreInvocation hook:\n${text}\n</SYSTEM_MESSAGE>` });
 const user = (text: string): AgyRecord => ({ kind: 'user', text, at: null });
 const answer: AgyRecord = { kind: 'assistant', text: 'ok', toolCalls: [] };
 const compaction: AgyRecord = { kind: 'compaction', summary: 's' };
@@ -34,14 +34,14 @@ describe('parsePreInvocation', () => {
   });
 
   test.each([
-    ['not JSON', '{'],
-    ['no object', '[]'],
-    ['no conversation', payload({ conversationId: undefined })],
-    ['an id that leaves the queue directory', payload({ conversationId: '../../x', rootConversationId: '../../x' })],
-    ['no transcript', payload({ transcriptPath: null })],
-    ['no directory', payload({ cwd: undefined, workspacePaths: [] })],
-  ])('%s is an error', (_name, stdin) => {
-    expect(parsePreInvocation(stdin)).toMatchObject({ ok: false });
+    ['not JSON', '{', { kind: 'not-json' }],
+    ['no object', '[]', { kind: 'not-an-object' }],
+    ['no conversation', payload({ conversationId: undefined }), { kind: 'bad-field', field: 'conversationId' }],
+    ['an id that leaves the queue directory', payload({ conversationId: '../../x', rootConversationId: '../../x' }), { kind: 'bad-field', field: 'conversationId' }],
+    ['no transcript', payload({ transcriptPath: null }), { kind: 'bad-field', field: 'transcriptPath' }],
+    ['no directory', payload({ cwd: undefined, workspacePaths: [] }), { kind: 'bad-field', field: 'cwd' }],
+  ])('%s is an error', (_name, stdin, error) => {
+    expect(parsePreInvocation(stdin)).toEqual({ ok: false, error });
   });
 });
 
@@ -90,8 +90,8 @@ describe('the surface', () => {
     expect(inject([user('q')], ' \n')).toBeNull();
   });
 
-  test('a tool result or an answer that quotes a surface does not count as holding it', () => {
-    expect(inject([user('q'), { kind: 'tool-result', text: surface('main') }, { ...answer, text: surface('main') }], surface('main'))).toBe(surface('main'));
+  test("a tool result, an answer or a subagent's message that quotes a surface does not count as holding it", () => {
+    expect(inject([user('q'), { kind: 'tool-result', text: surface('main') }, { kind: 'system', text: surface('main') }, { ...answer, text: surface('main') }], surface('main'))).toBe(surface('main'));
   });
 
   test('over any conversation, injecting what is asked leaves nothing more to inject', () => {
@@ -130,6 +130,37 @@ describe('isNewPrompt', () => {
 
   test('nothing typed is no prompt', () => {
     expect(isNewPrompt('  ', heldContext([]))).toBe(false);
+  });
+});
+
+describe('what the hook does for a turn', () => {
+  const step = (type: string, source: string, content: string) => JSON.stringify({ step_index: 0, source, type, content });
+  const held = step('SYSTEM_MESSAGE', 'SYSTEM_SDK', surface('main'));
+  const plan = (transcript: string, prompt = 'q') => planInjection(readTranscript(transcript), prompt);
+
+  test('a conversation without the surface gets it, brought up to date first; a new prompt gets recall', () => {
+    expect(plan('')).toEqual({ surface: { kind: 'consider', held: heldContext([]), loadFirst: true }, recall: true });
+  });
+
+  test('one that holds a surface has no need of a load', () => {
+    expect(plan(`${held}\n`)).toMatchObject({ surface: { kind: 'consider', loadFirst: false }, recall: true });
+  });
+
+  test('a prompt already under way gets no recall', () => {
+    const under = [step('USER_INPUT', 'USER_EXPLICIT', 'q'), step('PLANNER_RESPONSE', 'MODEL', 'on it')].join('\n');
+    expect(plan(under)).toMatchObject({ recall: false });
+  });
+
+  test('a transcript that cannot be read or is in no known format leaves the surface out, and recall in', () => {
+    const unknown = '{"role":"user","text":"q"}\n';
+    expect(readTranscript(unknown)).toEqual({ ok: false, error: { kind: 'unknown-format' } });
+    expect(plan(unknown)).toEqual({ surface: { kind: 'leave-out' }, recall: true });
+    expect(planInjection({ ok: false, error: { kind: 'unreadable', why: 'EACCES' } }, ' ')).toEqual({ surface: { kind: 'leave-out' }, recall: false });
+  });
+
+  test('one unknown line among steps, or a first line still being written, is no unknown format', () => {
+    expect(readTranscript(`{"new":"thing"}\n${held}\n`)).toMatchObject({ ok: true, value: { surface: expect.stringContaining('main') } });
+    expect(readTranscript(held.slice(0, -9))).toEqual({ ok: true, value: heldContext([]) });
   });
 });
 

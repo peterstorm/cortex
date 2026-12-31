@@ -523,7 +523,7 @@ Batch embedding processing. Fetches active memories with no usable vector (none,
 |---|---|
 | What a transcript line is | `core/agy-transcript.ts` (also used by extraction's projection and `eval-turns observe`) |
 | What to inject | `core/agy-hook.ts`: folds the transcript into what the model still holds, then compares |
-| When to ingest | `core/agy-queue.ts` (policy), `infra/agy-queue-store.ts` (files, one worker lock), `commands/agy-ingest.ts` (loop), `agy-worker.ts` (process) |
+| When to ingest | `core/agy-queue.ts` (policy), `infra/agy-queue-store.ts` (files), `infra/process-lock.ts` (one worker; the lock ends with its process), `commands/agy-ingest.ts` (loop), `agy-worker.ts` (process) |
 | The LLM call | `infra/agy-llm.ts`, through `infra/claude-llm.ts` |
 
 A conversation is taken from the queue by renaming its file to `.claimed`. A turn that ends during its ingestion therefore queues it afresh, and the next worker puts back what a dead one had claimed.

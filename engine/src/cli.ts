@@ -1057,8 +1057,8 @@ async function handleEntityQuery(args: string[]): Promise<CommandResult> {
 
 /**
  * Every prompt-recall warning goes to stderr (for a person running the CLI)
- * AND to the prompt-recall log, because neither harness keeps the stderr of a
- * run that exits 0: Claude Code drops it, and Pi's extension discards it.
+ * AND to the prompt-recall log, because no harness keeps the stderr of a run
+ * that exits 0: Claude Code drops it, Pi's extension and agy's hook discard it.
  */
 function warnPromptRecall(message: string): void {
   process.stderr.write(`${message}\n`);
@@ -1244,9 +1244,9 @@ async function handleMaintenance(args: string[]): Promise<CommandResult> {
 }
 
 /**
- * Handle the complete detached Pi session-end pipeline from one stdin payload.
- * Keeping sequencing in this worker lets the extension return immediately
- * while preserving extract → backfill → maintenance ordering.
+ * Handle the complete detached session-end pipeline from one stdin payload, for
+ * Pi's extension and agy's ingest worker. Keeping sequencing in this process
+ * lets the extension return immediately while preserving extract → backfill → maintenance ordering.
  */
 export type IngestSessionCommandOperations = Readonly<{
   extract: (input: HookInput) => Promise<CommandResult>;
@@ -1437,8 +1437,8 @@ const handleAgyPlugin =
   (command: 'agy-install' | 'agy-uninstall') =>
   async (args: string[]): Promise<CommandResult> => {
     const scope = parseAgyInstallArgs(command, args, process.cwd());
-    if (typeof scope === 'string') return { kind: 'failed', error: scope };
-    return command === 'agy-install' ? installAgyPlugin(scope) : uninstallAgyPlugin(scope);
+    if (!scope.ok) return { kind: 'failed', error: scope.error };
+    return command === 'agy-install' ? installAgyPlugin(scope.value) : uninstallAgyPlugin(scope.value);
   };
 
 /**

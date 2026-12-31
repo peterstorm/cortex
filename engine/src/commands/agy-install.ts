@@ -14,6 +14,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { CommandResult } from '../command-result.js';
 import { AGY_PLUGIN_NAME, agyPluginFiles, GENERATED_MARKER, type CommandSource, type PluginFile } from '../core/agy-plugin.js';
+import { err, ok, type Result } from '../core/json-input.js';
 import { agyGlobalPluginsDir } from '../infra/agy-home.js';
 import { splitArgs } from './cli-flags.js';
 
@@ -22,14 +23,14 @@ export type InstallScope = Readonly<{ kind: 'workspace'; dir: string }> | Readon
 
 const agyInstallUsage = (command: string): string => `Usage: ${command} [--workspace=<dir> | --global]   (default: --workspace=<current directory>)`;
 
-/** The scope the arguments name, or an error message. */
-export function parseAgyInstallArgs(command: string, args: readonly string[], cwd: string): InstallScope | string {
+/** The scope the arguments name, or what to tell the user instead. */
+export function parseAgyInstallArgs(command: string, args: readonly string[], cwd: string): Result<InstallScope, string> {
   const split = splitArgs(args, { workspace: 'value', global: 'switch' });
-  if (typeof split === 'string') return `${split}\n${agyInstallUsage(command)}`;
+  if (typeof split === 'string') return err(`${split}\n${agyInstallUsage(command)}`);
   const workspace = split.values.get('workspace');
   const global = split.switches.has('global');
-  if (split.positional.length > 0 || (global && workspace !== undefined)) return agyInstallUsage(command);
-  return global ? { kind: 'global' } : { kind: 'workspace', dir: path.resolve(cwd, workspace ?? '.') };
+  if (split.positional.length > 0 || (global && workspace !== undefined)) return err(agyInstallUsage(command));
+  return ok(global ? { kind: 'global' } : { kind: 'workspace', dir: path.resolve(cwd, workspace ?? '.') });
 }
 
 /** This checkout. */

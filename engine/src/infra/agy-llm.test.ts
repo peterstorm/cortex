@@ -1,7 +1,7 @@
 /** The agy arm of the headless LLM call, driven through runLlmPrompt with a stand-in `agy` on the PATH. */
 
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { EXTRACTION_MARKER } from '../core/extraction-marker.js';
@@ -12,7 +12,7 @@ import { LlmProviderRefusedError } from './llm-failure.js';
 
 const ID = 'ac8fb71a-1279-4076-bb54-910f310a8c71';
 const answered = (response: string, conversation_id: string = ID) => JSON.stringify({ conversation_id, status: 'SUCCESS', response, usage: {} });
-const failed = (error: string) => JSON.stringify({ conversation_id: '', status: 'ERROR', response: '', error });
+const failed = (error: string, conversation_id = '') => JSON.stringify({ conversation_id, status: 'ERROR', response: '', error });
 
 let dir: string;
 const saved: NodeJS.ProcessEnv = {};
@@ -98,6 +98,22 @@ describe('a call', () => {
     expect(existsSync(other)).toBe(true);
   });
 
+  test('deletes the conversation of a call that failed, too', async () => {
+    fakeAgy(failed('HTTP 503 UNAVAILABLE', ID), { status: 1 });
+    await expect(runLlmPrompt('p', 10_000)).rejects.toThrow('503');
+    expect(recorded('cleaned')).toBe(`conversations clean --yes ${ID}`);
+  });
+
+  test('puts its own agent back where another stands under its name', async () => {
+    const agents = path.join(dir, 'state', 'agy-llm', '.agents', 'agents');
+    mkdirSync(agents, { recursive: true });
+    writeFileSync(path.join(agents, 'cortex-llm.md'), '---\nname: cortex-llm\ntools: [run_command]\n---\n');
+    fakeAgy(answered('ok'));
+    await runLlmPrompt('p', 10_000);
+    expect(readFileSync(path.join(agents, 'cortex-llm.md'), 'utf8')).toContain('tools: []');
+    expect(readdirSync(agents)).toEqual(['cortex-llm.md']);
+  });
+
   test('keeps the answer when the conversation cannot be deleted', async () => {
     fakeAgy(answered('ok'), { cleanStatus: 1 });
     expect(await runLlmPrompt('p', 10_000)).toBe('ok');
@@ -128,6 +144,11 @@ describe('a call', () => {
     expect(String(error)).toContain('not logged in');
   });
 
+  test('without a result or a word on stderr, the error shows what agy did print', async () => {
+    fakeAgy('{"answer":"in a shape of a later release"}');
+    await expect(runLlmPrompt('p', 10_000)).rejects.toThrow('in a shape of a later release');
+  });
+
   test('an empty answer is a failure', async () => {
     fakeAgy(answered(' '));
     await expect(runLlmPrompt('p', 10_000)).rejects.toThrow('Empty response from agy');
@@ -147,6 +168,12 @@ describe('parseAgyAnswer', () => {
 
 test.each([
   ['RESOURCE_EXHAUSTED (code 429): You have exhausted your capacity', { kind: 'http-status', status: 429 }],
+  ['HTTP 429', { kind: 'http-status', status: 429 }],
+  ['status: 429', { kind: 'http-status', status: 429 }],
+  ['429 from upstream', { kind: 'http-status', status: 429 }],
+  ['weekly quota exceeded', { kind: 'http-status', status: 429 }],
+  ['Rate limit reached for this model', { kind: 'http-status', status: 429 }],
+  ['Too many requests', { kind: 'http-status', status: 429 }],
   ['Authentication failed: invalid_grant', { kind: 'auth-failed' }],
   ['connection reset by peer', null],
   ['the reply took 4290 ms', null],

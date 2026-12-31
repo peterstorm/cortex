@@ -590,9 +590,8 @@ describe('integration: full surface generation flow', () => {
 import {
   sanitizeSurfaceText,
   spliceSurfaceContent,
-  SURFACE_START_MARKER,
-  SURFACE_END_MARKER,
 } from './surface.js';
+import { SURFACE_END_MARKER, SURFACE_START_MARKER } from './injected-blocks.js';
 import { stripInjectedMemorySurface } from './extraction.js';
 import type { EntityProfile } from './entities.js';
 

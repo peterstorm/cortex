@@ -8,12 +8,14 @@
  * - reads `hooks.json` at the plugin's root, in a format of its own;
  * - ignores a workspace plugin that is a symlink leading out of the workspace.
  *
- * The files hold only text and absolute paths back to this checkout: hooks and
- * skills run the engine here, so an update of the engine needs no reinstall.
- * An update of commands/*.md does.
+ * The files hold only text and absolute paths back to this checkout. A change
+ * to what is written here (commands/*.md, the hooks and their timeouts, the
+ * manifest) needs a reinstall; one to the code the hooks and skills run does not.
  *
  * Pure: no I/O. commands/agy-install.ts writes the files.
  */
+
+import { PRE_INVOCATION_TIMEOUT_MS } from './agy-hook.js';
 
 export const AGY_PLUGIN_NAME = 'cortex';
 
@@ -35,20 +37,19 @@ const ROOT_PATH = /\$\{CLAUDE_PLUGIN_ROOT\}([A-Za-z0-9_\/.-]*)/g;
 export const skillMarkdown = (markdown: string, pluginRoot: string): string =>
   markdown.replace(ROOT_PATH, (_match, below: string) => shellWord(pluginRoot + below));
 
-/** Seconds agy lets the hook that injects memory run: a surface load, a reload after a branch switch and a recall all fit. */
-const PRE_INVOCATION_TIMEOUT_S = 30;
-const STOP_TIMEOUT_S = 15;
+const STOP_TIMEOUT_MS = 15_000;
 
 const json = (value: unknown): string => `${JSON.stringify(value, null, 2)}\n`;
 
 function hooksFile(pluginRoot: string): string {
-  const handler = (event: string, timeout: number) => [
-    { type: 'command', command: `bash ${shellWord(`${pluginRoot}/hooks/scripts/agy-hook.sh`)} ${event}`, timeout },
+  // agy counts in whole seconds.
+  const handler = (event: string, timeoutMs: number) => [
+    { type: 'command', command: `bash ${shellWord(`${pluginRoot}/hooks/scripts/agy-hook.sh`)} ${event}`, timeout: Math.ceil(timeoutMs / 1000) },
   ];
   return json({
     [AGY_PLUGIN_NAME]: {
-      PreInvocation: handler('pre-invocation', PRE_INVOCATION_TIMEOUT_S),
-      Stop: handler('stop', STOP_TIMEOUT_S),
+      PreInvocation: handler('pre-invocation', PRE_INVOCATION_TIMEOUT_MS),
+      Stop: handler('stop', STOP_TIMEOUT_MS),
     },
   });
 }

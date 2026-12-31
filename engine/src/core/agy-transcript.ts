@@ -17,6 +17,9 @@
  * Pure: no I/O.
  */
 
+import { hasCortexMarker } from './injected-blocks.js';
+import { isObject, type JsonObject } from './json-input.js';
+
 export type AgyToolCall = Readonly<{ name: string; args: unknown }>;
 
 /** What one step of the transcript is. */
@@ -26,16 +29,17 @@ export type AgyRecord =
   /** A model step: its text, its tool calls, or both. */
   | Readonly<{ kind: 'assistant'; text: string; toolCalls: readonly AgyToolCall[] }>
   | Readonly<{ kind: 'tool-result'; text: string }>
-  /** What a hook injected, a subagent's message, or a notice of agy's own. */
+  /** What a cortex hook injected: a surface, a recall block, or both. */
+  | Readonly<{ kind: 'injected'; text: string }>
+  /** What another hook injected, a subagent's message, or a notice of agy's own. */
   | Readonly<{ kind: 'system'; text: string }>
   /** From here on the model has only this summary of everything before. */
   | Readonly<{ kind: 'compaction'; summary: string }>
   /** A step that put nothing in front of the model, such as an API error. */
   | Readonly<{ kind: 'other' }>;
 
-type JsonObject = Readonly<Record<string, unknown>>;
-
-const isObject = (raw: unknown): raw is JsonObject => typeof raw === 'object' && raw !== null && !Array.isArray(raw);
+/** The source of what a hook injected. A subagent's message and agy's notices come from `SYSTEM`, so one that quotes a memory block is not taken for an injection. */
+const HOOK_SOURCE = 'SYSTEM_SDK';
 
 const OTHER: AgyRecord = { kind: 'other' };
 
@@ -76,7 +80,8 @@ export function parseAgyStep(entry: JsonObject): AgyRecord | null {
   if (type === 'CHECKPOINT') return { kind: 'compaction', summary: content };
   if (type === 'ERROR_MESSAGE') return OTHER;
   // Every other step a model caused is a tool's result (GENERIC today); every other step is a message to it.
-  return source === 'MODEL' ? { kind: 'tool-result', text: content } : { kind: 'system', text: content };
+  if (source === 'MODEL') return { kind: 'tool-result', text: content };
+  return { kind: source === HOOK_SOURCE && hasCortexMarker(content) ? 'injected' : 'system', text: content };
 }
 
 /** One line of the file as a step; null for a line that is no agy step, a half-written last line included. */

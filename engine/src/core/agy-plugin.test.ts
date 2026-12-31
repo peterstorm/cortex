@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'vitest';
 import { spawnSync } from 'node:child_process';
+import { LOAD_SURFACE_TIMEOUT_MS, RECALL_TIMEOUT_MS } from './agy-hook.js';
 import { agyPluginFiles, skillMarkdown } from './agy-plugin.js';
 
 const COMMAND = 'Run:\n```bash\nbun ${CLAUDE_PLUGIN_ROOT}/engine/src/cli.ts recall $PWD "x"\n```\n';
@@ -32,5 +33,11 @@ describe('agyPluginFiles', () => {
     expect(Object.keys(hooks)).toEqual(['PreInvocation', 'Stop']);
     expect(inShell(hooks.PreInvocation[0].command)).toEqual(['bash', '/opt/my cortex/hooks/scripts/agy-hook.sh', 'pre-invocation']);
     expect(inShell(hooks.Stop[0].command)).toEqual(['bash', '/opt/my cortex/hooks/scripts/agy-hook.sh', 'stop']);
+  });
+
+  test('agy gives the injecting hook longer than all its steps together, in whole seconds', () => {
+    const { timeout } = JSON.parse(files.get('hooks.json')!).cortex.PreInvocation[0];
+    expect(Number.isInteger(timeout)).toBe(true);
+    expect(timeout * 1000).toBeGreaterThan(2 * LOAD_SURFACE_TIMEOUT_MS + RECALL_TIMEOUT_MS + 5_000);
   });
 });

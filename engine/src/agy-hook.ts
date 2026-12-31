@@ -21,9 +21,12 @@ import { homedir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { match, P } from 'ts-pattern';
 import { showSurface } from './commands/show-surface.js';
-import { heldContext, injectionOutput, isNewPrompt, parsePreInvocation, parseStop, surfaceToInject, type HeldContext } from './core/agy-hook.js';
+import {
+  describeTranscriptError, injectionOutput, LOAD_SURFACE_TIMEOUT_MS, parsePreInvocation, parseStop, planInjection, readTranscript, RECALL_TIMEOUT_MS, surfaceToInject,
+  type InjectionPlan, type TranscriptReading,
+} from './core/agy-hook.js';
 import { queuedAt, quietMsFrom } from './core/agy-queue.js';
-import { parseAgyLine } from './core/agy-transcript.js';
+import { describeInputError, err } from './core/json-input.js';
 import { agyQueueIn } from './infra/agy-queue-store.js';
 import { getCurrentBranch } from './infra/git-context.js';
 import { appendPromptRecallLog, cortexStateDir } from './infra/prompt-recall-log.js';
@@ -31,15 +34,11 @@ import { appendPromptRecallLog, cortexStateDir } from './infra/prompt-recall-log
 const CLI_PATH = fileURLToPath(new URL('./cli.ts', import.meta.url));
 const WORKER_PATH = fileURLToPath(new URL('./agy-worker.ts', import.meta.url));
 
-/** Together below the hook's timeout (core/agy-plugin.ts): a load, a reload after a branch switch and a recall. */
-const LOAD_SURFACE_TIMEOUT_MS = 10_000;
-const RECALL_TIMEOUT_MS = 8_000;
-
 const NOTHING = '{}';
 
 const warn = (message: string): void => appendPromptRecallLog(`[cortex] WARN: agy: ${message}`);
 
-const messageOf = (err: unknown): string => (err instanceof Error ? err.message : String(err));
+const messageOf = (error: unknown): string => (error instanceof Error ? error.message : String(error));
 
 /** Run an engine command to its end: what it printed, or null when it failed, which is logged. */
 function runCli(args: readonly string[], input: string, timeout: number): string | null {
@@ -49,30 +48,24 @@ function runCli(args: readonly string[], input: string, timeout: number): string
   return null;
 }
 
-/**
- * What the conversation holds, from its transcript. A new conversation may have
- * none yet and holds nothing. One that cannot be read gives null: whether it
- * holds the surface is then unknown.
- */
-function readHeldContext(transcriptPath: string): HeldContext | null {
+/** What the conversation holds, from its transcript. A new conversation may have none yet and holds nothing. */
+function readConversation(transcriptPath: string): TranscriptReading {
   try {
-    return heldContext(readFileSync(transcriptPath, 'utf8').split('\n').flatMap((line) => parseAgyLine(line) ?? []));
-  } catch (err) {
-    if (err instanceof Error && 'code' in err && err.code === 'ENOENT') return heldContext([]);
-    warn(`could not read the transcript ${transcriptPath}: ${messageOf(err)}`);
-    return null;
+    return readTranscript(readFileSync(transcriptPath, 'utf8'));
+  } catch (error) {
+    return error instanceof Error && 'code' in error && error.code === 'ENOENT' ? readTranscript('') : err({ kind: 'unreadable', why: messageOf(error) });
   }
 }
 
 /** The surface this conversation should be shown now, or null. */
-function surfaceFor(cwd: string, held: HeldContext): string | null {
+function surfaceFor(cwd: string, plan: InjectionPlan['surface']): string | null {
+  if (plan.kind === 'leave-out') return null;
   const load = (dir: string): void => {
     runCli(['load-surface', dir], '', LOAD_SURFACE_TIMEOUT_MS);
   };
-  // As Claude Code's SessionStart hook does, bring the surface up to date before it is shown for the first time.
-  if (held.surface === null) load(cwd);
+  if (plan.loadFirst) load(cwd);
   return match(showSurface(cwd, { reload: load, warn }))
-    .with({ kind: 'shown' }, ({ text }) => surfaceToInject(text, getCurrentBranch(cwd), held))
+    .with({ kind: 'shown' }, ({ text }) => surfaceToInject(text, getCurrentBranch(cwd), plan.held))
     .with({ kind: 'unreadable' }, ({ path, error }) => {
       warn(`failed to read memory surface ${path}: ${error}`);
       return null;
@@ -84,25 +77,24 @@ function surfaceFor(cwd: string, held: HeldContext): string | null {
 function preInvocation(stdin: string): string {
   const parsed = parsePreInvocation(stdin);
   if (!parsed.ok) {
-    warn(`pre-invocation hook: ${parsed.error}`);
+    warn(`pre-invocation hook input: ${describeInputError(parsed.error)}`);
     return NOTHING;
   }
   if (parsed.value.kind === 'not-a-turn') return NOTHING;
   const { conversation, prompt } = parsed.value;
   const { cwd } = conversation;
-  const held = readHeldContext(conversation.transcriptPath);
-  // Not knowing what the conversation holds, leave the surface out: injected blindly it would pile up turn by turn.
-  const surface = held === null ? null : surfaceFor(cwd, held);
-  const recall = held === null || isNewPrompt(prompt, held)
-    ? runCli(['prompt-recall'], JSON.stringify({ prompt, cwd }), RECALL_TIMEOUT_MS)
-    : null;
+  const reading = readConversation(conversation.transcriptPath);
+  if (!reading.ok) warn(`could not read the transcript ${conversation.transcriptPath}: ${describeTranscriptError(reading.error)}`);
+  const plan = planInjection(reading, prompt);
+  const surface = surfaceFor(cwd, plan.surface);
+  const recall = plan.recall ? runCli(['prompt-recall'], JSON.stringify({ prompt, cwd }), RECALL_TIMEOUT_MS) : null;
   return injectionOutput([surface, recall].flatMap((part) => (part === null || part === '' ? [] : [part])));
 }
 
 function stop(stdin: string): string {
   const parsed = parseStop(stdin);
   if (!parsed.ok) {
-    warn(`stop hook: ${parsed.error}`);
+    warn(`stop hook input: ${describeInputError(parsed.error)}`);
     return NOTHING;
   }
   if (parsed.value.kind === 'still-running') return NOTHING;
@@ -110,7 +102,7 @@ function stop(stdin: string): string {
   queue.put(queuedAt(parsed.value.conversation, Date.now(), quietMsFrom(process.env.CORTEX_AGY_QUIET_SECONDS)));
   // In a session of its own (setsid), so that it outlives agy and its terminal.
   const worker = spawn(process.execPath, [WORKER_PATH], { detached: true, stdio: 'ignore' });
-  worker.once('error', (err) => warn(`could not start the ingest worker: ${err.message}`));
+  worker.once('error', (error) => warn(`could not start the ingest worker: ${error.message}`));
   worker.unref();
   return NOTHING;
 }
@@ -127,8 +119,8 @@ if (import.meta.main) {
         return NOTHING;
       })
       .exhaustive();
-  } catch (err) {
-    warn(`hook failed: ${messageOf(err)}`);
+  } catch (error) {
+    warn(`hook failed: ${messageOf(error)}`);
   }
   process.stdout.write(`${answer}\n`);
 }

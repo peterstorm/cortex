@@ -27,13 +27,13 @@ const tree = (dir: string): readonly (readonly [string, string])[] =>
 
 describe('parseAgyInstallArgs', () => {
   test('defaults to the current directory', () => {
-    expect(parseAgyInstallArgs('agy-install', [], '/w')).toEqual({ kind: 'workspace', dir: '/w' });
-    expect(parseAgyInstallArgs('agy-install', ['--workspace=sub'], '/w')).toEqual({ kind: 'workspace', dir: '/w/sub' });
-    expect(parseAgyInstallArgs('agy-install', ['--global'], '/w')).toEqual({ kind: 'global' });
+    expect(parseAgyInstallArgs('agy-install', [], '/w')).toEqual({ ok: true, value: { kind: 'workspace', dir: '/w' } });
+    expect(parseAgyInstallArgs('agy-install', ['--workspace=sub'], '/w')).toEqual({ ok: true, value: { kind: 'workspace', dir: '/w/sub' } });
+    expect(parseAgyInstallArgs('agy-install', ['--global'], '/w')).toEqual({ ok: true, value: { kind: 'global' } });
   });
 
   test.each([[['--global', '--workspace=/x']], [['/x']], [['--globl']], [['--workspace']]])('%j is refused with the usage', (args) => {
-    expect(parseAgyInstallArgs('agy-install', args, '/w')).toContain('Usage: agy-install');
+    expect(parseAgyInstallArgs('agy-install', args, '/w')).toEqual({ ok: false, error: expect.stringContaining('Usage: agy-install') });
   });
 });
 
@@ -83,9 +83,7 @@ describe('installing', () => {
 
     rmSync(target, { recursive: true });
     const elsewhere = path.join(ws, 'elsewhere');
-    installAgyPlugin({ kind: 'workspace', dir: ws });
     mkdirSync(elsewhere);
-    rmSync(target, { recursive: true });
     writeFileSync(path.join(elsewhere, '.cortex-generated'), '');
     symlinkSync(elsewhere, target);
     expect(installAgyPlugin(here())).toMatchObject({ kind: 'failed' });

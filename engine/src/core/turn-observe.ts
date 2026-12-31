@@ -36,6 +36,7 @@ import { match } from 'ts-pattern';
 import { parseAgyStep } from './agy-transcript.js';
 import type { IsoDate } from './eval-set.js';
 import { hasCortexMarker, RECALL_END_MARKER, RECALL_START_MARKER, SURFACE_END_MARKER, SURFACE_START_MARKER } from './injected-blocks.js';
+import { isObject, parseJsonObject, type InputError } from './json-input.js';
 import { ratio } from './recall-metrics.js';
 import { fmt, table } from './report-table.js';
 
@@ -61,22 +62,8 @@ export type TranscriptEvent =
 const OTHER: TranscriptEvent = { kind: 'other' };
 const MALFORMED: TranscriptEvent = { kind: 'malformed' };
 
-type JsonObject = Readonly<Record<string, unknown>>;
-
-const isObject = (raw: unknown): raw is JsonObject => typeof raw === 'object' && raw !== null && !Array.isArray(raw);
-
-/** What a transcript line holds as JSON: an object, JSON that is no object, or no JSON at all. */
-type ParsedLine = Readonly<{ kind: 'object'; entry: JsonObject }> | Readonly<{ kind: 'not-object' }> | Readonly<{ kind: 'not-json' }>;
-
-function parseLine(line: string): ParsedLine {
-  let raw: unknown;
-  try {
-    raw = JSON.parse(line);
-  } catch {
-    return { kind: 'not-json' };
-  }
-  return isObject(raw) ? { kind: 'object', entry: raw } : { kind: 'not-object' };
-}
+/** A line that did not parse: its loss counts only when it is no JSON at all. */
+const unreadLine = (error: InputError): TranscriptEvent => (error.kind === 'not-json' ? MALFORMED : OTHER);
 
 /** The text a prompt's content holds: a string, or its text parts; null when it is a tool result or empty. */
 function promptText(content: unknown): string | null {
@@ -102,9 +89,9 @@ const stringOrNull = (raw: unknown): string | null => (typeof raw === 'string' ?
 export function parseClaudeCodeLine(line: string): TranscriptEvent {
   // Most lines are API payloads megabytes long; only these three shapes matter, so the rest are never parsed.
   if (!line.includes('"user"') && !line.includes('CORTEX_') && !line.includes('compact_boundary')) return OTHER;
-  const parsed = parseLine(line);
-  if (parsed.kind !== 'object') return parsed.kind === 'not-json' ? MALFORMED : OTHER;
-  const entry = parsed.entry;
+  const parsed = parseJsonObject(line);
+  if (!parsed.ok) return unreadLine(parsed.error);
+  const entry = parsed.value;
   if (entry.type === 'system' && entry.subtype === 'compact_boundary') return { kind: 'boundary' };
   if (entry.type === 'attachment' && isObject(entry.attachment)) {
     const content = entry.attachment.content;
@@ -124,9 +111,9 @@ export function parseClaudeCodeLine(line: string): TranscriptEvent {
  */
 export function parsePiLine(line: string): TranscriptEvent {
   if (!line.includes('"user"') && !line.includes('cortex-memory') && !line.includes('"compaction"')) return OTHER;
-  const parsed = parseLine(line);
-  if (parsed.kind !== 'object') return parsed.kind === 'not-json' ? MALFORMED : OTHER;
-  const entry = parsed.entry;
+  const parsed = parseJsonObject(line);
+  if (!parsed.ok) return unreadLine(parsed.error);
+  const entry = parsed.value;
   if (entry.type === 'compaction') return { kind: 'boundary' };
   if (entry.type === 'custom_message' && entry.customType === 'cortex-memory') {
     return typeof entry.content === 'string' && hasCortexMarker(entry.content) ? { kind: 'injected', text: entry.content } : OTHER;
@@ -143,16 +130,16 @@ export function parsePiLine(line: string): TranscriptEvent {
  */
 export function parseAgyTranscriptLine(line: string): TranscriptEvent {
   if (!line.includes('"USER_INPUT"') && !line.includes('CORTEX_') && !line.includes('"CHECKPOINT"')) return OTHER;
-  const parsed = parseLine(line);
-  if (parsed.kind !== 'object') return parsed.kind === 'not-json' ? MALFORMED : OTHER;
-  const step = parseAgyStep(parsed.entry);
+  const parsed = parseJsonObject(line);
+  if (!parsed.ok) return unreadLine(parsed.error);
+  const step = parseAgyStep(parsed.value);
   if (step === null) return OTHER;
   return match(step)
     .returnType<TranscriptEvent>()
     .with({ kind: 'user' }, ({ text, at }) => ({ kind: 'prompt', text, at, headless: false }))
-    .with({ kind: 'system' }, ({ text }) => (hasCortexMarker(text) ? { kind: 'injected', text } : OTHER))
+    .with({ kind: 'injected' }, ({ text }) => ({ kind: 'injected', text }))
     .with({ kind: 'compaction' }, () => ({ kind: 'boundary' }))
-    .with({ kind: 'assistant' }, { kind: 'tool-result' }, { kind: 'other' }, () => OTHER)
+    .with({ kind: 'assistant' }, { kind: 'tool-result' }, { kind: 'system' }, { kind: 'other' }, () => OTHER)
     .exhaustive();
 }
 

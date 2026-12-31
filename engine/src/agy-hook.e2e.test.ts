@@ -13,6 +13,7 @@ import { fileURLToPath } from 'node:url';
 import { git, initRepo, runCli } from './test-support.js';
 
 const SHIM = fileURLToPath(new URL('../../hooks/scripts/agy-hook.sh', import.meta.url));
+const WORKER = fileURLToPath(new URL('./agy-worker.ts', import.meta.url));
 const ID = 'ac8fb71a-1279-4076-bb54-910f310a8c71';
 const FACT = 'The Falcon password rotation job runs every Tuesday at 04:10 UTC';
 
@@ -112,31 +113,71 @@ describe('PreInvocation', () => {
 
   test('a payload it cannot read is logged, and the session goes on', () => {
     expect(hook('pre-invocation', { invocationNum: 0, transcriptPath: null })).toEqual({});
-    expect(readFileSync(path.join(root, 'state', 'prompt-recall.log'), 'utf8')).toContain('names no transcriptPath');
+    expect(readFileSync(path.join(root, 'state', 'prompt-recall.log'), 'utf8')).toContain('no valid transcriptPath');
   });
+
+  const block = (fields: Readonly<Record<string, unknown>>): string => JSON.stringify(hook('pre-invocation', { invocationNum: 0, ...fields }));
+
+  test('a conversation whose transcript is not written yet gets the surface', () => {
+    remember(FACT);
+    expect(block({ lastUserInput: 'hello there', transcriptPath: path.join(root, 'none-yet.jsonl') })).toContain(FACT);
+  }, 60_000);
+
+  test.each([
+    ['cannot be read', () => root, 'EISDIR'],
+    ['is in no format cortex knows', () => (writeFileSync(transcript, '{"role":"user","text":"hi"}\n'), transcript), 'changed the format'],
+  ])('one whose transcript %s gets recall and no surface, and the log says why', (_name, transcriptPath, why) => {
+    remember(FACT);
+    const injected = block({ lastUserInput: 'when does the Falcon password rotation job run?', transcriptPath: transcriptPath() });
+    expect(injected).toContain('CORTEX_RECALL_START');
+    expect(injected).not.toContain('CORTEX_MEMORY_START');
+    expect(readFileSync(path.join(root, 'state', 'prompt-recall.log'), 'utf8')).toContain(why);
+  }, 60_000);
 });
 
 describe('Stop', () => {
   const queueDir = () => path.join(root, 'state', 'agy-queue');
+  /** The queue without its lock file, which stays. */
+  const queued = () => readdirSync(queueDir()).filter((f) => f !== 'worker.lock');
+
+  /** A stand-in agy that runs `script` for every call. */
+  const agyRuns = (script: string): void => {
+    writeFileSync(path.join(root, 'bin', 'agy'), `#!/bin/sh\n${script}\n`);
+    chmodSync(path.join(root, 'bin', 'agy'), 0o755);
+  };
 
   test('once the conversation is quiet, agy extracts its memories, and not from what cortex injected', async () => {
     const response = JSON.stringify([{ content: 'Falcon logs are kept 45 days', summary: 'Falcon logs are kept 45 days', memory_type: 'decision', scope: 'project', confidence: 0.9, priority: 8, tags: ['falcon'] }]);
     writeFileSync(path.join(root, 'answer'), JSON.stringify({ conversation_id: '', status: 'SUCCESS', response }));
-    writeFileSync(path.join(root, 'bin', 'agy'), '#!/bin/sh\ncat > "$AGY_TEST_DIR/prompt"\ncat "$AGY_TEST_DIR/answer"\n');
-    chmodSync(path.join(root, 'bin', 'agy'), 0o755);
+    agyRuns('cat > "$AGY_TEST_DIR/prompt"\ncat "$AGY_TEST_DIR/answer"');
 
     remember(FACT);
     turn('we keep Falcon logs 45 days');
     expect(hook('stop', { fullyIdle: true })).toEqual({});
     const surface = path.join(project, '.claude', 'cortex-memory.local.md');
     await until(() => existsSync(surface) && readFileSync(surface, 'utf8').includes('45 days'), 'the extracted memory on the surface');
-    await until(() => readdirSync(queueDir()).length === 0, 'the worker to finish');
+    await until(() => queued().length === 0, 'the worker to finish');
 
     const prompt = readFileSync(path.join(root, 'prompt'), 'utf8');
     expect(prompt).toContain('we keep Falcon logs 45 days');
     expect(prompt).not.toContain('CORTEX_MEMORY_START');
     expect(readFileSync(path.join(root, 'state', 'agy-ingest.log'), 'utf8')).toContain(`ingesting conversation ${ID}`);
   }, 120_000);
+
+  test('a worker told to stop during an ingestion stops at once, and leaves the conversation to the next one', async () => {
+    agyRuns('touch "$AGY_TEST_DIR/asked"\nexec sleep 20');
+    turn('we keep Falcon logs 45 days');
+    mkdirSync(queueDir(), { recursive: true });
+    writeFileSync(path.join(queueDir(), `${ID}.json`), JSON.stringify({ id: ID, transcriptPath: transcript, cwd: project, dueAt: 0, failures: 0 }));
+    const worker = Bun.spawn(['bun', WORKER], { env, stdin: 'ignore', stdout: 'ignore', stderr: 'ignore' });
+    await until(() => existsSync(path.join(root, 'asked')), 'the ingestion to ask agy');
+    const told = Date.now();
+    worker.kill('SIGTERM');
+    expect(await worker.exited).toBe(0);
+    expect(Date.now() - told).toBeLessThan(5_000);
+    expect(queued()).toEqual([`${ID}.claimed`]);
+    expect(readFileSync(path.join(root, 'state', 'agy-ingest.log'), 'utf8')).not.toContain('failed');
+  }, 60_000);
 
   test('a turn that waits for a subagent, and a subagent of its own, queue nothing', () => {
     expect(hook('stop', { fullyIdle: false })).toEqual({});

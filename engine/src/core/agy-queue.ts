@@ -12,7 +12,8 @@
  * commands/agy-ingest.ts.
  */
 
-import type { AgyConversationRef, Parsed } from './agy-hook.js';
+import { parseConversationId, type AgyConversationRef } from './agy-conversation.js';
+import { err, ok, parseJsonObject, type InputError, type Result } from './json-input.js';
 
 /** A conversation waiting to be extracted from. */
 export type QueuedConversation = AgyConversationRef &
@@ -67,16 +68,15 @@ const isText = (raw: unknown): raw is string => typeof raw === 'string' && raw !
 const isCount = (raw: unknown): raw is number => typeof raw === 'number' && Number.isInteger(raw) && raw >= 0;
 
 /** Read a queue file back. */
-export function parseQueued(json: string): Parsed<QueuedConversation> {
-  let raw: unknown;
-  try {
-    raw = JSON.parse(json);
-  } catch {
-    return { ok: false, error: 'not JSON' };
-  }
-  if (typeof raw !== 'object' || raw === null) return { ok: false, error: 'no JSON object' };
-  const { id, transcriptPath, cwd, dueAt, failures } = raw as Readonly<Record<string, unknown>>;
-  return isText(id) && isText(transcriptPath) && isText(cwd) && isCount(dueAt) && isCount(failures)
-    ? { ok: true, value: { id, transcriptPath, cwd, dueAt, failures } }
-    : { ok: false, error: 'a field is missing or of the wrong type' };
+export function parseQueued(json: string): Result<QueuedConversation, InputError> {
+  const input = parseJsonObject(json);
+  if (!input.ok) return input;
+  const { transcriptPath, cwd, dueAt, failures } = input.value;
+  const id = parseConversationId(input.value.id);
+  if (id === null) return err({ kind: 'bad-field', field: 'id' });
+  if (!isText(transcriptPath)) return err({ kind: 'bad-field', field: 'transcriptPath' });
+  if (!isText(cwd)) return err({ kind: 'bad-field', field: 'cwd' });
+  if (!isCount(dueAt)) return err({ kind: 'bad-field', field: 'dueAt' });
+  if (!isCount(failures)) return err({ kind: 'bad-field', field: 'failures' });
+  return ok({ id, transcriptPath, cwd, dueAt, failures });
 }

@@ -1,8 +1,8 @@
 /**
- * Cortex's own LLM calls run as headless `claude -p` / `pi -p` children marked
+ * Cortex's own LLM calls run as headless `claude -p` / `pi -p` / `agy` children marked
  * with the extraction marker (core/extraction-marker.ts). Such a child is cortex
  * asking a model to extract, classify or prune: not a user's session. Every
- * Claude Code hook must leave it alone. It gets no surface and no recall block in
+ * hook of Claude Code's and agy's must leave it alone. It gets no surface and no recall block in
  * its prompt, refreshes no surface, and starts no extraction of its own: memory
  * in its prompt is noise in what it extracts, and `eval-turns observe` would
  * count it as a headless session given memory.
@@ -112,6 +112,16 @@ describe('in a user session', () => {
     expect(run.status).toBe(0);
     expect(run.stdout).toContain('- [gotcha] injected');
     expect(engineCalls()).toEqual([expect.stringContaining(`agy-hook.ts ${event}`)]);
+  });
+
+  test('agy-hook.sh answers {} and logs why when the engine fails outright', () => {
+    writeFileSync(path.join(root, 'engine', 'src', 'agy-hook.ts'), "console.error('Cannot find module x');\nprocess.exit(1);\n");
+    const run = runHook('agy-hook.sh', 'pre-invocation', undefined, ['pre-invocation']);
+    expect(run.status).toBe(0);
+    expect(run.stdout).toBe('{}\n');
+    const log = readFileSync(path.join(root, 'log', 'prompt-recall.log'), 'utf8');
+    expect(log).toContain('agy pre-invocation hook exited 1');
+    expect(log).toContain('Cannot find module x');
   });
 
   test("another value of the marker's variable is not an extraction child", () => {

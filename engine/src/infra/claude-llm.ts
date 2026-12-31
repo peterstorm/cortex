@@ -22,6 +22,7 @@
  * FR-056: Support typed edges between memories
  */
 
+import { match } from 'ts-pattern';
 import type { EdgeRelation, MemoryType } from '../core/types.js';
 import { isEdgeRelation, EDGE_RELATIONS } from '../core/types.js';
 import { extractJsonSlice } from '../core/json-utils.js';
@@ -274,7 +275,11 @@ async function runTextPrompt(args: readonly string[], prompt: string, timeoutMs:
   return stdout;
 }
 
-/** One call through `agy`, whose answer and whose errors both come as JSON (infra/agy-llm.ts). */
+/**
+ * One call through `agy`, whose answer comes as JSON (infra/agy-llm.ts). So do
+ * its errors, unless it stops before it prints a result: stderr then says why,
+ * and what it did print is reported with it.
+ */
 async function runAgyPrompt(args: readonly string[], prompt: string, timeoutMs: number, env: NodeJS.ProcessEnv): Promise<string> {
   const bytes = Buffer.byteLength(prompt, 'utf8');
   if (bytes > AGY_MAX_PROMPT_BYTES) {
@@ -285,9 +290,16 @@ async function runAgyPrompt(args: readonly string[], prompt: string, timeoutMs: 
   if (answer.kind !== 'no-result' && answer.conversationId !== null) {
     await forgetAgyConversation(answer.conversationId, env, (message) => process.stderr.write(`[cortex:llm] WARN: ${message}\n`));
   }
-  if (answer.kind === 'answered') return answer.text;
-  const error = answer.kind === 'failed' ? answer.error : stderr;
-  throw callFailure(agyRefusalIn(error), exitCode, error);
+  return match(answer)
+    .with({ kind: 'answered' }, ({ text }) => text)
+    .with({ kind: 'failed' }, ({ error }) => {
+      throw callFailure(agyRefusalIn(error), exitCode, error);
+    })
+    .with({ kind: 'no-result' }, () => {
+      const reported = [stderr.trim().slice(0, 300), `agy printed no result: ${JSON.stringify(stdout.trim().slice(0, 150))}`];
+      throw callFailure(agyRefusalIn(stderr), exitCode, reported.filter((part) => part !== '').join('; '));
+    })
+    .exhaustive();
 }
 
 /**
@@ -325,8 +337,10 @@ export async function runLlmPrompt(
   // The child is cortex's own call: marked so that no cortex hook in it injects
   // memory or starts another pipeline (core/extraction-marker.ts).
   const { CLAUDECODE: _nested, ...childEnv } = markedAsExtractionChild(process.env);
-  const run = invocation.binary === 'agy' ? runAgyPrompt : runTextPrompt;
-  const text = await run(invocation.args, prompt, timeoutMs, childEnv);
+  const text = await match(invocation)
+    .with({ binary: 'agy' }, ({ args }) => runAgyPrompt(args, prompt, timeoutMs, childEnv))
+    .with({ binary: 'claude' }, { binary: 'pi' }, ({ args }) => runTextPrompt(args, prompt, timeoutMs, childEnv))
+    .exhaustive();
 
   if (!text.trim()) {
     throw new Error(`Empty response from ${invocation.binary} CLI`);

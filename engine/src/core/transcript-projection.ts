@@ -34,7 +34,6 @@
 
 import { match } from 'ts-pattern';
 import { parseAgyStep, type AgyRecord } from './agy-transcript.js';
-import { hasCortexMarker } from './injected-blocks.js';
 
 /**
  * Projection contract version. Stored alongside each extraction checkpoint.
@@ -106,7 +105,7 @@ function clampStrings(value: unknown, maxBytes: number, depth = 0): unknown {
 
 type ProjectedEntry = Readonly<{ role: string; content: unknown }>;
 
-/** An agy step in the {role, content} envelope, tool calls as Claude Code writes them; null when no memory is in it. */
+/** An agy step in the {role, content} envelope, tool calls as Claude Code writes them; null for one extraction must not learn from: cortex's own injected block, or a step that put nothing in front of the model. */
 const agyEntry = (step: AgyRecord): ProjectedEntry | null =>
   match(step)
     .returnType<ProjectedEntry | null>()
@@ -119,9 +118,9 @@ const agyEntry = (step: AgyRecord): ProjectedEntry | null =>
       ],
     }))
     .with({ kind: 'tool-result' }, ({ text }) => ({ role: 'tool', content: text }))
-    .with({ kind: 'system' }, ({ text }) => (hasCortexMarker(text) ? null : { role: 'system', content: text }))
+    .with({ kind: 'system' }, ({ text }) => ({ role: 'system', content: text }))
     .with({ kind: 'compaction' }, ({ summary }) => ({ role: 'compaction', content: summary }))
-    .with({ kind: 'other' }, () => null)
+    .with({ kind: 'injected' }, { kind: 'other' }, () => null)
     .exhaustive();
 
 /**

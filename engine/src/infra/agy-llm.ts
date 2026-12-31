@@ -11,8 +11,10 @@
  * The prompt goes in on stdin, WITHOUT `-p`, which would take the next flag as
  * the prompt.
  *
- * Every call leaves a conversation in the user's history, so cortex deletes
- * each one it made (`forgetAgyConversation`).
+ * Every call leaves a conversation in the user's history. Cortex deletes each
+ * one whose id agy reports (`forgetAgyConversation`). A call killed by its
+ * timeout or ending without a result reports none, so its conversation stays,
+ * as does one agy fails to delete.
  *
  * Recorded on agy 1.6.1.
  */
@@ -20,6 +22,8 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { parseConversationId, type ConversationId } from '../core/agy-conversation.js';
+import { isObject } from '../core/json-input.js';
 import { agyDataDir, conversationLogDir } from './agy-home.js';
 import type { ProviderRefusal } from './llm-failure.js';
 import { cortexStateDir } from './prompt-recall-log.js';
@@ -72,12 +76,10 @@ export function prepareAgyWorkdir(env: NodeJS.ProcessEnv): string {
 
 /** What one call came to. `conversationId` is the conversation it left behind, if any. */
 export type AgyAnswer =
-  | Readonly<{ kind: 'answered'; text: string; conversationId: string | null }>
-  | Readonly<{ kind: 'failed'; error: string; conversationId: string | null }>
+  | Readonly<{ kind: 'answered'; text: string; conversationId: ConversationId | null }>
+  | Readonly<{ kind: 'failed'; error: string; conversationId: ConversationId | null }>
   /** Not the result agy prints: it stopped before it could. */
   | Readonly<{ kind: 'no-result' }>;
-
-const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 
 /** Read the result object `--output-format json` prints. */
 export function parseAgyAnswer(stdout: string): AgyAnswer {
@@ -88,10 +90,10 @@ export function parseAgyAnswer(stdout: string): AgyAnswer {
     // unread-failure: the caller reports the exit code and stderr, which say more than the parse error
     return { kind: 'no-result' };
   }
-  if (typeof raw !== 'object' || raw === null) return { kind: 'no-result' };
-  const { status, response, error, conversation_id: id } = raw as Readonly<Record<string, unknown>>;
+  if (!isObject(raw)) return { kind: 'no-result' };
+  const { status, response, error } = raw;
   if (typeof status !== 'string') return { kind: 'no-result' };
-  const conversationId = typeof id === 'string' && UUID.test(id) ? id : null;
+  const conversationId = parseConversationId(raw.conversation_id);
   return status === 'SUCCESS' && typeof response === 'string'
     ? { kind: 'answered', text: response, conversationId }
     : { kind: 'failed', error: typeof error === 'string' && error !== '' ? error : `status ${status}`, conversationId };
@@ -115,7 +117,7 @@ const FORGET_TIMEOUT_MS = 15_000;
  * history but keeps its logs, prompt included, so those go too. A failure is
  * reported and costs nothing else: the answer is already in hand.
  */
-export async function forgetAgyConversation(conversationId: string, env: NodeJS.ProcessEnv, warn: (message: string) => void): Promise<void> {
+export async function forgetAgyConversation(conversationId: ConversationId, env: NodeJS.ProcessEnv, warn: (message: string) => void): Promise<void> {
   try {
     const clean = Bun.spawn(['agy', 'conversations', 'clean', '--yes', conversationId], {
       stdin: 'ignore', stdout: 'ignore', stderr: 'pipe', env, timeout: FORGET_TIMEOUT_MS,

@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'vitest';
 import * as fc from 'fast-check';
 import { parseAgyLine } from './agy-transcript.js';
+import { SURFACE_START_MARKER } from './injected-blocks.js';
 
 const line = (fields: Readonly<Record<string, unknown>>): string =>
   JSON.stringify({ step_index: 0, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: '2026-12-31T09:00:00Z', ...fields });
@@ -40,6 +41,14 @@ describe('parseAgyLine', () => {
     ['SYSTEM', 'ERROR_MESSAGE', { kind: 'other' }],
   ])('%s/%s', (source, type, expected) => {
     expect(parseAgyLine(line({ source, type, content: 'c' }))).toEqual(expected);
+  });
+
+  test('a memory block is an injection only where a hook put it', () => {
+    const block = `a hook injected:\n${SURFACE_START_MARKER}\n- a memory`;
+    const from = (source: string) => parseAgyLine(line({ source, type: 'SYSTEM_MESSAGE', content: block }));
+    expect(from('SYSTEM_SDK')).toEqual({ kind: 'injected', text: block });
+    // A subagent that quotes what it was given.
+    expect(from('SYSTEM')).toEqual({ kind: 'system', text: block });
   });
 
   test.each([

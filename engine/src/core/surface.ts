@@ -351,9 +351,6 @@ function estimateLines(text: string): number {
   return text.split('\n').length;
 }
 
-/** Surface block delimiters (FR-024). */
-export { SURFACE_START_MARKER, SURFACE_END_MARKER };
-
 /**
  * Wrap content in CORTEX_MEMORY markers (FR-024).
  */
