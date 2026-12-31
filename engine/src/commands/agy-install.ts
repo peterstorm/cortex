@@ -64,7 +64,10 @@ function occupantOf(target: string): Occupant {
   // lstat: a link there is somebody's own arrangement, wherever it leads.
   const found = lstatSync(target, { throwIfNoEntry: false });
   if (found === undefined) return 'nothing';
-  return found.isDirectory() && existsSync(path.join(target, GENERATED_MARKER)) ? 'ours' : 'foreign';
+  if (!found.isDirectory()) return 'foreign';
+  if (existsSync(path.join(target, GENERATED_MARKER))) return 'ours';
+  // No marker in the folder found above, or that folder is gone: another install is replacing it.
+  return lstatSync(target, { throwIfNoEntry: false })?.ino === found.ino ? 'foreign' : occupantOf(target);
 }
 
 const foreign = (target: string): CommandResult => ({

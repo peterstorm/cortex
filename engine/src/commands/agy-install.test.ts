@@ -99,6 +99,29 @@ describe('installing', () => {
     }
   }, 30_000);
 
+  test('a plugin another install is replacing right now is not taken for somebody else\'s', async () => {
+    installAgyPlugin(here());
+    // Another install's two renames, over and over, each time with a new folder.
+    const other = Bun.spawn([process.execPath, '-e', `
+      const { mkdirSync, renameSync, writeFileSync } = require('node:fs');
+      const [target, beside] = process.argv.slice(1);
+      for (let i = 0; ; i++) {
+        mkdirSync(beside + i);
+        writeFileSync(beside + i + '/.cortex-generated', '');
+        try { renameSync(target, beside + i + '.old'); renameSync(beside + i, target); } catch {}
+        if (i === 0) console.log('replacing');
+      }
+    `, target, path.join(ws, 'other-')], { stdout: 'pipe', stderr: 'inherit' });
+    try {
+      await other.stdout.getReader().read();
+      const failures = Array.from({ length: 200 }, () => installAgyPlugin(here())).filter(({ kind }) => kind === 'failed');
+      expect(failures).toEqual([]);
+    } finally {
+      other.kill();
+      await other.exited;
+    }
+  }, 30_000);
+
   test('leaves a repository with nothing to commit: the plugin holds paths of this machine', () => {
     initRepo(ws);
     installAgyPlugin(here());
