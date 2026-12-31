@@ -28,6 +28,7 @@ import {
 import { queuedAt, quietMsFrom } from './core/agy-queue.js';
 import { describeInputError, err } from './core/json-input.js';
 import { agyQueueIn } from './infra/agy-queue-store.js';
+import { errorCode } from './infra/error-code.js';
 import { getCurrentBranch } from './infra/git-context.js';
 import { appendPromptRecallLog, cortexStateDir } from './infra/prompt-recall-log.js';
 
@@ -53,7 +54,7 @@ function readConversation(transcriptPath: string): TranscriptReading {
   try {
     return readTranscript(readFileSync(transcriptPath, 'utf8'));
   } catch (error) {
-    return error instanceof Error && 'code' in error && error.code === 'ENOENT' ? readTranscript('') : err({ kind: 'unreadable', why: messageOf(error) });
+    return errorCode(error) === 'ENOENT' ? readTranscript('') : err({ kind: 'unreadable', why: messageOf(error) });
   }
 }
 

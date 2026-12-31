@@ -66,6 +66,39 @@ describe('installing', () => {
     expect(readdirSync(path.dirname(target))).toEqual(['cortex']);
   });
 
+  test('a plugin that is up to date is not written again: a session may be using it', () => {
+    installAgyPlugin(here());
+    const before = statSync(target).ino;
+    expect(installAgyPlugin(here())).toEqual({ kind: 'succeeded', output: `cortex for agy is up to date: ${target}` });
+    expect(statSync(target).ino).toBe(before);
+  });
+
+  test.each([
+    ['changed', (file: string) => writeFileSync(file, '{}')],
+    ['gone', (file: string) => rmSync(file)],
+  ])('a plugin with a file %s is brought up to date', (_what, damage) => {
+    installAgyPlugin(here());
+    const whole = tree(target);
+    damage(path.join(target, 'hooks.json'));
+    expect(installAgyPlugin(here())).toMatchObject({ kind: 'succeeded', output: expect.stringContaining('Updated') });
+    expect(tree(target)).toEqual(whole);
+  });
+
+  test('installs that meet all succeed, and leave one whole plugin', async () => {
+    installAgyPlugin(here());
+    const whole = tree(target);
+    for (let round = 0; round < 3; round++) {
+      writeFileSync(path.join(target, 'hooks.json'), '{}');
+      const installs = Array.from({ length: 6 }, () =>
+        Bun.spawn([process.execPath, path.join(ROOT, 'engine/src/cli.ts'), 'agy-install', `--workspace=${ws}`], { stdout: 'ignore', stderr: 'pipe' }),
+      );
+      const ended = await Promise.all(installs.map(async (p) => ({ code: await p.exited, stderr: await new Response(p.stderr).text() })));
+      expect(ended).toEqual(installs.map(() => ({ code: 0, stderr: '' })));
+      expect(tree(target)).toEqual(whole);
+      expect(readdirSync(path.dirname(target))).toEqual(['cortex']);
+    }
+  }, 30_000);
+
   test('leaves a repository with nothing to commit: the plugin holds paths of this machine', () => {
     initRepo(ws);
     installAgyPlugin(here());

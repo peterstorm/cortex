@@ -16,6 +16,7 @@ import { linkSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, wri
 import { join } from 'node:path';
 import { parseQueued, type QueuedConversation } from '../core/agy-queue.js';
 import { describeInputError, type InputError, type Result } from '../core/json-input.js';
+import { errorCode } from './error-code.js';
 import { whileHolding } from './process-lock.js';
 
 const QUEUED = '.json';
@@ -43,8 +44,6 @@ export type AgyQueue = Readonly<{
   exclusively: (work: (worker: AgyQueueWorker) => Promise<void>) => Promise<boolean>;
 }>;
 
-const codeOf = (error: unknown): unknown => (error instanceof Error && 'code' in error ? error.code : undefined);
-
 const queuedPath = (dir: string, id: string): string => join(dir, id + QUEUED);
 const claimedPath = (dir: string, id: string): string => join(dir, id + CLAIMED);
 
@@ -58,7 +57,7 @@ function readEntry(dir: string, id: string, warn: (message: string) => void): Re
     return parseQueued(readFileSync(path, 'utf8'));
   } catch (error) {
     // Another worker has just taken an entry that is gone.
-    if (codeOf(error) !== 'ENOENT') warn(`agy queue: could not read ${path}: ${error instanceof Error ? error.message : String(error)}`);
+    if (errorCode(error) !== 'ENOENT') warn(`agy queue: could not read ${path}: ${error instanceof Error ? error.message : String(error)}`);
     return null;
   }
 }
@@ -76,7 +75,7 @@ function queueUnlessQueued(dir: string, file: string, id: string): boolean {
     linkSync(file, queuedPath(dir, id));
     return true;
   } catch (error) {
-    if (codeOf(error) !== 'EEXIST') throw error;
+    if (errorCode(error) !== 'EEXIST') throw error;
     return false;
   } finally {
     rmSync(file, { force: true });

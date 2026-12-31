@@ -108,6 +108,22 @@ bun engine/src/cli.ts agy-uninstall [--workspace=<project> | --global]
 This writes a small plugin to `<project>/.agents/plugins/cortex/` or `~/.gemini/config/plugins/cortex/`: the hooks, and each cortex command as a skill (`/recall`, `/remember`, …), because `agy` loads no plugin commands. Start a new `agy` session to load it.
 
 - **The engine stays where it is.** The plugin holds absolute paths to this checkout, so an engine update takes effect by itself. Run `agy-install` again after the commands or hooks changed or the checkout moved. A Claude Code marketplace update moves it.
+- **It can run at every start.** An install that is up to date changes nothing and takes about 0.1 s, so a shell function can keep every repository you open `agy` in current:
+
+  ```bash
+  # ~/.bashrc or ~/.zshrc; replace <cortex> with this checkout
+  agy() {
+    local root
+    if root=$(git rev-parse --show-toplevel 2>/dev/null); then
+      # From /: bun runs what a bunfig.toml in its directory names, and the repository may be a stranger's.
+      (cd / && bun <cortex>/engine/src/cli.ts agy-install --workspace="$root" </dev/null >/dev/null) ||
+        echo "cortex: agy-install failed; starting agy anyway" >&2
+    fi
+    command agy "$@"
+  }
+  ```
+
+  `agy` started in a subdirectory finds the plugin at the repository's root. `command agy` starts it without the function.
 - **It is not committed.** A `.gitignore` inside the plugin keeps it out of the project's repository, since the paths are this machine's.
 - **Nothing of yours is overwritten.** The commands refuse a `cortex` plugin they did not write.
 - **`--global` and Loom:** Loom refuses `agy` as a subagent backend while `~/.gemini/config/plugins` holds anything. Use `--workspace` if you rely on that.

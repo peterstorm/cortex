@@ -6,6 +6,10 @@
  * (`~/.gemini/config/plugins/cortex/`). Running it again brings the plugin up to
  * date; a folder cortex did not write is never touched.
  *
+ * It may run at every start of `agy`, in several terminals at once: a plugin
+ * that is up to date is left as it is, for a session may be using it, and of
+ * installs that meet each one succeeds.
+ *
  * Imperative shell; parseAgyInstallArgs is pure.
  */
 
@@ -16,6 +20,7 @@ import type { CommandResult } from '../command-result.js';
 import { AGY_PLUGIN_NAME, agyPluginFiles, GENERATED_MARKER, type CommandSource, type PluginFile } from '../core/agy-plugin.js';
 import { err, ok, type Result } from '../core/json-input.js';
 import { agyGlobalPluginsDir } from '../infra/agy-home.js';
+import { errorCode } from '../infra/error-code.js';
 import { splitArgs } from './cli-flags.js';
 
 /** Where the plugin goes: one project, or every session of the user's. */
@@ -70,29 +75,62 @@ const foreign = (target: string): CommandResult => ({
 const GLOBAL_NOTE =
   'Every agy session now has cortex. Loom does not use agy as a backend while ~/.gemini/config/plugins holds a plugin: if you need that, use --workspace instead.';
 
-/** Write the plugin into `scope`, replacing the one cortex wrote before. */
-export function installAgyPlugin(scope: InstallScope): CommandResult {
-  if (scope.kind === 'workspace' && statSync(scope.dir, { throwIfNoEntry: false })?.isDirectory() !== true) {
-    return { kind: 'failed', error: `${scope.dir} is not a directory` };
-  }
-  const plugins = pluginsDirOf(scope);
-  const target = path.join(plugins, AGY_PLUGIN_NAME);
-  const occupant = occupantOf(target);
-  if (occupant === 'foreign') return foreign(target);
-
-  // Written beside its place and moved there whole, so that a session starting now never loads half a plugin.
-  const staged = path.join(plugins, `.${AGY_PLUGIN_NAME}.${process.pid}.partial`);
+/** Whether `target` holds these files and no others. */
+function holdsExactly(target: string, files: readonly PluginFile[]): boolean {
   try {
-    for (const { path: file, content } of pluginFiles()) {
+    const found = readdirSync(target, { recursive: true, withFileTypes: true }).filter((entry) => !entry.isDirectory());
+    return found.length === files.length && files.every(({ path: file, content }) => readFileSync(path.join(target, file), 'utf8') === content);
+  } catch (error) {
+    // A file of the plugin is missing, or another install is replacing it right now.
+    if (errorCode(error) === 'ENOENT') return false;
+    throw error;
+  }
+}
+
+/** Rename, unless one of `expected` stands in the way. */
+function renameUnless(expected: readonly string[], from: string, to: string): void {
+  try {
+    renameSync(from, to);
+  } catch (error) {
+    if (!expected.includes(String(errorCode(error)))) throw error;
+  }
+}
+
+/**
+ * Put `files` at `target`, in place of what is there. They are written beside it
+ * and moved there whole, so that a session starting now never loads half a plugin.
+ */
+function replacePlugin(target: string, files: readonly PluginFile[]): void {
+  const beside = path.join(path.dirname(target), `.${AGY_PLUGIN_NAME}.${process.pid}`);
+  const [staged, retired] = [`${beside}.partial`, `${beside}.old`];
+  try {
+    for (const { path: file, content } of files) {
       const at = path.join(staged, file);
       mkdirSync(path.dirname(at), { recursive: true });
       writeFileSync(at, content);
     }
-    if (occupant === 'ours') rmSync(target, { recursive: true });
-    renameSync(staged, target);
+    // Nothing there: a first install, or another one has just moved the old plugin away.
+    renameUnless(['ENOENT'], target, retired);
+    // Something there again: another install was faster, and wrote the same files.
+    renameUnless(['ENOTEMPTY', 'EEXIST'], staged, target);
   } finally {
     rmSync(staged, { recursive: true, force: true });
+    rmSync(retired, { recursive: true, force: true });
   }
+}
+
+/** Write the plugin into `scope`, replacing the one cortex wrote before unless it is up to date. */
+export function installAgyPlugin(scope: InstallScope): CommandResult {
+  if (scope.kind === 'workspace' && statSync(scope.dir, { throwIfNoEntry: false })?.isDirectory() !== true) {
+    return { kind: 'failed', error: `${scope.dir} is not a directory` };
+  }
+  const target = path.join(pluginsDirOf(scope), AGY_PLUGIN_NAME);
+  const occupant = occupantOf(target);
+  if (occupant === 'foreign') return foreign(target);
+  const files = pluginFiles();
+  if (occupant === 'ours' && holdsExactly(target, files)) return { kind: 'succeeded', output: `cortex for agy is up to date: ${target}` };
+
+  replacePlugin(target, files);
   return {
     kind: 'succeeded',
     output: [
