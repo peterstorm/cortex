@@ -3,7 +3,7 @@ import { spawnSync } from 'node:child_process';
 import { LOAD_SURFACE_TIMEOUT_MS, RECALL_TIMEOUT_MS } from './agy-hook.js';
 import { agyPluginFiles, skillMarkdown } from './agy-plugin.js';
 
-const COMMAND = 'Run:\n```bash\nbun ${CLAUDE_PLUGIN_ROOT}/engine/src/cli.ts recall $PWD "x"\n```\n';
+const COMMAND = 'Run:\n```bash\nbun --cwd=/ ${CLAUDE_PLUGIN_ROOT}/engine/src/cli.ts recall $PWD "x"\n```\n';
 
 /** What a shell makes of `words`. */
 const inShell = (words: string): readonly string[] =>
@@ -24,7 +24,7 @@ describe('agyPluginFiles', () => {
   const files = new Map(agyPluginFiles('/opt/my cortex', '1.2.3', [{ name: 'recall', markdown: COMMAND }]).map((f) => [f.path, f.content]));
 
   test('a command becomes a skill', () => {
-    expect(files.get('skills/recall/SKILL.md')).toContain("bun '/opt/my cortex/engine/src/cli.ts' recall");
+    expect(files.get('skills/recall/SKILL.md')).toContain("bun --cwd=/ '/opt/my cortex/engine/src/cli.ts' recall");
   });
 
   test('the manifest carries the version, and the hooks run this checkout', () => {

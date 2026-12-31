@@ -53,13 +53,13 @@ export type CliRunResult =
 export type CliRunOptions = Readonly<{
   stdin?: string;
   timeout?: number;
-  cwd?: string;
   env?: NodeJS.ProcessEnv;
 }>;
 
 export type CliDetachedOptions = Readonly<{
   stdin?: string;
-  cwd?: string;
+  /** The project whose log (`.memory/logs`) takes the child's output; inherited output without one. */
+  logProject?: string;
   env?: NodeJS.ProcessEnv;
 }>;
 
@@ -68,6 +68,9 @@ export type CliDetachedOptions = Readonly<{
  * throws, because a Pi lifecycle hook must never be blocked by a broken
  * engine, and a failure that cannot be seen is worse than one that is
  * reported.
+ *
+ * A child runs in `/`, never in the project, so there is no option for it: a
+ * command is told its project by its arguments or its stdin.
  */
 export type CliRunner = Readonly<{
   /** Run to completion and retain failure identity. */
@@ -80,6 +83,12 @@ export type CliRunner = Readonly<{
 export function describeError(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
+
+/**
+ * bun runs the preload of a bunfig.toml in its directory and loads the .env
+ * there. The session's directory is a repository that may be a stranger's.
+ */
+const OUTSIDE_ANY_REPOSITORY = "--cwd=/";
 
 /**
  * Build the real adapter for a resolved CLI entrypoint.
@@ -105,10 +114,9 @@ export function nodeCliRunner(
   return {
     run(args, options) {
       try {
-        const output = execFileSync("bun", [cliPath, ...args], {
+        const output = execFileSync("bun", [OUTSIDE_ANY_REPOSITORY, cliPath, ...args], {
           input: options?.stdin ?? "",
           timeout: options?.timeout ?? 30_000,
-          cwd: options?.cwd,
           encoding: "utf-8",
           env: childEnv(options?.env),
           // Piped EXPLICITLY. With no `stdio` option, execFileSync inherits the
@@ -138,9 +146,9 @@ export function nodeCliRunner(
         // "TIMEOUT", so the message test this replaces never once matched and
         // every timeout was reported through the generic branch.
         const diagnostic = failure.code === "ETIMEDOUT"
-          ? `CLI timeout: ${args.join(" ")} (cwd=${options?.cwd ?? process.cwd()})`
+          ? `CLI timeout: ${args.join(" ")}`
           : `CLI failed: bun ${args.join(" ")} ` +
-            `(cwd=${options?.cwd ?? process.cwd()}, status=${failure.status ?? "n/a"}, ` +
+            `(status=${failure.status ?? "n/a"}, ` +
             `signal=${failure.signal ?? "none"}): ${message}` +
             (stderr === "" ? "" : `\n${stderr}`);
         process.stderr.write(`[cortex] ${diagnostic}\n`);
@@ -152,8 +160,8 @@ export function nodeCliRunner(
       let logFd: number | undefined;
       let outputTarget: number | "inherit" = "inherit";
       try {
-        if (options?.cwd) {
-          const logDir = join(options.cwd, ".memory", "logs");
+        if (options?.logProject) {
+          const logDir = join(options.logProject, ".memory", "logs");
           mkdirSync(logDir, { recursive: true });
           logFd = openDetachedLog(logDir);
           writeSync(logFd, detachedRunHeader(args, now()));
@@ -167,12 +175,11 @@ export function nodeCliRunner(
       }
 
       try {
-        const proc = spawn("bun", [cliPath, ...args], {
+        const proc = spawn("bun", [OUTSIDE_ANY_REPOSITORY, cliPath, ...args], {
           stdio: options?.stdin
             ? ["pipe", outputTarget, outputTarget]
             : ["ignore", outputTarget, outputTarget],
           detached: true,
-          cwd: options?.cwd,
           env: childEnv(options?.env),
         });
         proc.once?.("error", (error) => {

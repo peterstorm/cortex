@@ -487,7 +487,8 @@ export function multiply(a: number, b: number): number {
       'session-lookup-failure',
       unavailableDb,
       globalDb,
-      'test-project'
+      'test-project',
+      tempDir
     );
 
     expect(result).toEqual({
@@ -502,7 +503,8 @@ export function multiply(a: number, b: number): number {
       'session-123',
       projectDb,
       globalDb,
-      'test-project'
+      'test-project',
+      tempDir
     );
 
     expect(result.success).toBe(true);
@@ -521,7 +523,8 @@ export function multiply(a: number, b: number): number {
       'session-123',
       projectDb,
       globalDb,
-      'test-project'
+      'test-project',
+      tempDir
     );
 
     expect(result.success).toBe(true);
@@ -551,7 +554,8 @@ export function multiply(a: number, b: number): number {
       'session-123',
       projectDb,
       globalDb,
-      'test-project'
+      'test-project',
+      tempDir
     );
 
     expect(result.success).toBe(true);
@@ -573,7 +577,8 @@ export function multiply(a: number, b: number): number {
       'session-123',
       projectDb,
       globalDb,
-      'test-project'
+      'test-project',
+      tempDir
     );
 
     expect(result.success).toBe(true);
@@ -597,7 +602,8 @@ export function multiply(a: number, b: number): number {
       'session-cli-contract',
       projectDb,
       globalDb,
-      'test-project'
+      'test-project',
+      tempDir
     );
 
     expect(result.success).toBe(true);
@@ -634,7 +640,8 @@ export function multiply(a: number, b: number): number {
       'session-123',
       projectDb,
       globalDb,
-      'test-project'
+      'test-project',
+      tempDir
     );
 
     expect(result.success).toBe(true);
@@ -657,7 +664,8 @@ export function multiply(a: number, b: number): number {
       'session-1',
       projectDb,
       globalDb,
-      'test-project'
+      'test-project',
+      tempDir
     );
 
     expect(result1.success).toBe(true);
@@ -669,7 +677,8 @@ export function multiply(a: number, b: number): number {
       'session-2',
       projectDb,
       globalDb,
-      'test-project'
+      'test-project',
+      tempDir
     );
 
     expect(result2.success).toBe(true);
@@ -693,7 +702,8 @@ export function multiply(a: number, b: number): number {
       'session-1',
       projectDb,
       globalDb,
-      'test-project'
+      'test-project',
+      tempDir
     );
 
     expect(result1.success).toBe(true);
@@ -705,7 +715,8 @@ export function multiply(a: number, b: number): number {
       'session-2',
       projectDb,
       globalDb,
-      'test-project'
+      'test-project',
+      tempDir
     );
 
     expect(result2.success).toBe(true);
@@ -720,13 +731,27 @@ export function multiply(a: number, b: number): number {
     expect(supersedesEdge!.target_id).toBe(result1.code_memory_id);
   });
 
+  test('a relative path is relative to the session directory, and is stored as it was given', async () => {
+    const result = await executeIndexCode(
+      ['./test-file.ts', 'Math utility functions'],
+      'session-123',
+      projectDb,
+      globalDb,
+      'test-project',
+      tempDir
+    );
+
+    expect(result).toMatchObject({ success: true, file_path: './test-file.ts' });
+  });
+
   test('returns error for non-existent file', async () => {
     const result = await executeIndexCode(
       ['/non/existent/file.ts', 'Summary'],
       'session-123',
       projectDb,
       globalDb,
-      'test-project'
+      'test-project',
+      tempDir
     );
 
     expect(result.success).toBe(false);
@@ -745,7 +770,8 @@ export function multiply(a: number, b: number): number {
       'session-123',
       projectDb,
       globalDb,
-      'test-project'
+      'test-project',
+      tempDir
     );
 
     expect(result.success).toBe(false);
@@ -760,7 +786,8 @@ export function multiply(a: number, b: number): number {
       'session-123',
       projectDb,
       globalDb,
-      'test-project'
+      'test-project',
+      tempDir
     );
 
     expect(result.success).toBe(false);

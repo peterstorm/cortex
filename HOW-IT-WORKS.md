@@ -62,6 +62,8 @@ You can also interact with cortex manually:
 
 There's also an `entity-query` CLI command for entity-first temporal retrieval (`entity-query <cwd> <query> [--history] [--limit=N]`).
 
+**No hook runs the repository's code.** A hook's directory is the repository the session is in, and `bun` runs what a `bunfig.toml` there preloads and loads the `.env` there. So every hook, every command and the Pi extension start it as `bun --cwd=/` and name the project in the arguments or on stdin. The LLM calls cortex makes inherit that directory: a headless `claude -p` keeps its transcript under `~/.claude/projects/-`, not under the project. `hostile-repository.e2e.test.ts` runs every hook in a repository that tries.
+
 ### 3. Session End (`SessionEnd` hook → `extract-and-generate.sh`)
 
 When your session ends, the hook detaches a background worker (so nothing blocks the session) that runs the pipeline sequentially:

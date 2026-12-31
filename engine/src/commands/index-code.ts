@@ -24,6 +24,7 @@ import { buildEmbeddingText } from '../core/extraction.js';
 import { insertMemory, insertEdge, updateMemory, deleteEdgesForMemory, routeToDatabase, getActiveCodeMemoriesByFilePath, getActiveProseMemoriesByFilePath } from '../infra/db.js';
 import { embedLocal } from '../infra/local-embed.js';
 import { readFileSync } from 'fs';
+import path from 'node:path';
 
 // ============================================================================
 // FUNCTIONAL CORE - PURE FUNCTIONS
@@ -346,6 +347,7 @@ export function formatErrorResult(error: string): IndexCodeError {
  * @param projectDb - Project database instance
  * @param globalDb - Global database instance
  * @param projectName - Project name for embedding metadata
+ * @param cwd - The session's directory, which a relative file path is relative to; not this process's
  * @returns JSON result object
  */
 export async function executeIndexCode(
@@ -353,7 +355,8 @@ export async function executeIndexCode(
   sessionId: string,
   projectDb: Database,
   globalDb: Database,
-  projectName: string
+  projectName: string,
+  cwd: string
 ): Promise<IndexCodeResult | IndexCodeError> {
   // Parse args (pure)
   const parseResult = parseIndexCodeArgs(argv, sessionId);
@@ -367,7 +370,7 @@ export async function executeIndexCode(
   // Read file content (I/O)
   let fileContent: string;
   try {
-    fileContent = readFileSync(args.filePath, 'utf-8');
+    fileContent = readFileSync(path.resolve(cwd, args.filePath), 'utf-8');
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     return formatErrorResult(`failed to read file: ${message}`);

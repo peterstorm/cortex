@@ -20,13 +20,13 @@ Searches both project and global memory stores using semantic similarity or keyw
 ## CLI Command
 
 ```bash
-bun ${CLAUDE_PLUGIN_ROOT}/engine/src/cli.ts recall <cwd> <query> [options]
+bun --cwd=/ ${CLAUDE_PLUGIN_ROOT}/engine/src/cli.ts recall <cwd> <query> [options]
 ```
 
 ## Arguments
 
 **Required:**
-- `<cwd>` - Project working directory (usually `$PWD`)
+- `<cwd>` - Project working directory (absolute path, usually `$PWD`)
 - `<query>` - Search query text
 
 **Optional:**

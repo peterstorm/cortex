@@ -23,8 +23,8 @@ The metrics and the method are in the README's "Turn eval" section.
 ## CLI Command
 
 ```bash
-bun ${CLAUDE_PLUGIN_ROOT}/engine/src/cli.ts eval-turns bench [--write-baseline]
-bun ${CLAUDE_PLUGIN_ROOT}/engine/src/cli.ts eval-turns observe [--cwd=<cwd> | --all] [--since=YYYY-MM-DD] [--last=N] [--replay]
+bun --cwd=/ ${CLAUDE_PLUGIN_ROOT}/engine/src/cli.ts eval-turns bench [--write-baseline]
+bun --cwd=/ ${CLAUDE_PLUGIN_ROOT}/engine/src/cli.ts eval-turns observe [--cwd=<cwd> | --all] [--since=YYYY-MM-DD] [--last=N] [--replay]
 ```
 
 ## Arguments
@@ -32,7 +32,7 @@ bun ${CLAUDE_PLUGIN_ROOT}/engine/src/cli.ts eval-turns observe [--cwd=<cwd> | --
 - `bench`: run the turn benchmark against its baseline.
   - `--write-baseline`: accept today's numbers as the new baseline.
 - `observe`: report what real sessions were given.
-  - `--cwd=<dir>`: the project whose transcripts to read. Defaults to the working directory.
+  - `--cwd=<dir>`: the project whose transcripts to read (absolute path, usually `$PWD`). Give it or `--all`: the command runs in `/`.
   - `--all`: every project's transcripts, in every harness. Cannot be combined with `--cwd` or `--replay`.
   - `--since=YYYY-MM-DD`: only sessions started on or after this date.
   - `--last=N`: only the latest N sessions.

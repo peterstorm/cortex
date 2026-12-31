@@ -23,13 +23,13 @@ Each is scored against relevance labels (`answers`, `related`, `stale`, `irrelev
 ## CLI Command
 
 ```bash
-bun ${CLAUDE_PLUGIN_ROOT}/engine/src/cli.ts eval-recall validate --cwd=<cwd>
-bun ${CLAUDE_PLUGIN_ROOT}/engine/src/cli.ts eval-recall run <run> [--memory-from=<run>] --cwd=<cwd>
-bun ${CLAUDE_PLUGIN_ROOT}/engine/src/cli.ts eval-recall pool <run> [--depth=10] --cwd=<cwd>
-bun ${CLAUDE_PLUGIN_ROOT}/engine/src/cli.ts eval-recall judge <run> [--depth=10] [--fresh] [--dry-run] --cwd=<cwd>
-bun ${CLAUDE_PLUGIN_ROOT}/engine/src/cli.ts eval-recall report <run> [<run>] --cwd=<cwd>
-bun ${CLAUDE_PLUGIN_ROOT}/engine/src/cli.ts eval-recall sweep <run> [--split=practice|held_out|all] --cwd=<cwd>
-bun ${CLAUDE_PLUGIN_ROOT}/engine/src/cli.ts eval-recall bench [--write-baseline]
+bun --cwd=/ ${CLAUDE_PLUGIN_ROOT}/engine/src/cli.ts eval-recall validate --cwd=<cwd>
+bun --cwd=/ ${CLAUDE_PLUGIN_ROOT}/engine/src/cli.ts eval-recall run <run> [--memory-from=<run>] --cwd=<cwd>
+bun --cwd=/ ${CLAUDE_PLUGIN_ROOT}/engine/src/cli.ts eval-recall pool <run> [--depth=10] --cwd=<cwd>
+bun --cwd=/ ${CLAUDE_PLUGIN_ROOT}/engine/src/cli.ts eval-recall judge <run> [--depth=10] [--fresh] [--dry-run] --cwd=<cwd>
+bun --cwd=/ ${CLAUDE_PLUGIN_ROOT}/engine/src/cli.ts eval-recall report <run> [<run>] --cwd=<cwd>
+bun --cwd=/ ${CLAUDE_PLUGIN_ROOT}/engine/src/cli.ts eval-recall sweep <run> [--split=practice|held_out|all] --cwd=<cwd>
+bun --cwd=/ ${CLAUDE_PLUGIN_ROOT}/engine/src/cli.ts eval-recall bench [--write-baseline]
 ```
 
 ## Arguments
@@ -45,7 +45,7 @@ bun ${CLAUDE_PLUGIN_ROOT}/engine/src/cli.ts eval-recall bench [--write-baseline]
 - `--dry-run`: for `judge`, show the pools without calling a model.
 - `--split=`: for `sweep`, which cases to sweep (default `practice`).
 - `--write-baseline`: for `bench`, accept today's numbers as the new baseline.
-- `--dir=<path>`: the eval directory, as for `/eval`.
+- `--dir=<path>`: the eval directory, an absolute path, as for `/eval`.
 
 ## Usage Example
 

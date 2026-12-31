@@ -44,7 +44,7 @@ export_native_library_path
 # stdout is the hook's answer and goes to agy untouched (fd 3).
 exec 3>&1
 hook_status=0
-hook_stderr="$(printf '%s' "$input" | bun "${SCRIPT_DIR}/../../engine/src/agy-hook.ts" "$event" 2>&1 1>&3)" || hook_status=$?
+hook_stderr="$(printf '%s' "$input" | bun --cwd=/ "${SCRIPT_DIR}/../../engine/src/agy-hook.ts" "$event" 2>&1 1>&3)" || hook_status=$?
 exec 3>&-
 
 if (( hook_status != 0 )); then

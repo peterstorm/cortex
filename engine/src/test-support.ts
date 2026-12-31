@@ -12,8 +12,8 @@
  * show-surface.e2e.test, commands/eval.e2e.test (CLI_PATH only: it must spawn
  * asynchronously while its stub server answers), commands/show-surface.test,
  * infra/project-db.test, infra/project-locator.test; installHook:
- * extraction-child-hooks.e2e.test, prompt-recall-shim.e2e.test,
- * show-surface.e2e.test.
+ * extraction-child-hooks.e2e.test, hostile-repository.e2e.test,
+ * prompt-recall-shim.e2e.test, show-surface.e2e.test.
  */
 
 import { execFileSync, spawnSync, type SpawnSyncReturns } from 'node:child_process';

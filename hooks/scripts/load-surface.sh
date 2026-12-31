@@ -23,7 +23,7 @@
 #
 # Usage (invoked by SessionStart hook):
 # echo '{"session_id":"...","cwd":"..."}' | ./load-surface.sh
-# Falls back to ./load-surface.sh <cwd> when invoked manually without stdin.
+# Falls back to ./load-surface.sh <absolute cwd> when invoked manually without stdin.
 
 set -euo pipefail
 
@@ -59,7 +59,7 @@ main() {
     local stdin_json
     stdin_json=$(cat)
     if [[ -n "$stdin_json" ]]; then
-      cwd=$(echo "$stdin_json" | bun -e "console.log(JSON.parse(require('fs').readFileSync(0, 'utf8')).cwd ?? '')" 2>/dev/null || echo "")
+      cwd=$(echo "$stdin_json" | bun --cwd=/ -e "console.log(JSON.parse(require('fs').readFileSync(0, 'utf8')).cwd ?? '')" 2>/dev/null || echo "")
     fi
   fi
 
@@ -74,7 +74,7 @@ main() {
   # All of its output goes to the log, never to stdout, which Claude Code
   # injects. The log is evidence for a failure; a success has nothing to keep,
   # and one file per session start otherwise piles up in /tmp by the thousand.
-  if bun "$CLI_PATH" load-surface "$cwd" >"$LOAD_SURFACE_LOG" 2>&1; then
+  if bun --cwd=/ "$CLI_PATH" load-surface "$cwd" >"$LOAD_SURFACE_LOG" 2>&1; then
     rm -f "$LOAD_SURFACE_LOG"
   else
     log_error "Load-surface failed (see $LOAD_SURFACE_LOG)"
@@ -82,7 +82,7 @@ main() {
 
   # Print the surface, whatever load-surface managed: an older surface beats
   # none. The cwd is passed as an argument; there is no stdin left to read.
-  if ! bun "$HOOK_ENTRY" start "$cwd" </dev/null; then
+  if ! bun --cwd=/ "$HOOK_ENTRY" start "$cwd" </dev/null; then
     log_error "Showing the surface failed"
   fi
 
