@@ -37,7 +37,21 @@
  * one model and would have thrown on every call after a swap.
  */
 
+import { closeSync, existsSync, openSync, readFileSync, readSync, statSync } from 'node:fs';
+import { endianness } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { match } from 'ts-pattern';
 import { LOCAL_EMBED_MODEL, LOCAL_EMBEDDING_DIMENSIONS } from '../config.js';
+import {
+  encodeWordPiece,
+  locateOnnxEmbeddingMatrix,
+  normalizeL2,
+  parseStaticModelConfig,
+  parseWordPieceTokenizer,
+  type OnnxEmbeddingMatrix,
+  type WordPieceTokenizer,
+} from '../core/static-embed.js';
 
 // Functional Core: Pure types
 type ModelAvailabilityResult =
@@ -75,6 +89,28 @@ type StaticTokenizer = (
   options: { add_special_tokens: boolean; return_tensor: boolean }
 ) => Promise<TokenizerOutput>;
 
+/**
+ * Loaded embedding backend. Illegal half-loaded states are unrepresentable:
+ * - `static`: pure-TS WordPiece + positional `pread` directly from the cached
+ *   ONNX raw float32 embedding table (~15 ms cold, 0.4 ms warm, zero ONNX/libstdc++).
+ * - `onnx`: fallback via `@huggingface/transformers` (used on first-ever download
+ *   when the cache is absent, or for a future non-static model).
+ */
+type LoadedEmbedder =
+  | Readonly<{
+      readonly kind: 'static';
+      readonly tokenizer: WordPieceTokenizer;
+      readonly matrix: OnnxEmbeddingMatrix;
+      readonly fd: number;
+      readonly rowBytes: Uint8Array;
+      readonly rowFloats: Float32Array;
+    }>
+  | Readonly<{
+      readonly kind: 'onnx';
+      readonly model: EmbeddingBagModel;
+      readonly tokenizer: StaticTokenizer;
+    }>;
+
 // Dynamic import with error handling
 let transformersModule: typeof import('@huggingface/transformers') | null = null;
 let importError: Error | null = null;
@@ -93,16 +129,124 @@ async function getTransformers() {
 }
 
 // Imperative Shell: Cached state
-let cachedModel: EmbeddingBagModel | null = null;
-let cachedTokenizer: StaticTokenizer | null = null;
+let activeEmbedder: LoadedEmbedder | null = null;
 let modelAvailabilityCache: ModelAvailabilityResult | null = null;
+let modelLoadCount = 0;
+
+/** Size of ONNX header read to locate the weight tensor without loading 129 MB. */
+const ONNX_HEADER_PROBE_BYTES = 16_384;
+
+function candidateCacheRoots(): readonly string[] {
+  const env = typeof Bun !== 'undefined' ? Bun.env : process.env;
+  const engineCache = fileURLToPath(new URL('../../node_modules/@huggingface/transformers/.cache', import.meta.url));
+  const pluginCache = fileURLToPath(new URL('../../../node_modules/@huggingface/transformers/.cache', import.meta.url));
+  const roots = [env.TRANSFORMERS_CACHE, engineCache, pluginCache].filter(
+    (dir): dir is string => typeof dir === 'string' && dir.length > 0,
+  );
+  return [...new Set(roots)];
+}
+
+/** Resolve the cached model directory if `config.json`, `tokenizer.json`, and `onnx/model.onnx` exist. */
+function findCachedStaticModelDir(modelId: string): string | null {
+  for (const root of candidateCacheRoots()) {
+    const dir = join(root, modelId);
+    if (
+      existsSync(join(dir, 'config.json')) &&
+      existsSync(join(dir, 'tokenizer.json')) &&
+      existsSync(join(dir, 'onnx', 'model.onnx'))
+    ) {
+      return dir;
+    }
+  }
+  return null;
+}
+
+/**
+ * Cheap check (~0.05 ms) whether the configured model can load via the pure-TS
+ * static backend without `onnxruntime-node` or `libstdc++`.
+ *
+ * Reads only the ~200-byte `config.json` (not the 1.5 MB tokenizer) so the CLI
+ * can skip NixOS `LD_LIBRARY_PATH` re-exec on every cached invocation while
+ * still preserving the re-exec if a future non-static model is configured.
+ */
+export function hasCachedStaticModel(): boolean {
+  if (endianness() !== 'LE') return false;
+  const dir = findCachedStaticModelDir(LOCAL_EMBED_MODEL);
+  if (dir === null) return false;
+  try {
+    const configRaw: unknown = JSON.parse(readFileSync(join(dir, 'config.json'), 'utf8'));
+    const config = parseStaticModelConfig(configRaw);
+    return config !== null && config.hiddenDim === LOCAL_EMBEDDING_DIMENSIONS;
+  } catch {
+    // unread-failure: an unreadable config means the static path will decline and ONNX will run
+    return false;
+  }
+}
+
+/**
+ * Try to load the cached static model2vec weights directly without importing
+ * `@huggingface/transformers` or `onnxruntime-node`. Returns null on any
+ * mismatch so `loadModel()` falls back cleanly to transformers.js.
+ */
+function tryLoadStaticEmbedder(): Extract<LoadedEmbedder, { kind: 'static' }> | null {
+  if (endianness() !== 'LE') return null;
+  const dir = findCachedStaticModelDir(LOCAL_EMBED_MODEL);
+  if (dir === null) return null;
+
+  let fd: number | null = null;
+  try {
+    const configRaw: unknown = JSON.parse(readFileSync(join(dir, 'config.json'), 'utf8'));
+    const config = parseStaticModelConfig(configRaw);
+    if (config === null || config.hiddenDim !== LOCAL_EMBEDDING_DIMENSIONS) return null;
+
+    const tokenizerRaw: unknown = JSON.parse(readFileSync(join(dir, 'tokenizer.json'), 'utf8'));
+    const tokenizer = parseWordPieceTokenizer(tokenizerRaw);
+    if (tokenizer === null) return null;
+
+    const onnxPath = join(dir, 'onnx', 'model.onnx');
+    const fileSize = statSync(onnxPath).size;
+    fd = openSync(onnxPath, 'r');
+    const header = new Uint8Array(ONNX_HEADER_PROBE_BYTES);
+    const bytesRead = readSync(fd, header, 0, header.length, 0);
+    const matrix = locateOnnxEmbeddingMatrix(header.subarray(0, bytesRead), fileSize, tokenizer.vocabSize, config.hiddenDim);
+    if (matrix === null) {
+      closeSync(fd);
+      return null;
+    }
+
+    // Aligned ArrayBuffer guarantees byteOffset === 0 for Float32Array view.
+    const rowBuffer = new ArrayBuffer(matrix.cols * Float32Array.BYTES_PER_ELEMENT);
+    return {
+      kind: 'static',
+      tokenizer,
+      matrix,
+      fd,
+      rowBytes: new Uint8Array(rowBuffer),
+      rowFloats: new Float32Array(rowBuffer),
+    };
+  } catch {
+    // unread-failure: any unreadable or non-matching cache falls back to transformers.js
+    if (fd !== null) {
+      try { closeSync(fd); } catch { /* unread-failure: best-effort fd cleanup */ }
+    }
+    return null;
+  }
+}
 
 /**
  * Load the local embedding model (lazy initialization).
- * Caches model and tokenizer for reuse.
+ * Prefers the pure-TS static fast path when the model is already cached;
+ * falls back to `@huggingface/transformers` otherwise.
  */
 async function loadModel(): Promise<ModelAvailabilityResult> {
-  if (cachedModel && cachedTokenizer) {
+  if (activeEmbedder !== null) {
+    return { ok: true };
+  }
+
+  const staticEmbedder = tryLoadStaticEmbedder();
+  if (staticEmbedder !== null) {
+    activeEmbedder = staticEmbedder;
+    modelLoadCount++;
     return { ok: true };
   }
 
@@ -112,7 +256,7 @@ async function loadModel(): Promise<ModelAvailabilityResult> {
     // union types large enough that TypeScript gives up (TS2590) before they
     // can be narrowed. Cast once, here, to the contract this module actually
     // uses — every call site downstream stays fully checked.
-    cachedTokenizer = (await AutoTokenizer.from_pretrained(
+    const tokenizer = (await AutoTokenizer.from_pretrained(
       LOCAL_EMBED_MODEL
     )) as unknown as StaticTokenizer;
     // `dtype` and `logSeverityLevel` are set explicitly, not left to the
@@ -121,10 +265,12 @@ async function loadModel(): Promise<ModelAvailabilityResult> {
     //   - unset `dtype` warns `dtype not specified for "model" ...`
     //   - unset severity lets onnxruntime log graph-rewrite warnings
     // Neither is actionable, and both read as errors to anyone watching.
-    cachedModel = (await PreTrainedModel.from_pretrained(LOCAL_EMBED_MODEL, {
+    const model = (await PreTrainedModel.from_pretrained(LOCAL_EMBED_MODEL, {
       dtype: 'fp32',
       session_options: { logSeverityLevel: 3 },
     })) as unknown as EmbeddingBagModel;
+    activeEmbedder = { kind: 'onnx', model, tokenizer };
+    modelLoadCount++;
     return { ok: true };
   } catch (err) {
     const errorMsg = err instanceof Error ? err.message : String(err);
@@ -200,6 +346,84 @@ export async function ensureModelLoaded(): Promise<boolean> {
   return result.ok;
 }
 
+function embedWithStatic(
+  backend: Extract<LoadedEmbedder, { kind: 'static' }>,
+  trimmed: string,
+): Float32Array {
+  const tokenIds = encodeWordPiece(trimmed, backend.tokenizer);
+  if (tokenIds.length === 0) {
+    throw new Error(`text produced no tokens: ${JSON.stringify(trimmed.slice(0, 40))}`);
+  }
+  const { cols, rows, dataOffset } = backend.matrix;
+  const rowByteLength = cols * Float32Array.BYTES_PER_ELEMENT;
+  const sum = new Float32Array(cols);
+  for (const id of tokenIds) {
+    if (id < 0 || id >= rows) {
+      throw new Error(`token id ${id} out of range [0, ${rows})`);
+    }
+    const read = readSync(backend.fd, backend.rowBytes, 0, rowByteLength, dataOffset + id * rowByteLength);
+    if (read !== rowByteLength) {
+      throw new Error(`short read on static weight matrix: expected ${rowByteLength} bytes, got ${read}`);
+    }
+    for (let j = 0; j < cols; j++) sum[j] += backend.rowFloats[j];
+  }
+  // Mean vs sum differ only by a positive scalar, which L2 normalization cancels.
+  const normalized = normalizeL2(sum);
+  if (normalized === null) {
+    throw new Error('Model returned a zero or non-finite vector');
+  }
+  return normalized;
+}
+
+async function embedWithOnnx(
+  backend: Extract<LoadedEmbedder, { kind: 'onnx' }>,
+  trimmed: string,
+): Promise<Float32Array> {
+  const { Tensor } = await getTransformers();
+
+  // No special tokens: they carry no meaning in a static average and would
+  // pull every embedding toward a common point.
+  const encoded = await backend.tokenizer(trimmed, {
+    add_special_tokens: false,
+    return_tensor: false,
+  });
+  const raw = encoded.input_ids;
+  const flat: number[] = Array.isArray(raw[0]) ? (raw[0] as number[]) : (raw as number[]);
+
+  // A string that tokenizes to nothing (punctuation, an unknown script) would
+  // otherwise hand EmbeddingBag an empty bag and produce NaNs downstream.
+  if (flat.length === 0) {
+    throw new Error(`text produced no tokens: ${JSON.stringify(trimmed.slice(0, 40))}`);
+  }
+
+  // EmbeddingBag contract: all token ids concatenated, plus the start offset
+  // of each sequence. One sequence here, so a single offset of 0.
+  const output = await backend.model({
+    input_ids: new Tensor('int64', BigInt64Array.from(flat.map((id) => BigInt(id))), [flat.length]),
+    offsets: new Tensor('int64', BigInt64Array.from([0n]), [1]),
+  });
+
+  const tensor = Object.values(output)[0];
+  if (!tensor?.data) {
+    throw new Error('Model returned no output tensor');
+  }
+  const embedding = Float32Array.from(tensor.data);
+
+  // Validate against the configured dimensionality, never a literal: a
+  // hardcoded number silently pins this module to one model.
+  if (embedding.length !== LOCAL_EMBEDDING_DIMENSIONS) {
+    throw new Error(
+      `Expected ${LOCAL_EMBEDDING_DIMENSIONS} dimensions from ${LOCAL_EMBED_MODEL}, got ${embedding.length}`
+    );
+  }
+
+  const normalized = normalizeL2(embedding);
+  if (normalized === null) {
+    throw new Error('Model returned a zero or non-finite vector');
+  }
+  return normalized;
+}
+
 /**
  * Embed text with the local static model, L2-normalized so cosine similarity is
  * a plain dot product.
@@ -224,88 +448,62 @@ export async function embedLocal(text: string): Promise<Float32Array> {
     throw new Error(loadResult.error);
   }
 
-  if (!cachedModel || !cachedTokenizer) {
-    throw new Error('Model loaded but model/tokenizer is null (unexpected state)');
+  const backend = activeEmbedder;
+  if (backend === null) {
+    throw new Error('Model loaded but backend is null (unexpected state)');
   }
 
   try {
-    const { Tensor } = await getTransformers();
-
-    // No special tokens: they carry no meaning in a static average and would
-    // pull every embedding toward a common point.
-    const encoded = await cachedTokenizer(trimmed, {
-      add_special_tokens: false,
-      return_tensor: false,
-    });
-    const raw = encoded.input_ids;
-    const flat: number[] = Array.isArray(raw[0]) ? (raw[0] as number[]) : (raw as number[]);
-
-    // A string that tokenizes to nothing (punctuation, an unknown script) would
-    // otherwise hand EmbeddingBag an empty bag and produce NaNs downstream.
-    if (flat.length === 0) {
-      throw new Error(`text produced no tokens: ${JSON.stringify(trimmed.slice(0, 40))}`);
-    }
-
-    // EmbeddingBag contract: all token ids concatenated, plus the start offset
-    // of each sequence. One sequence here, so a single offset of 0.
-    const output = await cachedModel({
-      input_ids: new Tensor('int64', BigInt64Array.from(flat.map((id) => BigInt(id))), [flat.length]),
-      offsets: new Tensor('int64', BigInt64Array.from([0n]), [1]),
-    });
-
-    const tensor = Object.values(output)[0];
-    if (!tensor?.data) {
-      throw new Error('Model returned no output tensor');
-    }
-    const embedding = Float32Array.from(tensor.data);
-
-    // Validate against the configured dimensionality, never a literal: a
-    // hardcoded number silently pins this module to one model.
-    if (embedding.length !== LOCAL_EMBEDDING_DIMENSIONS) {
-      throw new Error(
-        `Expected ${LOCAL_EMBEDDING_DIMENSIONS} dimensions from ${LOCAL_EMBED_MODEL}, got ${embedding.length}`
-      );
-    }
-
-    // The graph pools but does not normalize; every consumer treats cosine as a
-    // dot product, so normalize here rather than at each call site.
-    let norm = 0;
-    for (const value of embedding) norm += value * value;
-    norm = Math.sqrt(norm);
-    if (norm === 0 || !Number.isFinite(norm)) {
-      throw new Error('Model returned a zero or non-finite vector');
-    }
-    for (let i = 0; i < embedding.length; i++) embedding[i] /= norm;
-
-    return embedding;
+    return await match(backend)
+      .with({ kind: 'static' }, (staticBackend) => embedWithStatic(staticBackend, trimmed))
+      .with({ kind: 'onnx' }, (onnxBackend) => embedWithOnnx(onnxBackend, trimmed))
+      .exhaustive();
   } catch (err) {
     const errorMsg = err instanceof Error ? err.message : String(err);
     throw new Error(`Failed to generate local embedding: ${errorMsg}`);
   }
 }
 
+/** Number of backend loads since the last cache reset (for tests). */
+export function getLocalModelLoadCount(): number {
+  return modelLoadCount;
+}
+
+/** Which backend is currently loaded, or null if none (for tests/diagnostics). */
+export function getLocalEmbedBackendKind(): 'static' | 'onnx' | null {
+  return activeEmbedder?.kind ?? null;
+}
+
 /**
- * Dispose the cached pipeline to release ONNX native resources.
+ * Dispose the cached pipeline to release native handles (fd or ONNX session).
  * Must be called before process exit to avoid Bun C++ teardown crashes.
  * Safe to call even if no model is loaded.
  */
 export async function disposeLocalModel(): Promise<void> {
-  if (cachedModel) {
-    try {
-      await cachedModel.dispose();
-    } catch {
-      // Best-effort — ignore errors during disposal
-    }
-    cachedModel = null;
-  }
-  // The tokenizer holds no native handles, but clearing it keeps the "both set
-  // or both null" invariant loadModel() checks.
-  cachedTokenizer = null;
+  const backend = activeEmbedder;
+  activeEmbedder = null;
+  if (backend === null) return;
+  await match(backend)
+    .with({ kind: 'static' }, ({ fd }) => {
+      try {
+        closeSync(fd);
+      } catch {
+        // unread-failure: best-effort fd cleanup on disposal
+      }
+    })
+    .with({ kind: 'onnx' }, async ({ model }) => {
+      try {
+        await model.dispose();
+      } catch {
+        // unread-failure: best-effort ONNX session cleanup on disposal
+      }
+    })
+    .exhaustive();
 }
 
 /**
  * Reset cached state (for testing).
- * Disposes the ONNX pipeline (if loaded) to prevent native resource leaks,
+ * Disposes any loaded backend to prevent resource leaks,
  * then clears all module-level state including import errors.
  */
 export async function resetLocalEmbedCache(): Promise<void> {
@@ -314,4 +512,5 @@ export async function resetLocalEmbedCache(): Promise<void> {
   failureCachedAt = null;
   transformersModule = null;
   importError = null;
+  modelLoadCount = 0;
 }

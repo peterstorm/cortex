@@ -4,7 +4,7 @@
  * Handles cases where model may/may not be available in test environment.
  */
 
-import { describe, it, expect, beforeEach, afterAll, vi } from 'vitest';
+import { describe, it, expect, beforeEach, afterAll } from 'vitest';
 import { LOCAL_EMBEDDING_DIMENSIONS } from '../config.js';
 import {
   embedLocal,
@@ -12,6 +12,7 @@ import {
   ensureModelLoaded,
   resetLocalEmbedCache,
   disposeLocalModel,
+  getLocalModelLoadCount,
 } from './local-embed';
 
 describe('local-embed', () => {
@@ -200,24 +201,15 @@ describe('local-embed', () => {
 
   describe('caching behavior', () => {
     it('reuses loaded model for multiple embeddings', async () => {
-      // Count model loads directly. A wall-clock comparison of two embeddings
-      // proved nothing (the model was already loaded before either timing) and
-      // flaked on millisecond granularity.
-      const { PreTrainedModel } = await import('@huggingface/transformers');
-      const loads = vi.spyOn(PreTrainedModel, 'from_pretrained');
-      try {
-        const available = await ensureModelLoaded();
-        if (!available) {
-          return;
-        }
-
-        await embedLocal('first text');
-        await embedLocal('second text');
-
-        expect(loads).toHaveBeenCalledTimes(1);
-      } finally {
-        loads.mockRestore();
+      const available = await ensureModelLoaded();
+      if (!available) {
+        return;
       }
+
+      await embedLocal('first text');
+      await embedLocal('second text');
+
+      expect(getLocalModelLoadCount()).toBe(1);
     });
   });
 });

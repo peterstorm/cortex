@@ -23,6 +23,34 @@
 import { match } from 'ts-pattern';
 
 /**
+ * An HTTP error returned by the direct OpenAI-compatible endpoint, carrying its
+ * status code so callers can tell a client/schema rejection (4xx other than
+ * 408/429) apart from server overload (5xx, 429, 408, timeouts).
+ */
+export class LlmHttpError extends Error {
+  override readonly name = 'LlmHttpError';
+
+  constructor(readonly status: number, readonly detail: string) {
+    super(`LLM API ${status}: ${detail.slice(0, 300)}`);
+  }
+}
+
+/**
+ * Pure: whether a direct-endpoint failure indicates server saturation (timeout,
+ * 5xx, 429 rate limit, 408 timeout, empty/reasoning-only response, network error)
+ * rather than a client-side 4xx rejection of the request shape or credentials.
+ *
+ * Treating a 400 invalid_request_error as saturation suppressed subprocess
+ * fallback to an unrelated provider (`claude -p`, `agy`) after 3 calls.
+ */
+export function countsTowardEndpointSaturation(err: unknown): boolean {
+  if (err instanceof LlmHttpError) {
+    return err.status >= 500 || err.status === 408 || err.status === 429;
+  }
+  return true;
+}
+
+/**
  * The direct endpoint has failed so many times in a row that the subprocess
  * fallback is suppressed (see getDirectFailureFallbackThreshold in claude-llm.ts).
  */

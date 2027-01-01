@@ -326,7 +326,12 @@ export function createMemory(input: {
 
 
 
-  const now = new Date().toISOString();
+  const now =
+    input.last_accessed_at === undefined ||
+    input.created_at === undefined ||
+    input.updated_at === undefined
+      ? new Date().toISOString()
+      : '';
 
   return {
     id: trimmedId,
@@ -485,8 +490,6 @@ export function createEdge(input: {
     throw new Error(`invalid edge status: ${status}`);
   }
 
-  const now = new Date().toISOString();
-
   return {
     id: trimmedId,
     source_id: trimmedSourceId,
@@ -495,7 +498,7 @@ export function createEdge(input: {
     strength: input.strength,
     bidirectional: input.bidirectional ?? false,
     status,
-    created_at: input.created_at ?? now,
+    created_at: input.created_at ?? new Date().toISOString(),
     classified_at: input.classified_at ?? null,
     classify_hash: input.classify_hash ?? null,
     last_failed_at: input.last_failed_at ?? null,

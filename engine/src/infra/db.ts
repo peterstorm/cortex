@@ -18,7 +18,7 @@ import type {
   SourceType,
 } from '../core/types.js';
 import { createMemory, createEdge, createExtractionCheckpoint, isEdgeRelation, isEdgeStatus, isMemoryType, isMemoryStatus, isMemoryScope, isSourceType, resolveArchiveAnchor } from '../core/types.js';
-import type { Entity, Fact, EntityType } from '../core/entities.js';
+import type { Entity, EntityProfile, Fact, EntityType } from '../core/entities.js';
 import { createEntity, createFact, isEntityType } from '../core/entities.js';
 import { LOCAL_EMBED_MODEL } from '../config.js';
 
@@ -447,6 +447,7 @@ type MemoryRow = {
  * @param column - Column name for the diagnostic, e.g. `tags`.
  */
 function parseJsonStringArray(cell: string, rowLabel: string, column: string): readonly string[] {
+  if (cell === '[]') return [];
   let parsed: unknown;
   try {
     parsed = JSON.parse(cell);
@@ -996,8 +997,18 @@ export function getMemoriesWithEmbedding(
   db: Database
 ): readonly { memory: Memory; embedding: Float32Array }[] {
   const pred = embeddingPredicate();
+  // Omit the retired Float64 `embedding` column: no recall path reads it, so
+  // projecting NULL avoids pulling dead BLOB pages and Float64 deserialization.
   const stmt = db.prepare(
-    `SELECT * FROM memories WHERE ${pred.sql} AND status = 'active'`
+    `SELECT
+       id, content, summary, memory_type, scope,
+       NULL AS embedding, local_embedding, local_embedding_model,
+       confidence, priority, pinned,
+       source_type, source_session, source_context,
+       tags, access_count, last_accessed_at,
+       created_at, updated_at, status, archived_at
+     FROM memories
+     WHERE ${pred.sql} AND status = 'active'`
   );
 
   const rows = stmt.all(...pred.params) as MemoryRow[];
@@ -2188,4 +2199,101 @@ export function getFactsByMemory(db: Database, memoryId: string): readonly Fact[
   ).all(memoryId) as FactRow[];
 
   return readRows(rows, rowToFact);
+}
+
+/** Raw joined row for `getEntityProfilesWithCurrentFacts`. */
+type JoinedEntityFactRow = Readonly<{
+  e_id: string;
+  e_name: string;
+  e_entity_type: string;
+  e_aliases: string;
+  e_created_at: string;
+  e_updated_at: string;
+  f_id: string;
+  f_entity_id: string;
+  f_predicate: string;
+  f_object: string;
+  f_source_memory_id: string;
+  f_confidence: number;
+  f_valid_from: string;
+  f_valid_to: string | null;
+  f_created_at: string;
+}>;
+
+function joinedRowToEntity(row: JoinedEntityFactRow): Entity | null {
+  return rowToEntity({
+    id: row.e_id,
+    name: row.e_name,
+    entity_type: row.e_entity_type,
+    aliases: row.e_aliases,
+    created_at: row.e_created_at,
+    updated_at: row.e_updated_at,
+  });
+}
+
+function joinedRowToFact(row: JoinedEntityFactRow): Fact | null {
+  return rowToFact({
+    id: row.f_id,
+    entity_id: row.f_entity_id,
+    predicate: row.f_predicate,
+    object: row.f_object,
+    source_memory_id: row.f_source_memory_id,
+    confidence: row.f_confidence,
+    valid_from: row.f_valid_from,
+    valid_to: row.f_valid_to,
+    created_at: row.f_created_at,
+  });
+}
+
+/**
+ * Fetch every entity that has at least one current, active-source fact,
+ * grouped into EntityProfiles in a single SQL JOIN.
+ *
+ * Replaces the N+1 `getAllEntities()` + `getCurrentFacts(entity.id)` loop
+ * (thousands of sequential queries in generate and extract) while applying the
+ * same active-source defense-in-depth and row-level corruption guards
+ * (`rowToEntity` / `rowToFact`).
+ * I/O: Reads from database
+ */
+export function getEntityProfilesWithCurrentFacts(db: Database): readonly EntityProfile[] {
+  const rows = db.prepare(`
+    SELECT
+      e.id AS e_id, e.name AS e_name, e.entity_type AS e_entity_type,
+      e.aliases AS e_aliases, e.created_at AS e_created_at, e.updated_at AS e_updated_at,
+      f.id AS f_id, f.entity_id AS f_entity_id, f.predicate AS f_predicate,
+      f.object AS f_object, f.source_memory_id AS f_source_memory_id,
+      f.confidence AS f_confidence, f.valid_from AS f_valid_from,
+      f.valid_to AS f_valid_to, f.created_at AS f_created_at
+    FROM entities e
+    JOIN facts f ON f.entity_id = e.id
+    LEFT JOIN memories m ON m.id = f.source_memory_id
+    WHERE f.valid_to IS NULL
+      AND (m.id IS NULL OR m.status = 'active')
+    ORDER BY e.name, f.created_at DESC
+  `).all() as JoinedEntityFactRow[];
+
+  const grouped = new Map<string, { entity: Entity; facts: Fact[] }>();
+  const invalidEntityIds = new Set<string>();
+
+  for (const row of rows) {
+    if (invalidEntityIds.has(row.e_id)) continue;
+
+    let entry = grouped.get(row.e_id);
+    if (entry === undefined) {
+      const entity = joinedRowToEntity(row);
+      if (entity === null) {
+        invalidEntityIds.add(row.e_id);
+        continue;
+      }
+      entry = { entity, facts: [] };
+      grouped.set(row.e_id, entry);
+    }
+
+    const fact = joinedRowToFact(row);
+    if (fact !== null) entry.facts.push(fact);
+  }
+
+  return [...grouped.values()]
+    .filter(({ facts }) => facts.length > 0)
+    .map(({ entity, facts }) => ({ entity, currentFacts: facts, sourceMemories: [] }));
 }

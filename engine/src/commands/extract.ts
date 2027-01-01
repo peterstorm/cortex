@@ -20,7 +20,7 @@
  *    - Parse response (pure)
  *    - Dedup (pure), insert, create similarity edges, record entity facts
  *    - Save the checkpoint at the chunk's end
- * 5. At the transcript's end: run lifecycle, invalidate the surface cache
+ * 5. At the transcript's end: invalidate the surface cache (lifecycle runs in maintenance)
  */
 
 import { createHash, randomUUID } from 'node:crypto';
@@ -66,15 +66,15 @@ import {
   upsertEntity,
   insertFact,
   getCurrentFacts,
+  getEntityProfilesWithCurrentFacts,
   supersedeFact,
-  getAllEntities,
 } from '../infra/db.js';
+import { selectSurfaceEntities } from '../core/surface.js';
 import { extractMemories, isClaudeLlmAvailable } from '../infra/claude-llm.js';
 import { stopsFurtherLlmCalls } from '../infra/llm-failure.js';
 import { resolveOpenAiCompatEndpoint } from '../infra/llm-client.js';
 import { getGitContext } from '../infra/git-context.js';
 import { acquireLock, releaseLock } from '../infra/lock.js';
-import { runLifecycle } from './lifecycle.js';
 import { invalidateSurfaceCache } from './generate.js';
 import {
   ACTIVE_COSINE_CALIBRATION,
@@ -587,16 +587,9 @@ export async function executeExtract(
       };
     }
 
-    // I/O: Run lifecycle (decay, archive, prune) — once after reaching EOF
-    try {
-      runLifecycle(projectDb);
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      logError(`Lifecycle failed: ${message}`);
-      // Non-fatal - continue
-    }
-
-    // I/O: Invalidate surface cache since new memories were extracted (FR-022)
+    // I/O: Invalidate surface cache since new memories were extracted (FR-022).
+    // Lifecycle (decay, archive, prune, vacuum, telemetry) runs in maintenance
+    // right after extraction+backfill, avoiding a redundant full-DB scan here.
     if (totalInserted > 0) {
       try {
         invalidateSurfaceCache(project.root);
@@ -948,20 +941,28 @@ export function computeEdgeCandidates(
   newMem: Memory,
   existingMemories: readonly Memory[],
   maxEdges: number = MAX_EDGES_PER_MEMORY,
-  edgeBands: CosineEdgeBands | null = ACTIVE_COSINE_CALIBRATION?.edgeBands ?? null
+  edgeBands: CosineEdgeBands | null = ACTIVE_COSINE_CALIBRATION?.edgeBands ?? null,
+  existingTokenSets?: readonly ReadonlySet<string>[]
 ): readonly EdgeCandidate[] {
   const newTokens = tokenize(`${newMem.summary} ${newMem.content}`);
   // Vectors are compared only where cosine bands exist for them.
   const embeddingOf = (memory: Memory): Float32Array | null =>
     edgeBands === null ? null : memory.local_embedding;
   const newEmbedding = embeddingOf(newMem);
+  const pretokenized =
+    existingTokenSets !== undefined && existingTokenSets.length === existingMemories.length
+      ? existingTokenSets
+      : null;
 
   const candidates: EdgeCandidate[] = [];
 
-  for (const existingMem of existingMemories) {
+  for (let i = 0; i < existingMemories.length; i++) {
+    const existingMem = existingMemories[i];
     if (newMem.id === existingMem.id) continue;
 
-    const existingTokens = tokenize(`${existingMem.summary} ${existingMem.content}`);
+    const existingTokens = pretokenized !== null
+      ? pretokenized[i]
+      : tokenize(`${existingMem.summary} ${existingMem.content}`);
 
     const { score, method } = hybridSimilarityScored(
       newTokens, existingTokens, newEmbedding, embeddingOf(existingMem)
@@ -1000,10 +1001,21 @@ export function computeSimilarityAndCreateEdges(
   newMemories: readonly Memory[],
   existingMemories: readonly Memory[]
 ): number {
+  if (newMemories.length === 0 || existingMemories.length === 0) return 0;
+
+  // Pre-tokenize existing memories once across the whole batch instead of
+  // re-tokenizing every active memory for each newly inserted memory.
+  const existingTokenSets = existingMemories.map((m) => tokenize(`${m.summary} ${m.content}`));
   let edgeCount = 0;
 
   for (const newMem of newMemories) {
-    for (const candidate of computeEdgeCandidates(newMem, existingMemories)) {
+    for (const candidate of computeEdgeCandidates(
+      newMem,
+      existingMemories,
+      MAX_EDGES_PER_MEMORY,
+      ACTIVE_COSINE_CALIBRATION?.edgeBands ?? null,
+      existingTokenSets,
+    )) {
       try {
         insertEdge(db, {
           source_id: newMem.id,
@@ -1225,21 +1237,15 @@ function processEntityFacts(
 
 /**
  * Build entity profiles from the project DB for injection into extraction prompt.
- * Skips entities with no current facts. Max 20 entities (prompt budget).
+ * Picks the 20 most recently learned-about real entities (excluding file paths
+ * and CLI flags like `--gpus`), in one SQL JOIN instead of alphabetical N+1 reads.
  * I/O: Reads from database.
  */
 function buildKnownEntityProfiles(db: Database): readonly EntityProfile[] {
-  const entities = getAllEntities(db);
-  const profiles: EntityProfile[] = [];
-
-  for (const entity of entities) {
-    const facts = getCurrentFacts(db, entity.id);
-    if (facts.length === 0) continue;
-    profiles.push({ entity, currentFacts: facts, sourceMemories: [] });
-    if (profiles.length >= 20) break;
-  }
-
-  return profiles;
+  const candidates = getEntityProfilesWithCurrentFacts(db).filter(
+    (profile) => !profile.entity.name.trim().startsWith('-'),
+  );
+  return selectSurfaceEntities(candidates, 20);
 }
 
 /** Whether a filesystem error says the path does not exist. */

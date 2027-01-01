@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import {
   PINNED_PATH_ENV,
   REEXEC_GUARD_ENV,
+  findNixLdLibraryDirectory,
   planNativeLibraryPath,
   probeStoreLibraryDirectory,
   resolvesNatively,
@@ -85,12 +86,25 @@ describe('resolving libstdc++ before onnxruntime needs it', () => {
     expect(probeStoreLibraryDirectory(storeWith([]))).toBeNull();
     expect(probeStoreLibraryDirectory(join(scratch('cortex-absent-'), 'nope'))).toBeNull();
   });
+
+  it('finds 64-bit libstdc++ via NIX_LD_LIBRARY_PATH or the nix-ld fallback directory', () => {
+    const nixLdDir = scratch('cortex-nix-ld-');
+    writeElf(join(nixLdDir, 'libstdc++.so.6'), 2);
+    const dir32 = scratch('cortex-nix-ld-32-');
+    writeElf(join(dir32, 'libstdc++.so.6'), 1);
+
+    expect(findNixLdLibraryDirectory({ NIX_LD_LIBRARY_PATH: `${dir32}:${nixLdDir}` }, NO_SYSTEM_DIRECTORIES))
+      .toBe(nixLdDir);
+    expect(findNixLdLibraryDirectory({}, [nixLdDir])).toBe(nixLdDir);
+    expect(findNixLdLibraryDirectory({ NIX_LD_LIBRARY_PATH: dir32 }, NO_SYSTEM_DIRECTORIES)).toBeNull();
+  });
 });
 
 describe('the native library path plan', () => {
-  /** A machine where nothing resolves and the store holds `/gcc/lib`. */
+  /** A machine where nothing resolves natively and the store holds `/gcc/lib`. */
   const nixLike: NativeLibraryProbes = {
     resolves: () => false,
+    probeNixLd: () => null,
     probeStore: () => '/gcc/lib',
     isDirectory: () => true,
   };
@@ -123,6 +137,25 @@ describe('the native library path plan', () => {
       .toEqual({ kind: 're-exec', libraryPath: '/gcc/lib:/other/lib' });
     expect(planNativeLibraryPath({}, 'linux', nixLike))
       .toEqual({ kind: 're-exec', libraryPath: '/gcc/lib' });
+  });
+
+  it('prefers nix-ld over scanning /nix/store, and pinned path over both', () => {
+    let storeScanned = false;
+    const withNixLd: NativeLibraryProbes = {
+      ...nixLike,
+      probeNixLd: () => '/nix-ld/lib',
+      probeStore: () => {
+        storeScanned = true;
+        return '/gcc/lib';
+      },
+    };
+
+    expect(planNativeLibraryPath({}, 'linux', withNixLd))
+      .toEqual({ kind: 're-exec', libraryPath: '/nix-ld/lib' });
+    expect(storeScanned).toBe(false);
+
+    expect(planNativeLibraryPath({ [PINNED_PATH_ENV]: '/pinned/lib' }, 'linux', withNixLd))
+      .toEqual({ kind: 're-exec', libraryPath: '/pinned/lib' });
   });
 
   it('prefers a pinned directory over the store probe, and ignores one that is absent', () => {

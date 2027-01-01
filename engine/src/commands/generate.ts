@@ -13,7 +13,7 @@ import { admitAll, type MemoryAdmission } from '../core/admission.js';
 import type { RankedMemory } from '../core/surface.js';
 import type { EntityProfile } from '../core/entities.js';
 import { SURFACE_STALE_HOURS, SURFACE_OVERHEAD_TOKENS, getStatusPath, getSurfaceOutputPath } from '../config.js';
-import { getActiveMemories, getAllEdges, getAllEntities, getCurrentFacts } from '../infra/db.js';
+import { getActiveMemories, getAllEdges, getEntityProfilesWithCurrentFacts } from '../infra/db.js';
 import { computeAllCentrality } from '../core/graph.js';
 import { selectForSurface } from '../core/ranking.js';
 import { generateSurface, wrapInMarkers, renderEntitySection, estimateTokens } from '../core/surface.js';
@@ -342,19 +342,18 @@ function buildEntityProfiles(
   const seen = new Set<string>();
 
   for (const db of [projectDb, globalDb]) {
-    const entities = getAllEntities(db);
-    for (const entity of entities) {
-      const key = entity.name.toLowerCase();
+    for (const profile of getEntityProfilesWithCurrentFacts(db)) {
+      const key = profile.entity.name.toLowerCase();
       if (seen.has(key)) continue;
       seen.add(key);
 
-      const facts = getCurrentFacts(db, entity.id).filter(
-        (fact) => !refusedMemoryIds.has(fact.source_memory_id),
-      );
+      const facts = refusedMemoryIds.size === 0
+        ? profile.currentFacts
+        : profile.currentFacts.filter((fact) => !refusedMemoryIds.has(fact.source_memory_id));
       if (facts.length === 0) continue;
 
       profiles.push({
-        entity,
+        entity: profile.entity,
         currentFacts: facts,
         sourceMemories: [],
       });

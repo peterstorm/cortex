@@ -132,10 +132,14 @@ export function jaccardSimilarity(tokensA: ReadonlySet<string>, tokensB: Readonl
     return 0.0; // One empty = no overlap
   }
 
-  const intersection = new Set([...tokensA].filter(x => tokensB.has(x)));
-  const union = new Set([...tokensA, ...tokensB]);
+  const [smaller, larger] = tokensA.size <= tokensB.size ? [tokensA, tokensB] : [tokensB, tokensA];
+  let intersection = 0;
+  for (const token of smaller) {
+    if (larger.has(token)) intersection++;
+  }
+  const union = tokensA.size + tokensB.size - intersection;
 
-  return intersection.size / union.size;
+  return intersection / union;
 }
 
 /**
@@ -285,6 +289,35 @@ export function hybridSimilarity(
   return hybridSimilarityScored(tokensA, tokensB, embeddingA, embeddingB).score;
 }
 
+/** Euclidean norm of a vector, precomputed once for a batch of cosine scores. */
+function vectorNorm(v: Float64Array | Float32Array): number {
+  let sumSq = 0;
+  for (let i = 0; i < v.length; i++) sumSq += v[i] * v[i];
+  return Math.sqrt(sumSq);
+}
+
+/**
+ * Cosine similarity when `queryNorm = vectorNorm(query)` is already known and
+ * `query.length === candidate.length > 0`. Avoids recomputing the query norm
+ * across thousands of candidates while remaining exact for non-unit vectors.
+ */
+function cosineWithQueryNorm(
+  query: Float64Array | Float32Array,
+  queryNorm: number,
+  candidate: Float64Array | Float32Array,
+): number {
+  if (queryNorm === 0) return 0;
+  let dot = 0;
+  let magCandidate = 0;
+  for (let i = 0; i < query.length; i++) {
+    const c = candidate[i];
+    dot += query[i] * c;
+    magCandidate += c * c;
+  }
+  if (magCandidate === 0) return 0;
+  return dot / (queryNorm * Math.sqrt(magCandidate));
+}
+
 /**
  * Rank memory candidates by cosine similarity to a query embedding.
  * Pure function — takes pre-fetched candidates and returns sorted results.
@@ -301,11 +334,18 @@ export function rankBySimilarity(
   minScore: number = 0
 ): readonly { memory: Memory; score: number }[] {
   const matching = filterMatchingDimensions(candidates, queryEmbedding);
-  return matching
-    .map(({ memory, embedding }) => ({ memory, score: cosineSimilarity(queryEmbedding, embedding) }))
-    .filter(({ score }) => score >= minScore)
-    .sort((a, b) => b.score - a.score)
-    .slice(0, limit);
+  if (matching.length === 0) return [];
+  if (queryEmbedding.length === 0) {
+    throw new Error('Cannot compute similarity for empty vectors');
+  }
+  const queryNorm = vectorNorm(queryEmbedding);
+  const scored: { memory: Memory; score: number }[] = [];
+  for (const { memory, embedding } of matching) {
+    const score = cosineWithQueryNorm(queryEmbedding, queryNorm, embedding);
+    if (score >= minScore) scored.push({ memory, score });
+  }
+  scored.sort((a, b) => b.score - a.score);
+  return scored.slice(0, limit);
 }
 
 /**
@@ -381,18 +421,21 @@ export function rankByFusedSimilarity(
   keywordWeight: number = KEYWORD_OVERLAP_WEIGHT
 ): readonly { memory: Memory; score: number }[] {
   const matching = filterMatchingDimensions(candidates, queryEmbedding);
-  return matching
-    .map(({ memory, embedding }) => {
-      const cosineScore = cosineSimilarity(queryEmbedding, embedding);
-      if (cosineScore < minScore) return null;
+  if (matching.length === 0) return [];
+  if (queryEmbedding.length === 0) {
+    throw new Error('Cannot compute similarity for empty vectors');
+  }
+  const queryNorm = vectorNorm(queryEmbedding);
+  const scored: { memory: Memory; score: number }[] = [];
+  for (const { memory, embedding } of matching) {
+    const cosineScore = cosineWithQueryNorm(queryEmbedding, queryNorm, embedding);
+    if (cosineScore < minScore) continue;
 
-      const memoryTokens = tokenize(`${memory.summary} ${memory.tags.join(' ')}`);
-      const coverage = queryCoverage(queryTokens, memoryTokens);
-      const fusedScore = Math.min(1, cosineScore * (1 + keywordWeight * coverage));
-
-      return { memory, score: fusedScore };
-    })
-    .filter((r): r is { memory: Memory; score: number } => r !== null)
-    .sort((a, b) => b.score - a.score)
-    .slice(0, limit);
+    const memoryTokens = tokenize(`${memory.summary} ${memory.tags.join(' ')}`);
+    const coverage = queryCoverage(queryTokens, memoryTokens);
+    const fusedScore = Math.min(1, cosineScore * (1 + keywordWeight * coverage));
+    scored.push({ memory, score: fusedScore });
+  }
+  scored.sort((a, b) => b.score - a.score);
+  return scored.slice(0, limit);
 }

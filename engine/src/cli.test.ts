@@ -7,6 +7,7 @@ import { describe, it, expect, beforeEach } from 'vitest';
 import { Database } from 'bun:sqlite';
 import {
   extractionToCommandResult,
+  needsNativeLibraryPath,
   openPromptRecallDatabase,
   parseHookInput,
   parseRecallArgs,
@@ -672,5 +673,37 @@ describe('cli - summarizeBackfillResults', () => {
     expect(summary.result.output).toContain('processed 7');
     expect(summary.result.output).not.toContain('failed');
     expect(summary.warnings).toEqual([]);
+  });
+});
+
+describe('cli - needsNativeLibraryPath', () => {
+  it('skips native library path resolution when the static model cache is present', () => {
+    expect(needsNativeLibraryPath('prompt-recall', true)).toBe(false);
+    expect(needsNativeLibraryPath('recall', true)).toBe(false);
+    expect(needsNativeLibraryPath('backfill', true)).toBe(false);
+    expect(needsNativeLibraryPath('extract', true)).toBe(false);
+  });
+
+  it('skips non-embedding and unknown subcommands even without a cached static model', () => {
+    expect(needsNativeLibraryPath('generate', false)).toBe(false);
+    expect(needsNativeLibraryPath('load-surface', false)).toBe(false);
+    expect(needsNativeLibraryPath('maintenance', false)).toBe(false);
+    expect(needsNativeLibraryPath('inspect', false)).toBe(false);
+    expect(needsNativeLibraryPath('forget', false)).toBe(false);
+    expect(needsNativeLibraryPath(undefined, false)).toBe(false);
+    expect(needsNativeLibraryPath('unknown-cmd', false)).toBe(false);
+  });
+
+  it('requires native library path resolution for embedding subcommands when cache is absent', () => {
+    expect(needsNativeLibraryPath('prompt-recall', false)).toBe(true);
+    expect(needsNativeLibraryPath('recall', false)).toBe(true);
+    expect(needsNativeLibraryPath('remember', false)).toBe(true);
+    expect(needsNativeLibraryPath('backfill', false)).toBe(true);
+    expect(needsNativeLibraryPath('extract', false)).toBe(true);
+    expect(needsNativeLibraryPath('ingest-session', false)).toBe(true);
+    expect(needsNativeLibraryPath('index-code', false)).toBe(true);
+    expect(needsNativeLibraryPath('eval', false)).toBe(true);
+    expect(needsNativeLibraryPath('eval-recall', false)).toBe(true);
+    expect(needsNativeLibraryPath('eval-turns', false)).toBe(true);
   });
 });

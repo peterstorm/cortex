@@ -20,10 +20,8 @@ Creates an explicit memory with type, priority, scope, and tags. Bypasses extrac
 ## CLI Command
 
 ```bash
-# Store memory, backfill embeddings, regenerate surface (all in one)
-bun --cwd=/ ${CLAUDE_PLUGIN_ROOT}/engine/src/cli.ts remember <cwd> <content> [options] && \
-bun --cwd=/ ${CLAUDE_PLUGIN_ROOT}/engine/src/cli.ts backfill <cwd> && \
-bun --cwd=/ ${CLAUDE_PLUGIN_ROOT}/engine/src/cli.ts generate <cwd>
+# Store memory, flush embeddings, and regenerate push surface (all in one process)
+bun --cwd=/ ${CLAUDE_PLUGIN_ROOT}/engine/src/cli.ts remember <cwd> <content> --refresh-surface [options]
 ```
 
 ## Arguments

@@ -13,12 +13,14 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { withBunWhichUnavailable } from './llm-test-helpers.js';
 import {
+  buildLlmInvocation,
   classifyEdges,
   extractMemories,
   resetConsecutiveDirectFailuresForTests,
   runLlmPromptDirect,
   type LlmPromptTransport,
 } from './claude-llm.js';
+import { LlmHttpError } from './llm-failure.js';
 
 const mockResolveOpenAiCompatEndpoint = vi.fn();
 const mockChatCompletionText = vi.fn();
@@ -170,6 +172,67 @@ describe('classifyEdges transport routing', () => {
     warn.mockRestore();
   });
 
+  it('does not count HTTP 400 client rejections toward endpoint saturation', async () => {
+    mockResolveOpenAiCompatEndpoint.mockReturnValue(FAKE_ENDPOINT);
+    mockChatCompletionText.mockRejectedValue(
+      new LlmHttpError(400, 'unsupported DeepSeek prompt option: thinking'),
+    );
+    const warn = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    await withBunWhichUnavailable(async () => {
+      for (let i = 0; i < 4; i++) {
+        await expect(runLlmPromptDirect('prompt', 1000)).rejects.toThrow(/CLI not found/);
+      }
+    });
+    expect(warn).not.toHaveBeenCalledWith(expect.stringMatching(/direct LLM endpoint saturated/));
+    warn.mockRestore();
+  });
+
+  it('maps google-ai-ultra to gemini-3.5-flash-lite for Pi headless extraction', () => {
+    const invocation = buildLlmInvocation({ CORTEX_PI_PROVIDER: 'google-ai-ultra', CORTEX_PI_MODEL: 'gemini-4-neon' });
+    expect(invocation.binary).toBe('pi');
+    if (invocation.binary === 'pi') {
+      expect(invocation.provider).toBe('google-ai-ultra');
+      expect(invocation.model).toBe('gemini-3.5-flash-lite');
+    }
+  });
+
+  it('falls back to stdout when a headless CLI exits non-zero with empty stderr', async () => {
+    mockResolveOpenAiCompatEndpoint.mockReturnValue(null);
+    const prevBinary = process.env.CORTEX_LLM_BINARY;
+    process.env.CORTEX_LLM_BINARY = 'claude';
+    const bunGlobal = (globalThis as {
+      Bun?: {
+        which: (bin: string) => string | null;
+        spawn: (args: string[], opts: unknown) => unknown;
+      };
+    }).Bun!;
+    const originalWhich = bunGlobal.which;
+    const originalSpawn = bunGlobal.spawn;
+    const streamOf = (text: string) =>
+      new ReadableStream<Uint8Array>({
+        start(controller) {
+          if (text !== '') controller.enqueue(new TextEncoder().encode(text));
+          controller.close();
+        },
+      });
+    bunGlobal.which = () => '/fake/claude';
+    bunGlobal.spawn = (() => ({
+      stdin: { write: () => undefined, end: () => undefined },
+      stdout: streamOf('Error: Invalid API key · Please run /login'),
+      stderr: streamOf(''),
+      exited: Promise.resolve(1),
+      kill: () => undefined,
+    })) as unknown as typeof originalSpawn;
+    try {
+      await expect(runLlmPromptDirect('prompt', 1000)).rejects.toThrow(/Invalid API key/);
+    } finally {
+      if (prevBinary === undefined) delete process.env.CORTEX_LLM_BINARY;
+      else process.env.CORTEX_LLM_BINARY = prevBinary;
+      bunGlobal.which = originalWhich;
+      bunGlobal.spawn = originalSpawn;
+    }
+  });
+
   it('honors CORTEX_LLM_MAX_DIRECT_FAILURES to tighten the suppression threshold', async () => {
     mockResolveOpenAiCompatEndpoint.mockReturnValue(FAKE_ENDPOINT);
     mockChatCompletionText.mockRejectedValue(new Error('LLM request timed out after 1000ms'));
@@ -216,6 +279,8 @@ describe('classifyEdges transport routing', () => {
     // produces the text. The flag must say direct:false so callers route
     // subprocess output to the tolerant parser.
     mockResolveOpenAiCompatEndpoint.mockReturnValue(null);
+    const prevBinary = process.env.CORTEX_LLM_BINARY;
+    process.env.CORTEX_LLM_BINARY = 'claude';
     const bunGlobal = (globalThis as {
       Bun?: {
         which: (bin: string) => string | null;
@@ -250,6 +315,8 @@ describe('classifyEdges transport routing', () => {
         direct: false,
       });
     } finally {
+      if (prevBinary === undefined) delete process.env.CORTEX_LLM_BINARY;
+      else process.env.CORTEX_LLM_BINARY = prevBinary;
       bunGlobal.which = originalWhich;
       bunGlobal.spawn = originalSpawn;
       stderr.mockRestore();

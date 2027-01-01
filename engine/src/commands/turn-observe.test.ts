@@ -1,8 +1,9 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { Database } from 'bun:sqlite';
+import { parseIsoDate } from '../core/eval-set.js';
 import { conversationTranscript } from '../infra/agy-home.js';
 import { allTranscripts, claudeCodeProjectDir, piProjectDir, projectTranscripts, readSessions, transcriptRoots } from './turn-observe.js';
 
@@ -167,6 +168,34 @@ describe('readSessions', () => {
     const [session] = readSessions([{ harness: 'claude-code', session: 'cut', path: path.join(dir, 'cut.jsonl') }], noWarning);
     expect(session.malformed).toBe(1);
     expect(session.turns.map((t) => t.recall)).toEqual([[], ['- [gotcha] b']]);
+  });
+
+  test('skips files whose mtime predates options.since without reading them', () => {
+    const dir = path.join(home, 'p');
+    mkdirSync(dir);
+    const oldFile = path.join(dir, 'old.jsonl');
+    const newFile = path.join(dir, 'new.jsonl');
+    const body = [ccPrompt('first'), ccHook(recall(['- [gotcha] a']))].join('\n');
+    writeFileSync(oldFile, body);
+    writeFileSync(newFile, body);
+    const oldDate = new Date('2026-11-01T00:00:00Z');
+    const newDate = new Date('2026-12-20T00:00:00Z');
+    utimesSync(oldFile, oldDate, oldDate);
+    utimesSync(newFile, newDate, newDate);
+    // Lock oldFile so reading it would emit a warning — proving statSync skipped it first.
+    chmodSync(oldFile, 0o000);
+    const warnings: string[] = [];
+    const sessions = readSessions(
+      [
+        { harness: 'claude-code', session: 'old', path: oldFile },
+        { harness: 'claude-code', session: 'new', path: newFile },
+      ],
+      (line) => warnings.push(line),
+      { since: parseIsoDate('2026-12-01') },
+    );
+    chmodSync(oldFile, 0o600);
+    expect(sessions.map((s) => s.id)).toEqual(['new']);
+    expect(warnings).toEqual([]);
   });
 
   test('a transcript that cannot be read is named and skipped', () => {
