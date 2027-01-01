@@ -1,8 +1,9 @@
 /**
  * Run a command with onnxruntime's libstdc++ on the loader path.
  *
- * `bun cli.ts` re-execs itself through ensureNativeLibraryPath, so every CLI
- * entry point embeds on NixOS. `bun test` has no such step: a test that imports
+ * `bun cli.ts` re-execs itself through ensureNativeLibraryPath when the
+ * embedding fallback is about to load, so every CLI entry point embeds on
+ * NixOS. `bun test` has no such step: a test that imports
  * `@huggingface/transformers` loads sharp and onnxruntime at module load and
  * dies with `libstdc++.so.6: cannot open shared object file` before it can
  * check whether the model is available. Wrapping the test runner in this

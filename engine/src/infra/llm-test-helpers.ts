@@ -15,6 +15,15 @@
 /** The subset of the Bun global these helpers touch. */
 type BunWhichGlobal = { which: (bin: string) => string | null };
 
+type BunSubprocessGlobal = BunWhichGlobal & {
+  spawn: (args: string[], opts: unknown) => unknown;
+};
+
+type BunSubprocessStub = Readonly<{
+  which: (bin: string) => string | null;
+  spawn: (args: string[], opts: unknown) => unknown;
+}>;
+
 function bunGlobal(): BunWhichGlobal {
   const g = (globalThis as { Bun?: BunWhichGlobal }).Bun;
   if (g === undefined) throw new Error('llm-test-helpers: no Bun global — these helpers require the bun runtime');
@@ -36,5 +45,30 @@ export async function withBunWhichUnavailable<T>(body: () => Promise<T>): Promis
     return await body();
   } finally {
     g.which = originalWhich;
+  }
+}
+
+/**
+ * Run `body` with Bun's `which` and `spawn` replaced by a test stub,
+ * restoring both afterwards even if `body` throws.
+ *
+ * Makes the headless-CLI subprocess path deterministic without spawning a real
+ * agent loop, and without every suite repeating the globalThis cast and
+ * save/restore dance.
+ */
+export async function withBunSubprocessStub<T>(
+  stub: BunSubprocessStub,
+  body: () => Promise<T>,
+): Promise<T> {
+  const g = bunGlobal() as BunSubprocessGlobal;
+  const originalWhich = g.which;
+  const originalSpawn = g.spawn;
+  g.which = stub.which;
+  g.spawn = stub.spawn;
+  try {
+    return await body();
+  } finally {
+    g.which = originalWhich;
+    g.spawn = originalSpawn;
   }
 }

@@ -16,7 +16,6 @@ import { isObject, type JsonObject } from './json-input.js';
 
 export type StaticModelConfig = Readonly<{
   readonly hiddenDim: number;
-  readonly normalize: boolean;
 }>;
 
 export type BertNormalizerConfig = Readonly<{
@@ -28,7 +27,6 @@ export type BertNormalizerConfig = Readonly<{
 
 export type WordPieceTokenizer = Readonly<{
   readonly vocab: ReadonlyMap<string, number>;
-  readonly vocabSize: number;
   readonly unkId: number;
   readonly continuingSubwordPrefix: string;
   readonly maxInputCharsPerWord: number;
@@ -52,14 +50,21 @@ const boolOr = (value: unknown, fallback: boolean): boolean =>
 const intOr = (value: unknown, fallback: number): number =>
   typeof value === 'number' && Number.isInteger(value) && value > 0 ? value : fallback;
 
-/** Parse `config.json`; returns null unless this is a static model2vec export. */
+/**
+ * Parse `config.json`; returns null unless this is a static model2vec export.
+ *
+ * `normalize: false` is refused because both embedding backends always
+ * L2-normalize the pooled vector; an export that expects unnormalized output
+ * must fall back rather than be served vectors with a different pipeline.
+ */
 export function parseStaticModelConfig(raw: unknown): StaticModelConfig | null {
   if (!isObject(raw)) return null;
   if (raw.model_type !== 'model2vec') return null;
   if (!Array.isArray(raw.architectures) || !raw.architectures.includes('StaticModel')) return null;
+  if (raw.normalize === false) return null;
   const hiddenDim = raw.hidden_dim;
   if (typeof hiddenDim !== 'number' || !Number.isInteger(hiddenDim) || hiddenDim <= 0) return null;
-  return { hiddenDim, normalize: boolOr(raw.normalize, true) };
+  return { hiddenDim };
 }
 
 function parseNormalizer(raw: unknown): BertNormalizerConfig | null {
@@ -112,7 +117,6 @@ export function parseWordPieceTokenizer(raw: unknown): WordPieceTokenizer | null
 
   return {
     vocab,
-    vocabSize: vocab.size,
     unkId,
     continuingSubwordPrefix:
       typeof raw.model.continuing_subword_prefix === 'string' ? raw.model.continuing_subword_prefix : '##',
@@ -300,7 +304,6 @@ export function encodeWordPiece(text: string, tokenizer: WordPieceTokenizer): re
 // ============================================================================
 
 const ONNX_FLOAT32_DATA_TYPE = 1;
-const UTF8_DECODER = new TextDecoder('utf-8');
 
 type VarintRead = Readonly<{ readonly value: number; readonly next: number }>;
 
@@ -332,7 +335,6 @@ function skipField(bytes: Uint8Array, pos: number, limit: number, wireType: numb
 type ParsedTensorHeader = Readonly<{
   readonly dims: readonly number[];
   readonly dataType: number | null;
-  readonly name: string | null;
   readonly rawDataOffset: number | null;
   readonly rawDataLength: number | null;
 }>;
@@ -355,7 +357,6 @@ function readPackedVarints(bytes: Uint8Array, pos: number, limit: number, out: n
 function parseTensorHeader(bytes: Uint8Array, start: number, end: number): ParsedTensorHeader | null {
   const dims: number[] = [];
   let dataType: number | null = null;
-  let name: string | null = null;
   let pos = start;
   const headerLimit = Math.min(end, bytes.length);
 
@@ -380,23 +381,18 @@ function parseTensorHeader(bytes: Uint8Array, start: number, end: number): Parse
       if (dt === null) return null;
       dataType = dt.value;
       pos = dt.next;
-    } else if (fieldNumber === 8 && wireType === 2) {
-      const len = readVarint(bytes, pos, headerLimit);
-      if (len === null || len.next + len.value > headerLimit) return null;
-      name = UTF8_DECODER.decode(bytes.subarray(len.next, len.next + len.value));
-      pos = len.next + len.value;
     } else if (fieldNumber === 9 && wireType === 2) {
       const len = readVarint(bytes, pos, headerLimit);
       if (len === null) return null;
       // raw_data is 100+ MB and extends beyond the header buffer; stop once found.
-      return { dims, dataType, name, rawDataOffset: len.next, rawDataLength: len.value };
+      return { dims, dataType, rawDataOffset: len.next, rawDataLength: len.value };
     } else {
       const next = skipField(bytes, pos, headerLimit, wireType);
       if (next === null) return null;
       pos = next;
     }
   }
-  return { dims, dataType, name, rawDataOffset: null, rawDataLength: null };
+  return { dims, dataType, rawDataOffset: null, rawDataLength: null };
 }
 
 /**

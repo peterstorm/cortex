@@ -324,14 +324,7 @@ export function createMemory(input: {
     throw new Error(`status ${status} must not have archived_at set (only archived memories anchor an archive timestamp)`);
   }
 
-
-
-  const now =
-    input.last_accessed_at === undefined ||
-    input.created_at === undefined ||
-    input.updated_at === undefined
-      ? new Date().toISOString()
-      : '';
+  const now = new Date().toISOString();
 
   return {
     id: trimmedId,

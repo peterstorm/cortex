@@ -3,10 +3,11 @@
  * (memory extraction, edge classification).
  *
  * Replaces the `pi -p` / `claude -p` subprocess path when an OpenAI-compatible
- * endpoint is configured (e.g. the local vLLM server). Requests always disable
- * model thinking via chat_template_kwargs — structured extraction and
- * classification don't need hidden reasoning, and skipping it is ~30x faster
- * on reasoning models (a 2-pair classification drops from ~15s to ~0.5s).
+ * endpoint is configured (e.g. the local vLLM server). Requests try to disable
+ * model thinking via chat_template_kwargs (adapting when a server rejects a
+ * key) — structured extraction and classification don't need hidden reasoning,
+ * and skipping it is ~30x faster on reasoning models (a 2-pair classification
+ * drops from ~15s to ~0.5s).
  *
  * Two deployment realities shape the thinking-disabling here:
  *
@@ -384,7 +385,8 @@ const SERVED_MODELS_TTL_MS = 60_000;
  * Pure: when a server rejects one of the thinking-disable kwargs with HTTP 400
  * (for example Flare 0.8.0 DeepSeek returning `unsupported DeepSeek prompt
  * option: thinking`), return the rejected key name so the caller can drop it
- * and retry once. Returns null for any other error.
+ * and retry. The caller repeats while the 400 names another sent key. Returns
+ * null for any other error.
  */
 export function rejectedThinkingOption(
   status: number,
@@ -416,6 +418,15 @@ export function withoutThinkingOption(
 type ServedProbe = Readonly<{ at: number; ids: Promise<readonly string[]> }>;
 const servedProbes = new Map<string, ServedProbe>();
 const acceptedThinkingKwargs = new Map<string, Readonly<Record<string, boolean>>>();
+
+/**
+ * Negotiated kwargs belong to the same (baseUrl, requested model, served model
+ * set) fact they were learned for. When the probe reports a different served
+ * set the key changes and the next call re-negotiates from the full defaults.
+ */
+function thinkingKwargsCacheKey(endpoint: LlmEndpoint, served: readonly string[]): string {
+  return JSON.stringify([endpoint.baseUrl, endpoint.model, [...served].sort()]);
+}
 let servedModelCheckDone = false;
 const warnedEffortOverrides = new Set<string>();
 
@@ -507,10 +518,12 @@ export async function backgroundThinking(endpoint: LlmEndpoint): Promise<Backgro
 
 /**
  * Run a single chat completion and return the assistant's text content.
- * Always disables thinking (THINKING_DISABLED_KWARGS, both known conventions)
- * and, when the model answering has no thinking off-switch (GLM), also bounds
- * its reasoning with `reasoning_effort` and `thinking_token_budget` (see
- * reasoningEffortFor and completionBudget). `maxTokens` is the ANSWER's budget.
+ * Sends chat_template_kwargs to disable thinking under both known conventions;
+ * if an HTTP 400 names a sent key, drops that key and retries, omitting
+ * `chat_template_kwargs` entirely when no key remains. When the model answering
+ * has no thinking off-switch (GLM), also bounds its reasoning with
+ * `reasoning_effort` and `thinking_token_budget` (see reasoningEffortFor and
+ * completionBudget). `maxTokens` is the ANSWER's budget.
  *
  * @throws Error on HTTP/network/empty-content failures — callers decide
  *         whether to fall back to the subprocess path.
@@ -625,7 +638,8 @@ export async function chatCompletion(
   const effort = reasoningEffortFor(answeringModels(endpoint.model, served), readEffortOverride());
   const budget = completionBudget(maxTokens, effort);
 
-  let thinkingKwargs = acceptedThinkingKwargs.get(endpoint.baseUrl) ?? THINKING_DISABLED_KWARGS;
+  const thinkingKey = thinkingKwargsCacheKey(endpoint, served);
+  let thinkingKwargs = acceptedThinkingKwargs.get(thinkingKey) ?? THINKING_DISABLED_KWARGS;
   const controller = new AbortController();
   const effectiveTimeoutMs = timeoutMs;
   const timer = setTimeout(
@@ -657,7 +671,7 @@ export async function chatCompletion(
         throw new LlmHttpError(response.status, detail);
       }
       thinkingKwargs = withoutThinkingOption(thinkingKwargs, rejected);
-      acceptedThinkingKwargs.set(endpoint.baseUrl, thinkingKwargs);
+      acceptedThinkingKwargs.set(thinkingKey, thinkingKwargs);
       process.stderr.write(
         `[cortex:llm] INFO: endpoint ${endpoint.baseUrl} rejected chat_template_kwargs.${rejected}; ` +
           `retrying with ${JSON.stringify(thinkingKwargs)}\n`,

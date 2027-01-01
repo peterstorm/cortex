@@ -1,5 +1,6 @@
 /**
- * Local embedding via Hugging Face transformers.js, on CPU.
+ * Local embedding via a pure-TypeScript static model2vec fast path, falling
+ * back to Hugging Face transformers.js on CPU.
  *
  * This is cortex's ONLY embedding provider. It must therefore be cheap enough
  * to run in a cold process, because the prompt-recall hook spawns a fresh `bun`
@@ -9,7 +10,11 @@
  * That constraint selects a STATIC embedding model (model2vec / potion). Rather
  * than running a transformer, model2vec stores one vector per token and averages
  * them, which is why load and inference are ~1000x cheaper than a transformer of
- * comparable quality. Measured on this machine against EmbeddingGemma-300M:
+ * comparable quality. The pure-TS path (`core/static-embed.ts`) reads only the
+ * token rows it needs from the cached ONNX matrix via positional reads;
+ * transformers.js is imported only when that cache cannot be loaded (first
+ * download or a future non-static model). Measured on this machine against
+ * EmbeddingGemma-300M on the ONNX path:
  *
  *   load        12,026 ms -> 422 ms
  *   warm embed     132 ms -> 0.15 ms
@@ -52,10 +57,15 @@ import {
   type OnnxEmbeddingMatrix,
   type WordPieceTokenizer,
 } from '../core/static-embed.js';
+import { ensureNativeLibraryPath } from './native-library-path.js';
 
 // Functional Core: Pure types
 type ModelAvailabilityResult =
   | { ok: true }
+  | { ok: false; error: string };
+
+type ModelLoadResult =
+  | { ok: true; embedder: LoadedEmbedder }
   | { ok: false; error: string };
 
 /** Minimal shape of a transformers.js tensor this module reads. */
@@ -162,28 +172,6 @@ function findCachedStaticModelDir(modelId: string): string | null {
 }
 
 /**
- * Cheap check (~0.05 ms) whether the configured model can load via the pure-TS
- * static backend without `onnxruntime-node` or `libstdc++`.
- *
- * Reads only the ~200-byte `config.json` (not the 1.5 MB tokenizer) so the CLI
- * can skip NixOS `LD_LIBRARY_PATH` re-exec on every cached invocation while
- * still preserving the re-exec if a future non-static model is configured.
- */
-export function hasCachedStaticModel(): boolean {
-  if (endianness() !== 'LE') return false;
-  const dir = findCachedStaticModelDir(LOCAL_EMBED_MODEL);
-  if (dir === null) return false;
-  try {
-    const configRaw: unknown = JSON.parse(readFileSync(join(dir, 'config.json'), 'utf8'));
-    const config = parseStaticModelConfig(configRaw);
-    return config !== null && config.hiddenDim === LOCAL_EMBEDDING_DIMENSIONS;
-  } catch {
-    // unread-failure: an unreadable config means the static path will decline and ONNX will run
-    return false;
-  }
-}
-
-/**
  * Try to load the cached static model2vec weights directly without importing
  * `@huggingface/transformers` or `onnxruntime-node`. Returns null on any
  * mismatch so `loadModel()` falls back cleanly to transformers.js.
@@ -208,7 +196,7 @@ function tryLoadStaticEmbedder(): Extract<LoadedEmbedder, { kind: 'static' }> | 
     fd = openSync(onnxPath, 'r');
     const header = new Uint8Array(ONNX_HEADER_PROBE_BYTES);
     const bytesRead = readSync(fd, header, 0, header.length, 0);
-    const matrix = locateOnnxEmbeddingMatrix(header.subarray(0, bytesRead), fileSize, tokenizer.vocabSize, config.hiddenDim);
+    const matrix = locateOnnxEmbeddingMatrix(header.subarray(0, bytesRead), fileSize, tokenizer.vocab.size, config.hiddenDim);
     if (matrix === null) {
       closeSync(fd);
       return null;
@@ -238,19 +226,23 @@ function tryLoadStaticEmbedder(): Extract<LoadedEmbedder, { kind: 'static' }> | 
  * Prefers the pure-TS static fast path when the model is already cached;
  * falls back to `@huggingface/transformers` otherwise.
  */
-async function loadModel(): Promise<ModelAvailabilityResult> {
+async function loadModel(): Promise<ModelLoadResult> {
   if (activeEmbedder !== null) {
-    return { ok: true };
+    return { ok: true, embedder: activeEmbedder };
   }
 
   const staticEmbedder = tryLoadStaticEmbedder();
   if (staticEmbedder !== null) {
     activeEmbedder = staticEmbedder;
     modelLoadCount++;
-    return { ok: true };
+    return { ok: true, embedder: staticEmbedder };
   }
 
   try {
+    // onnxruntime-node, imported by transformers.js, needs libstdc++ at
+    // runtime. Resolve it before the import: the loader reads LD_LIBRARY_PATH
+    // only at process start, and only the fallback path needs it.
+    ensureNativeLibraryPath();
     const { PreTrainedModel, AutoTokenizer } = await getTransformers();
     // transformers.js overloads these factories across every task, producing
     // union types large enough that TypeScript gives up (TS2590) before they
@@ -269,9 +261,10 @@ async function loadModel(): Promise<ModelAvailabilityResult> {
       dtype: 'fp32',
       session_options: { logSeverityLevel: 3 },
     })) as unknown as EmbeddingBagModel;
-    activeEmbedder = { kind: 'onnx', model, tokenizer };
+    const embedder: Extract<LoadedEmbedder, { kind: 'onnx' }> = { kind: 'onnx', model, tokenizer };
+    activeEmbedder = embedder;
     modelLoadCount++;
-    return { ok: true };
+    return { ok: true, embedder };
   } catch (err) {
     const errorMsg = err instanceof Error ? err.message : String(err);
     return { ok: false, error: `Failed to load local embedding model: ${errorMsg}${remedyFor(errorMsg)}` };
@@ -339,7 +332,7 @@ export async function ensureModelLoaded(): Promise<boolean> {
   }
 
   const result = await loadModel();
-  modelAvailabilityCache = result;
+  modelAvailabilityCache = result.ok ? { ok: true } : { ok: false, error: result.error };
   if (!result.ok) {
     failureCachedAt = Date.now();
   }
@@ -448,10 +441,7 @@ export async function embedLocal(text: string): Promise<Float32Array> {
     throw new Error(loadResult.error);
   }
 
-  const backend = activeEmbedder;
-  if (backend === null) {
-    throw new Error('Model loaded but backend is null (unexpected state)');
-  }
+  const backend = loadResult.embedder;
 
   try {
     return await match(backend)

@@ -36,9 +36,12 @@ export class LlmHttpError extends Error {
 }
 
 /**
- * Pure: whether a direct-endpoint failure indicates server saturation (timeout,
- * 5xx, 429 rate limit, 408 timeout, empty/reasoning-only response, network error)
- * rather than a client-side 4xx rejection of the request shape or credentials.
+ * Pure: whether a direct-endpoint failure counts toward endpoint saturation.
+ *
+ * Every failure that is not an `LlmHttpError` counts, including timeouts,
+ * network errors, empty/reasoning-only content, truncated output and malformed
+ * replies. An `LlmHttpError` counts for 5xx, 408 and 429; HTTP 4xx rejections
+ * of the request shape or credentials do not.
  *
  * Treating a 400 invalid_request_error as saturation suppressed subprocess
  * fallback to an unrelated provider (`claude -p`, `agy`) after 3 calls.
@@ -65,7 +68,7 @@ export class LlmEndpointSaturatedError extends Error {
   }
 }
 
-/** Why a provider refused a headless CLI call, as read from the CLI's stderr. */
+/** Why a provider refused a headless CLI call, as read from its reported failure output. */
 export type ProviderRefusal =
   | Readonly<{ kind: 'http-status'; status: number }>
   | Readonly<{ kind: 'unknown-provider' }>
@@ -89,15 +92,16 @@ export class LlmProviderRefusedError extends Error {
 const HTTP_REFUSAL = /^\s*(4\d\d)\b/m;
 
 /**
- * Pure: the refusal a headless CLI's stderr reports, or null when the failure
- * may be transient (a timeout, a connection error, a crashed extension).
+ * Pure: the refusal a headless CLI's reported failure output names, or null
+ * when the failure may be transient (a timeout, a connection error, a crashed
+ * extension).
  */
-export function providerRefusalIn(stderr: string): ProviderRefusal | null {
-  const status = HTTP_REFUSAL.exec(stderr)?.[1];
+export function providerRefusalIn(reported: string): ProviderRefusal | null {
+  const status = HTTP_REFUSAL.exec(reported)?.[1];
   if (status !== undefined && status !== '408') return { kind: 'http-status', status: Number(status) };
-  if (/Unknown provider "/.test(stderr)) return { kind: 'unknown-provider' };
-  if (/API key auth failed/.test(stderr)) return { kind: 'auth-failed' };
-  if (/model is not supported/i.test(stderr)) return { kind: 'model-unsupported' };
+  if (/Unknown provider "/.test(reported)) return { kind: 'unknown-provider' };
+  if (/API key auth failed|Invalid API key/i.test(reported)) return { kind: 'auth-failed' };
+  if (/model is not supported/i.test(reported)) return { kind: 'model-unsupported' };
   return null;
 }
 

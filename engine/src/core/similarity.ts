@@ -289,6 +289,16 @@ export function hybridSimilarity(
   return hybridSimilarityScored(tokensA, tokensB, embeddingA, embeddingB).score;
 }
 
+type EmbeddedMemory = Readonly<{
+  memory: Memory;
+  embedding: Float64Array | Float32Array;
+}>;
+
+type QueryScoring = Readonly<{
+  queryNorm: number;
+  matching: readonly EmbeddedMemory[];
+}>;
+
 /** Euclidean norm of a vector, precomputed once for a batch of cosine scores. */
 function vectorNorm(v: Float64Array | Float32Array): number {
   let sumSq = 0;
@@ -327,18 +337,32 @@ function cosineWithQueryNorm(
  * @param limit - Maximum results to return
  * @returns Sorted array of {memory, score} by similarity descending
  */
+/**
+ * Shared query preparation for both ranking functions: filter mismatched
+ * dimensions, distinguish no candidates (empty result) from an empty query
+ * vector (error), then compute the query norm once.
+ */
+function prepareQueryScoring(
+  candidates: readonly EmbeddedMemory[],
+  queryEmbedding: Float64Array | Float32Array,
+): QueryScoring | null {
+  const matching = filterMatchingDimensions(candidates, queryEmbedding);
+  if (matching.length === 0) return null;
+  if (queryEmbedding.length === 0) {
+    throw new Error('Cannot compute similarity for empty vectors');
+  }
+  return { queryNorm: vectorNorm(queryEmbedding), matching };
+}
+
 export function rankBySimilarity(
-  candidates: readonly { memory: Memory; embedding: Float64Array | Float32Array }[],
+  candidates: readonly EmbeddedMemory[],
   queryEmbedding: Float64Array | Float32Array,
   limit: number,
   minScore: number = 0
 ): readonly { memory: Memory; score: number }[] {
-  const matching = filterMatchingDimensions(candidates, queryEmbedding);
-  if (matching.length === 0) return [];
-  if (queryEmbedding.length === 0) {
-    throw new Error('Cannot compute similarity for empty vectors');
-  }
-  const queryNorm = vectorNorm(queryEmbedding);
+  const prepared = prepareQueryScoring(candidates, queryEmbedding);
+  if (prepared === null) return [];
+  const { queryNorm, matching } = prepared;
   const scored: { memory: Memory; score: number }[] = [];
   for (const { memory, embedding } of matching) {
     const score = cosineWithQueryNorm(queryEmbedding, queryNorm, embedding);
@@ -354,9 +378,9 @@ export function rankBySimilarity(
  * legacy/corrupt rows degrade recall gracefully instead of killing it.
  */
 function filterMatchingDimensions(
-  candidates: readonly { memory: Memory; embedding: Float64Array | Float32Array }[],
+  candidates: readonly EmbeddedMemory[],
   queryEmbedding: Float64Array | Float32Array
-): readonly { memory: Memory; embedding: Float64Array | Float32Array }[] {
+): readonly EmbeddedMemory[] {
   const matching = candidates.filter(
     ({ embedding }) => embedding.length === queryEmbedding.length
   );
@@ -413,19 +437,16 @@ export function queryCoverage(
  * @returns Sorted array of {memory, score} by fused score descending
  */
 export function rankByFusedSimilarity(
-  candidates: readonly { memory: Memory; embedding: Float64Array | Float32Array }[],
+  candidates: readonly EmbeddedMemory[],
   queryEmbedding: Float64Array | Float32Array,
   queryTokens: ReadonlySet<string>,
   limit: number,
   minScore: number = 0,
   keywordWeight: number = KEYWORD_OVERLAP_WEIGHT
 ): readonly { memory: Memory; score: number }[] {
-  const matching = filterMatchingDimensions(candidates, queryEmbedding);
-  if (matching.length === 0) return [];
-  if (queryEmbedding.length === 0) {
-    throw new Error('Cannot compute similarity for empty vectors');
-  }
-  const queryNorm = vectorNorm(queryEmbedding);
+  const prepared = prepareQueryScoring(candidates, queryEmbedding);
+  if (prepared === null) return [];
+  const { queryNorm, matching } = prepared;
   const scored: { memory: Memory; score: number }[] = [];
   for (const { memory, embedding } of matching) {
     const cosineScore = cosineWithQueryNorm(queryEmbedding, queryNorm, embedding);

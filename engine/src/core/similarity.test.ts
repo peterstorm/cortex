@@ -671,6 +671,11 @@ describe('rankBySimilarity', () => {
     expect(rankBySimilarity(candidates, query, 10)).toEqual([]);
   });
 
+  it('returns empty for an empty query when there are no candidates to score', () => {
+    expect(rankBySimilarity([], new Float32Array(0), 10)).toEqual([]);
+    expect(rankByFusedSimilarity([], new Float32Array(0), tokenize('x'), 10)).toEqual([]);
+  });
+
   it('applies minScore and limit', () => {
     const candidates = [
       { memory: makeRankMemory('hi', 'high'), embedding: new Float32Array([1, 0, 0]) },
@@ -683,6 +688,27 @@ describe('rankBySimilarity', () => {
     const limited = rankBySimilarity(candidates, query, 1, 0);
     expect(limited.length).toBe(1);
     expect(limited[0].memory.id).toBe('hi');
+  });
+
+  it('matches cosineSimilarity for non-unit query and candidate vectors', () => {
+    const nonUnitQuery = new Float64Array([2, 3, 4]);
+    const embedding = new Float64Array([5, 6, 7]);
+    const memory = makeRankMemory('m1', 'non-unit vectors');
+
+    const [result] = rankBySimilarity([{ memory, embedding }], nonUnitQuery, 10);
+
+    expect(result.score).toBeCloseTo(cosineSimilarity(nonUnitQuery, embedding), 10);
+  });
+
+  it('returns 0 for zero-norm query and zero-norm candidate instead of NaN', () => {
+    const zeroQuery = new Float64Array([0, 0, 0]);
+    const zeroEmbedding = new Float64Array([0, 0, 0]);
+    const memory = makeRankMemory('m1', 'zero vectors');
+    const candidates = [{ memory, embedding: zeroEmbedding }];
+
+    expect(rankBySimilarity(candidates, zeroQuery, 10)).toEqual([{ memory, score: 0 }]);
+    expect(rankBySimilarity(candidates, query, 10)).toEqual([{ memory, score: 0 }]);
+    expect(rankBySimilarity(candidates, zeroQuery, 10, 0.1)).toEqual([]);
   });
 });
 
@@ -828,5 +854,32 @@ describe('rankByFusedSimilarity', () => {
     const ranked = rankByFusedSimilarity(candidates, query, tokenize('valid embedding'), 10);
 
     expect(ranked.map(r => r.memory.id)).toEqual(['good']);
+  });
+
+  it('matches cosineSimilarity for non-unit query and candidate vectors', () => {
+    const nonUnitQuery = new Float64Array([2, 3, 4]);
+    const embedding = new Float64Array([5, 6, 7]);
+    const memory = makeRankMemory('m1', 'non-unit vectors');
+
+    const [result] = rankByFusedSimilarity(
+      [{ memory, embedding }],
+      nonUnitQuery,
+      tokenize('non-unit vectors'),
+      10,
+      0,
+      0,
+    );
+
+    expect(result.score).toBeCloseTo(cosineSimilarity(nonUnitQuery, embedding), 10);
+  });
+
+  it('returns a finite zero score for zero-norm query and candidate', () => {
+    const memory = makeRankMemory('m1', 'zero vectors');
+    const candidates = [{ memory, embedding: new Float64Array([0, 0, 0]) }];
+
+    expect(rankByFusedSimilarity(candidates, new Float64Array([0, 0, 0]), tokenize('zero'), 10))
+      .toEqual([{ memory, score: 0 }]);
+    expect(rankByFusedSimilarity(candidates, query, tokenize('zero'), 10))
+      .toEqual([{ memory, score: 0 }]);
   });
 });

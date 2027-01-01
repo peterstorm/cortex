@@ -113,20 +113,23 @@ const MAX_TZ_OFFSET_MS = 14 * 60 * 60 * 1000;
  * When `options.since` is provided, files whose `mtimeMs` predates
  * `since` (minus MAX_TZ_OFFSET_MS for timezone safety) are skipped before
  * reading: a transcript last written before then cannot have started on or
- * after `since`.
+ * after `since`. `since` is a branded `IsoDate`; null, undefined or an
+ * invalid runtime value disables the pre-filter.
  */
 export function readSessions(
   transcripts: readonly TranscriptFile[],
   warn: (line: string) => void,
   options: { readonly since?: IsoDate | null } = {},
 ): readonly ObservedSession[] {
-  const parsedSince = options.since != null ? Date.parse(`${options.since}T00:00:00Z`) : Number.NaN;
-  const minMtimeMs = Number.isFinite(parsedSince) ? parsedSince - MAX_TZ_OFFSET_MS : null;
+  const minMtimeMs =
+    options.since != null
+      ? Date.parse(`${options.since}T00:00:00Z`) - MAX_TZ_OFFSET_MS
+      : Number.NEGATIVE_INFINITY;
   const sessions: ObservedSession[] = [];
   for (const { harness, session: id, path: file } of transcripts) {
     let text: string;
     try {
-      if (minMtimeMs !== null && statSync(file).mtimeMs < minMtimeMs) continue;
+      if (statSync(file).mtimeMs < minMtimeMs) continue;
       text = readFileSync(file, 'utf8');
     } catch (err) {
       warn(`skipped ${file}: ${err instanceof Error ? err.message : String(err)}`);

@@ -38,6 +38,11 @@ describe('providerRefusalIn', () => {
       { kind: 'auth-failed' },
     ],
     [
+      'Claude Code rejecting an invalid API key',
+      'Error: Invalid API key · Please run /login',
+      { kind: 'auth-failed' },
+    ],
+    [
       'a Codex model the account may not use',
       "Codex error: The 'gpt-5.4-mini' model is not supported when using Codex with a ChatGPT account.",
       { kind: 'model-unsupported' },

@@ -279,9 +279,11 @@ function callFailure(refusal: ProviderRefusal | null, exitCode: number, reported
 async function runTextPrompt(args: readonly string[], prompt: string, timeoutMs: number, env: NodeJS.ProcessEnv): Promise<string> {
   const { exitCode, stdout, stderr } = await runHeadless(args, prompt, timeoutMs, env);
   if (exitCode !== 0) {
-    // claude -p often prints auth/rate-limit errors to stdout with empty stderr;
-    // fall back to stdout so failures are diagnosable and refusals are detected.
-    const reported = stderr.trim() !== '' ? stderr : stdout;
+    // claude -p often prints auth/rate-limit errors to stdout with empty stderr,
+    // and may put a diagnostic on stderr while the refusal lands on stdout.
+    // Join both non-empty streams so the failure is diagnosable and refusals
+    // are detected wherever they were printed.
+    const reported = [stderr.trim(), stdout.trim()].filter((part) => part.length > 0).join('\n');
     throw callFailure(providerRefusalIn(reported), exitCode, reported);
   }
   return stdout;

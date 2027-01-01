@@ -1,8 +1,10 @@
 /**
  * Make onnxruntime's native library loadable before anything tries to load it.
  *
- * Local embedding is cortex's ONLY embedding provider, and it reaches
- * onnxruntime-node through transformers.js. That native module links against
+ * Local embedding is cortex's ONLY embedding provider. Cached model2vec models
+ * load through the pure-TS static fast path with no native dependency; only
+ * when that cache cannot be loaded does `local-embed.ts` fall back to
+ * transformers.js and onnxruntime-node. That native module links against
  * libstdc++, which on a normal distribution sits on the default loader path and
  * on NixOS does not: it lives in a `/nix/store/...-gcc-<version>-lib/lib`
  * output that nothing puts on `LD_LIBRARY_PATH` for a process the user did not
@@ -10,6 +12,10 @@
  * cannot open shared object file`, and because callers degrade to Jaccard-only
  * similarity when the model will not load, it costs vectors rather than
  * crashing — the quiet kind of broken.
+ *
+ * The loader calls `ensureNativeLibraryPath()` immediately before importing
+ * transformers.js on that fallback path; hooks resolve the same path in bash
+ * before starting the engine so their embedding path stays one process.
  *
  * The two hook scripts already probed the store in bash. That covered the hook
  * path and nothing else: every documented direct invocation — `/remember`,
@@ -45,8 +51,10 @@ const DEFAULT_LIBRARY_DIRECTORIES = [
 ] as const;
 
 /**
- * Fast O(1) NixOS nix-ld fallback when `NIX_LD_LIBRARY_PATH` is unset.
- * Checked before scanning all `/nix/store` entries (~37k directories).
+ * Fast O(1) NixOS nix-ld fallback directories appended after
+ * `NIX_LD_LIBRARY_PATH`; probed when none of those directories holds a 64-bit
+ * `libstdc++.so.6`. Checked before scanning all `/nix/store` entries (~37k
+ * directories).
  */
 const NIX_LD_FALLBACK_DIRECTORIES = ['/run/current-system/sw/share/nix-ld/lib'] as const;
 

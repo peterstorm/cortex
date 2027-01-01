@@ -11,7 +11,7 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { withBunWhichUnavailable } from './llm-test-helpers.js';
+import { withBunSubprocessStub, withBunWhichUnavailable } from './llm-test-helpers.js';
 import {
   buildLlmInvocation,
   classifyEdges,
@@ -20,7 +20,7 @@ import {
   runLlmPromptDirect,
   type LlmPromptTransport,
 } from './claude-llm.js';
-import { LlmHttpError } from './llm-failure.js';
+import { LlmHttpError, LlmProviderRefusedError } from './llm-failure.js';
 
 const mockResolveOpenAiCompatEndpoint = vi.fn();
 const mockChatCompletionText = vi.fn();
@@ -43,6 +43,36 @@ const wrapperResponse = JSON.stringify({
 
 function transportReturning(text: string, direct: boolean): LlmPromptTransport {
   return async () => ({ text, direct });
+}
+
+const streamOf = (text: string) =>
+  new ReadableStream<Uint8Array>({
+    start(controller) {
+      if (text !== '') controller.enqueue(new TextEncoder().encode(text));
+      controller.close();
+    },
+  });
+
+/** Run the real direct path with no endpoint and a failing headless Claude stub. */
+async function failedHeadlessClaude(stdout: string, stderr: string): Promise<unknown> {
+  mockResolveOpenAiCompatEndpoint.mockReturnValue(null);
+  const prevBinary = process.env.CORTEX_LLM_BINARY;
+  process.env.CORTEX_LLM_BINARY = 'claude';
+  try {
+    return await withBunSubprocessStub({
+      which: () => '/fake/claude',
+      spawn: () => ({
+        stdin: { write: () => undefined, end: () => undefined },
+        stdout: streamOf(stdout),
+        stderr: streamOf(stderr),
+        exited: Promise.resolve(1),
+        kill: () => undefined,
+      }),
+    }, () => runLlmPromptDirect('prompt', 1000).catch((err: unknown) => err));
+  } finally {
+    if (prevBinary === undefined) delete process.env.CORTEX_LLM_BINARY;
+    else process.env.CORTEX_LLM_BINARY = prevBinary;
+  }
 }
 
 describe('classifyEdges transport routing', () => {
@@ -196,41 +226,23 @@ describe('classifyEdges transport routing', () => {
     }
   });
 
-  it('falls back to stdout when a headless CLI exits non-zero with empty stderr', async () => {
-    mockResolveOpenAiCompatEndpoint.mockReturnValue(null);
-    const prevBinary = process.env.CORTEX_LLM_BINARY;
-    process.env.CORTEX_LLM_BINARY = 'claude';
-    const bunGlobal = (globalThis as {
-      Bun?: {
-        which: (bin: string) => string | null;
-        spawn: (args: string[], opts: unknown) => unknown;
-      };
-    }).Bun!;
-    const originalWhich = bunGlobal.which;
-    const originalSpawn = bunGlobal.spawn;
-    const streamOf = (text: string) =>
-      new ReadableStream<Uint8Array>({
-        start(controller) {
-          if (text !== '') controller.enqueue(new TextEncoder().encode(text));
-          controller.close();
-        },
-      });
-    bunGlobal.which = () => '/fake/claude';
-    bunGlobal.spawn = (() => ({
-      stdin: { write: () => undefined, end: () => undefined },
-      stdout: streamOf('Error: Invalid API key · Please run /login'),
-      stderr: streamOf(''),
-      exited: Promise.resolve(1),
-      kill: () => undefined,
-    })) as unknown as typeof originalSpawn;
-    try {
-      await expect(runLlmPromptDirect('prompt', 1000)).rejects.toThrow(/Invalid API key/);
-    } finally {
-      if (prevBinary === undefined) delete process.env.CORTEX_LLM_BINARY;
-      else process.env.CORTEX_LLM_BINARY = prevBinary;
-      bunGlobal.which = originalWhich;
-      bunGlobal.spawn = originalSpawn;
+  it('falls back to stdout and classifies a refusal when the CLI exits non-zero with empty stderr', async () => {
+    const failure = await failedHeadlessClaude('Error: Invalid API key · Please run /login', '');
+    expect(failure).toBeInstanceOf(LlmProviderRefusedError);
+    expect((failure as Error).message).toMatch(/Invalid API key/);
+    if (failure instanceof LlmProviderRefusedError) {
+      expect(failure.refusal).toEqual({ kind: 'auth-failed' });
     }
+  });
+
+  it('keeps both stderr and stdout in a failed CLI diagnostic and detects a refusal in stdout', async () => {
+    const failure = await failedHeadlessClaude(
+      'Error: Invalid API key · Please run /login',
+      'extension warning before the refusal',
+    );
+    expect(failure).toBeInstanceOf(LlmProviderRefusedError);
+    expect((failure as Error).message).toContain('extension warning before the refusal');
+    expect((failure as Error).message).toContain('Invalid API key');
   });
 
   it('honors CORTEX_LLM_MAX_DIRECT_FAILURES to tighten the suppression threshold', async () => {
@@ -281,14 +293,6 @@ describe('classifyEdges transport routing', () => {
     mockResolveOpenAiCompatEndpoint.mockReturnValue(null);
     const prevBinary = process.env.CORTEX_LLM_BINARY;
     process.env.CORTEX_LLM_BINARY = 'claude';
-    const bunGlobal = (globalThis as {
-      Bun?: {
-        which: (bin: string) => string | null;
-        spawn: (args: string[], opts: unknown) => unknown;
-      };
-    }).Bun!;
-    const originalWhich = bunGlobal.which;
-    const originalSpawn = bunGlobal.spawn;
     const emptyStream = new ReadableStream<Uint8Array>({
       start(controller) {
         controller.close();
@@ -300,25 +304,26 @@ describe('classifyEdges transport routing', () => {
         controller.close();
       },
     });
-    bunGlobal.which = () => '/fake/llm-cli';
-    bunGlobal.spawn = (() => ({
-      stdin: { write: () => undefined, end: () => undefined },
-      stdout: stdoutStream,
-      stderr: emptyStream,
-      exited: Promise.resolve(0),
-      kill: () => undefined,
-    })) as unknown as typeof originalSpawn;
     const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
     try {
-      await expect(runLlmPromptDirect('prompt', 1000)).resolves.toEqual({
-        text: 'unbounded-fallback-output',
-        direct: false,
+      await withBunSubprocessStub({
+        which: () => '/fake/llm-cli',
+        spawn: () => ({
+          stdin: { write: () => undefined, end: () => undefined },
+          stdout: stdoutStream,
+          stderr: emptyStream,
+          exited: Promise.resolve(0),
+          kill: () => undefined,
+        }),
+      }, async () => {
+        await expect(runLlmPromptDirect('prompt', 1000)).resolves.toEqual({
+          text: 'unbounded-fallback-output',
+          direct: false,
+        });
       });
     } finally {
       if (prevBinary === undefined) delete process.env.CORTEX_LLM_BINARY;
       else process.env.CORTEX_LLM_BINARY = prevBinary;
-      bunGlobal.which = originalWhich;
-      bunGlobal.spawn = originalSpawn;
       stderr.mockRestore();
     }
   });

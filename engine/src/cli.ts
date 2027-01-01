@@ -125,8 +125,7 @@ import { installAgyPlugin, parseAgyInstallArgs, uninstallAgyPlugin } from './com
 import { describeEvalSet, type EvalCase, type EvalSettings } from './core/eval-set.js';
 import { renderReport } from './core/eval-rubric.js';
 import { getCurrentBranch } from './infra/git-context.js';
-import { disposeLocalModel, embedLocal, hasCachedStaticModel } from './infra/local-embed.js';
-import { ensureNativeLibraryPath } from './infra/native-library-path.js';
+import { disposeLocalModel, embedLocal } from './infra/local-embed.js';
 import { appendPromptRecallLog } from './infra/prompt-recall-log.js';
 
 // ============================================================================
@@ -433,10 +432,12 @@ async function handleRemember(args: string[]): Promise<CommandResult> {
     };
   }
 
-  // Pass args without cwd (and without the CLI-only --refresh-surface flag) to executeRemember.
-  const rawArgs = args.slice(1);
-  const refreshSurface = rawArgs.includes('--refresh-surface');
-  const rememberArgs = refreshSurface ? rawArgs.filter((arg) => arg !== '--refresh-surface') : rawArgs;
+  // args[1] is the memory content, never an option: only later args can be
+  // options, so a memory whose text is literally "--refresh-surface" survives.
+  const rawOptions = args.slice(2);
+  const optionArgs = rawOptions.filter((arg) => arg !== '--refresh-surface');
+  const refreshSurface = optionArgs.length !== rawOptions.length;
+  const rememberArgs = [args[1], ...optionArgs];
 
   return withProjectSession(args[0], 'Remember', async (session) => {
     const { project, projectDb, globalDb } = session;
@@ -1496,53 +1497,6 @@ type Subcommand = keyof typeof SUBCOMMANDS;
 
 const isSubcommand = (name: string): name is Subcommand => Object.hasOwn(SUBCOMMANDS, name);
 
-/**
- * Total table of which subcommands can invoke the local embedder.
- *
- * Non-embedding subcommands never load onnxruntime-node and therefore never
- * need NixOS `LD_LIBRARY_PATH` probing or process re-exec. Embedding
- * subcommands only need it when the pure-TS static model cache is absent.
- */
-const SUBCOMMAND_USES_EMBEDDINGS: Readonly<Record<Subcommand, boolean>> = {
-  extract: true,
-  'ingest-session': true,
-  generate: false,
-  recall: true,
-  remember: true,
-  'index-code': true,
-  forget: false,
-  consolidate: false,
-  dedupe: false,
-  lifecycle: false,
-  'ai-prune': false,
-  maintenance: false,
-  traverse: false,
-  inspect: false,
-  backfill: true,
-  'semantic-edges': false,
-  'load-surface': false,
-  'prompt-recall': true,
-  'entity-query': false,
-  eval: true,
-  'eval-recall': true,
-  'eval-turns': true,
-  'agy-install': false,
-  'agy-uninstall': false,
-};
-
-/**
- * Pure decision: whether this CLI invocation could load `onnxruntime-node`
- * and therefore needs NixOS `libstdc++` path resolution before running.
- */
-export function needsNativeLibraryPath(
-  subcommand: string | undefined,
-  staticModelCached: boolean,
-): boolean {
-  if (staticModelCached) return false;
-  if (subcommand === undefined || !isSubcommand(subcommand)) return false;
-  return SUBCOMMAND_USES_EMBEDDINGS[subcommand];
-}
-
 /** Process exit status for the CLI. */
 export type ExitCode = 0 | 1;
 
@@ -1570,15 +1524,6 @@ export function exitCodeFor(result: CommandResult): ExitCode {
  */
 async function main(): Promise<ExitCode> {
   const [subcommand, ...subcommandArgs] = process.argv.slice(2);
-
-  // Before any embedding subcommand runs, because the loader reads
-  // LD_LIBRARY_PATH once at process start: where onnxruntime's libstdc++ is
-  // off the default path, this re-runs the process with it and never returns.
-  // Skipped when the subcommand never embeds or when the pure-TS static model
-  // cache is present (zero libstdc++ dependency).
-  if (needsNativeLibraryPath(subcommand, hasCachedStaticModel())) {
-    ensureNativeLibraryPath();
-  }
 
   if (subcommand === undefined) {
     logError('Usage: cli.ts <subcommand> [args...]');

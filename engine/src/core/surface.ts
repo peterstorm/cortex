@@ -420,6 +420,19 @@ export function isPathLikeEntityName(name: string): boolean {
   return slashes === 1 && /\.[A-Za-z0-9]{1,5}$/.test(trimmed);
 }
 
+/**
+ * Whether an entity name is a named thing worth showing or prompting with:
+ * not a file-system path and not a command-line flag. Pure function.
+ *
+ * Extraction also records flags a transcript mentioned (`--gpus`, `-v`) as
+ * entities. A leading dash is not a name, and both the surface and the
+ * extraction prompt share this one rule.
+ */
+export function isNameableEntityName(name: string): boolean {
+  const trimmed = name.trim();
+  return !trimmed.startsWith('-') && !isPathLikeEntityName(trimmed);
+}
+
 /** When an entity was last learned about: its newest current fact. */
 function newestFactAt(profile: EntityProfile): string {
   return profile.currentFacts.reduce((newest, fact) => (fact.created_at > newest ? fact.created_at : newest), '');
@@ -428,7 +441,7 @@ function newestFactAt(profile: EntityProfile): string {
 /**
  * Choose which entities a surface shows. Pure function.
  *
- * Drops entities with no current fact and entities that are file paths, then
+ * Drops entities with no current fact, file paths and command-line flags, then
  * takes the most recently learned-about first. The order used to be whatever
  * the caller passed, which is alphabetical from the database: names starting
  * with `.` or `/` sort before every letter, so a project's surface showed the
@@ -442,7 +455,7 @@ export function selectSurfaceEntities(
   maxEntities: number
 ): readonly EntityProfile[] {
   return profiles
-    .filter((p) => p.currentFacts.length > 0 && !isPathLikeEntityName(p.entity.name))
+    .filter((p) => p.currentFacts.length > 0 && isNameableEntityName(p.entity.name))
     .map((profile) => ({ profile, newest: newestFactAt(profile) }))
     .sort(
       (a, b) =>

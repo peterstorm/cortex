@@ -3,7 +3,7 @@ import { chmodSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } 
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { Database } from 'bun:sqlite';
-import { parseIsoDate } from '../core/eval-set.js';
+import { parseIsoDate, type IsoDate } from '../core/eval-set.js';
 import { conversationTranscript } from '../infra/agy-home.js';
 import { allTranscripts, claudeCodeProjectDir, piProjectDir, projectTranscripts, readSessions, transcriptRoots } from './turn-observe.js';
 
@@ -196,6 +196,64 @@ describe('readSessions', () => {
     chmodSync(oldFile, 0o600);
     expect(sessions.map((s) => s.id)).toEqual(['new']);
     expect(warnings).toEqual([]);
+  });
+
+  test('the mtime pre-filter keeps the 14h boundary and files inside it, and skips older files', () => {
+    const dir = path.join(home, 'boundary');
+    mkdirSync(dir);
+    const body = [ccPrompt('first'), ccHook(recall(['- [gotcha] a']))].join('\n');
+    const sinceUtc = Date.parse('2026-12-01T00:00:00Z');
+    const fourteenHoursMs = 14 * 60 * 60 * 1000;
+    const files = [
+      { id: 'too-old', mtime: sinceUtc - fourteenHoursMs - 1 },
+      { id: 'boundary', mtime: sinceUtc - fourteenHoursMs },
+      { id: 'inside', mtime: sinceUtc - 13 * 60 * 60 * 1000 },
+    ].map(({ id, mtime }) => {
+      const file = path.join(dir, `${id}.jsonl`);
+      writeFileSync(file, body);
+      const date = new Date(mtime);
+      utimesSync(file, date, date);
+      return { harness: 'claude-code' as const, session: id, path: file };
+    });
+
+    const sessions = readSessions(files, noWarning, { since: parseIsoDate('2026-12-01') });
+
+    expect(sessions.map((s) => s.id)).toEqual(['boundary', 'inside']);
+  });
+
+  test('a null since disables the mtime pre-filter', () => {
+    const dir = path.join(home, 'null-since');
+    mkdirSync(dir);
+    const file = path.join(dir, 'old.jsonl');
+    writeFileSync(file, [ccPrompt('first'), ccHook(recall(['- [gotcha] a']))].join('\n'));
+    const oldDate = new Date('2000-01-01T00:00:00Z');
+    utimesSync(file, oldDate, oldDate);
+
+    const sessions = readSessions(
+      [{ harness: 'claude-code', session: 'old', path: file }],
+      noWarning,
+      { since: null },
+    );
+
+    expect(sessions.map((s) => s.id)).toEqual(['old']);
+  });
+
+  test('a since cast from a non-date at runtime disables the mtime pre-filter', () => {
+    const dir = path.join(home, 'invalid-since');
+    mkdirSync(dir);
+    const file = path.join(dir, 'old.jsonl');
+    writeFileSync(file, [ccPrompt('first'), ccHook(recall(['- [gotcha] a']))].join('\n'));
+    const oldDate = new Date('2000-01-01T00:00:00Z');
+    utimesSync(file, oldDate, oldDate);
+    const invalidSince = 'not-a-date' as IsoDate;
+
+    const sessions = readSessions(
+      [{ harness: 'claude-code', session: 'old', path: file }],
+      noWarning,
+      { since: invalidSince },
+    );
+
+    expect(sessions.map((s) => s.id)).toEqual(['old']);
   });
 
   test('a transcript that cannot be read is named and skipped', () => {
