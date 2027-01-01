@@ -10,7 +10,7 @@
  */
 
 import { describe, expect, it } from 'vitest';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { exitCodeFor } from './cli.js';
@@ -59,6 +59,72 @@ describe('cli - process exit status', () => {
       expect(result.status).toBe(0);
     },
     200_000,
+  );
+
+  it(
+    'refreshes the push surface in-process only when --refresh-surface is passed to remember',
+    () => {
+      const cwd = mkdtempSync(join(tmpdir(), 'cortex-remember-surface-'));
+      try {
+        const surfacePath = join(cwd, '.claude', 'cortex-memory.local.md');
+        const plain = runCli(
+          ['remember', cwd, 'PostgreSQL connection pool uses pgbouncer on port 6432', '--type=gotcha'],
+          { timeout: 60_000 },
+        );
+        expect(plain.status).toBe(0);
+        expect(existsSync(surfacePath)).toBe(false);
+
+        const refreshed = runCli(
+          ['remember', cwd, 'Nginx reverse proxy requires websocket upgrade headers', '--type=gotcha', '--refresh-surface'],
+          { timeout: 60_000 },
+        );
+        expect(refreshed.status).toBe(0);
+        expect(existsSync(surfacePath)).toBe(true);
+        expect(readFileSync(surfacePath, 'utf8')).toContain('websocket upgrade headers');
+      } finally {
+        rmSync(cwd, { recursive: true, force: true });
+      }
+    },
+    120_000,
+  );
+
+  it(
+    'treats a literal --refresh-surface memory text as content, not the flag',
+    () => {
+      const cwd = mkdtempSync(join(tmpdir(), 'cortex-remember-literal-'));
+      try {
+        const result = runCli(
+          ['remember', cwd, '--refresh-surface', '--type=gotcha'],
+          { timeout: 60_000 },
+        );
+        expect(result.status).toBe(0);
+        expect(result.stdout).toContain('Created memory:');
+        expect(existsSync(join(cwd, '.claude', 'cortex-memory.local.md'))).toBe(false);
+      } finally {
+        rmSync(cwd, { recursive: true, force: true });
+      }
+    },
+    120_000,
+  );
+
+  it(
+    'keeps the memory and exits 0 when --refresh-surface fails',
+    () => {
+      const cwd = mkdtempSync(join(tmpdir(), 'cortex-remember-surface-fail-'));
+      try {
+        writeFileSync(join(cwd, '.claude'), 'not a directory');
+        const result = runCli(
+          ['remember', cwd, 'Surface failure still saves the memory', '--type=gotcha', '--refresh-surface'],
+          { timeout: 60_000 },
+        );
+        expect(result.status).toBe(0);
+        expect(result.stdout).toContain('Created memory:');
+        expect(result.stderr).toContain('surface refresh failed');
+      } finally {
+        rmSync(cwd, { recursive: true, force: true });
+      }
+    },
+    120_000,
   );
 
   it('exits 1 for a failed command', () => {

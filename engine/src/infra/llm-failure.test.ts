@@ -1,8 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import fc from 'fast-check';
 import {
+  countsTowardEndpointSaturation,
   describeRefusal,
   LlmEndpointSaturatedError,
+  LlmHttpError,
   LlmProviderRefusedError,
   providerRefusalIn,
   stopsFurtherLlmCalls,
@@ -33,6 +35,11 @@ describe('providerRefusalIn', () => {
     [
       'an API key command that fails',
       'API key auth failed for provider desktop-vllm: Failed to resolve API key for provider "desktop-vllm" from shell command',
+      { kind: 'auth-failed' },
+    ],
+    [
+      'Claude Code rejecting an invalid API key',
+      'Error: Invalid API key · Please run /login',
       { kind: 'auth-failed' },
     ],
     [
@@ -120,5 +127,20 @@ describe('stopsFurtherLlmCalls', () => {
     ['nothing', undefined, false],
   ])('answers for %s', (_what, err, stops) => {
     expect(stopsFurtherLlmCalls(err)).toBe(stops);
+  });
+});
+
+describe('countsTowardEndpointSaturation', () => {
+  it.each([
+    ['HTTP 400 invalid request', new LlmHttpError(400, 'unsupported DeepSeek prompt option: thinking'), false],
+    ['HTTP 401 unauthorized', new LlmHttpError(401, 'unauthorized'), false],
+    ['HTTP 404 model not found', new LlmHttpError(404, 'not found'), false],
+    ['HTTP 408 request timeout', new LlmHttpError(408, 'timeout'), true],
+    ['HTTP 429 rate limit', new LlmHttpError(429, 'too many requests'), true],
+    ['HTTP 500 server error', new LlmHttpError(500, 'internal error'), true],
+    ['HTTP 503 service unavailable', new LlmHttpError(503, 'overloaded'), true],
+    ['a network or empty-content error', new Error('LLM API returned empty content'), true],
+  ])('classifies %s as saturation=%s', (_what, err, expected) => {
+    expect(countsTowardEndpointSaturation(err)).toBe(expected);
   });
 });

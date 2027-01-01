@@ -20,7 +20,7 @@
  *    - Parse response (pure)
  *    - Dedup (pure), insert, create similarity edges, record entity facts
  *    - Save the checkpoint at the chunk's end
- * 5. At the transcript's end: run lifecycle, invalidate the surface cache
+ * 5. At the transcript's end: invalidate the surface cache (lifecycle runs in maintenance)
  */
 
 import { createHash, randomUUID } from 'node:crypto';
@@ -66,15 +66,15 @@ import {
   upsertEntity,
   insertFact,
   getCurrentFacts,
+  getEntityProfilesWithCurrentFacts,
   supersedeFact,
-  getAllEntities,
 } from '../infra/db.js';
+import { selectSurfaceEntities } from '../core/surface.js';
 import { extractMemories, isClaudeLlmAvailable } from '../infra/claude-llm.js';
 import { stopsFurtherLlmCalls } from '../infra/llm-failure.js';
 import { resolveOpenAiCompatEndpoint } from '../infra/llm-client.js';
 import { getGitContext } from '../infra/git-context.js';
 import { acquireLock, releaseLock } from '../infra/lock.js';
-import { runLifecycle } from './lifecycle.js';
 import { invalidateSurfaceCache } from './generate.js';
 import {
   ACTIVE_COSINE_CALIBRATION,
@@ -587,16 +587,9 @@ export async function executeExtract(
       };
     }
 
-    // I/O: Run lifecycle (decay, archive, prune) — once after reaching EOF
-    try {
-      runLifecycle(projectDb);
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      logError(`Lifecycle failed: ${message}`);
-      // Non-fatal - continue
-    }
-
-    // I/O: Invalidate surface cache since new memories were extracted (FR-022)
+    // I/O: Invalidate surface cache since new memories were extracted (FR-022).
+    // Lifecycle (decay, archive, prune, vacuum, telemetry) runs in maintenance
+    // right after extraction+backfill, avoiding a redundant full-DB scan here.
     if (totalInserted > 0) {
       try {
         invalidateSurfaceCache(project.root);
@@ -950,18 +943,70 @@ export function computeEdgeCandidates(
   maxEdges: number = MAX_EDGES_PER_MEMORY,
   edgeBands: CosineEdgeBands | null = ACTIVE_COSINE_CALIBRATION?.edgeBands ?? null
 ): readonly EdgeCandidate[] {
-  const newTokens = tokenize(`${newMem.summary} ${newMem.content}`);
+  return edgeCandidatesAgainst(
+    newMem,
+    tokensOf(newMem),
+    existingMemories.map(tokenizeMemory),
+    maxEdges,
+    edgeBands,
+  );
+}
+
+/**
+ * Edge candidates for every memory in a batch against the same existing pool.
+ * Pure: pre-tokenizes the existing memories once and pairs each token set with
+ * its memory internally, so callers never pass parallel arrays that can drift.
+ *
+ * @param newMemories - Newly inserted memories
+ * @param existingMemories - Active memories to compare against
+ * @param maxEdges - Cap on edges per new memory (default MAX_EDGES_PER_MEMORY)
+ * @param edgeBands - Cosine edge bands, or null to classify on Jaccard
+ *   (default: the active model's)
+ * @returns One sorted, capped candidate list per new memory, in input order
+ */
+export function computeEdgeCandidatesForBatch(
+  newMemories: readonly Memory[],
+  existingMemories: readonly Memory[],
+  maxEdges: number = MAX_EDGES_PER_MEMORY,
+  edgeBands: CosineEdgeBands | null = ACTIVE_COSINE_CALIBRATION?.edgeBands ?? null,
+): readonly (readonly EdgeCandidate[])[] {
+  if (newMemories.length === 0 || existingMemories.length === 0) {
+    return newMemories.map(() => []);
+  }
+  const existing = existingMemories.map(tokenizeMemory);
+  return newMemories.map((newMem) =>
+    edgeCandidatesAgainst(newMem, tokensOf(newMem), existing, maxEdges, edgeBands)
+  );
+}
+
+interface TokenizedMemory {
+  readonly memory: Memory;
+  readonly tokens: ReadonlySet<string>;
+}
+
+const tokensOf = (memory: Memory): ReadonlySet<string> =>
+  tokenize(`${memory.summary} ${memory.content}`);
+
+const tokenizeMemory = (memory: Memory): TokenizedMemory => ({
+  memory,
+  tokens: tokensOf(memory),
+});
+
+function edgeCandidatesAgainst(
+  newMem: Memory,
+  newTokens: ReadonlySet<string>,
+  existing: readonly TokenizedMemory[],
+  maxEdges: number,
+  edgeBands: CosineEdgeBands | null,
+): readonly EdgeCandidate[] {
   // Vectors are compared only where cosine bands exist for them.
   const embeddingOf = (memory: Memory): Float32Array | null =>
     edgeBands === null ? null : memory.local_embedding;
   const newEmbedding = embeddingOf(newMem);
-
   const candidates: EdgeCandidate[] = [];
 
-  for (const existingMem of existingMemories) {
+  for (const { memory: existingMem, tokens: existingTokens } of existing) {
     if (newMem.id === existingMem.id) continue;
-
-    const existingTokens = tokenize(`${existingMem.summary} ${existingMem.content}`);
 
     const { score, method } = hybridSimilarityScored(
       newTokens, existingTokens, newEmbedding, embeddingOf(existingMem)
@@ -988,7 +1033,7 @@ export function computeEdgeCandidates(
  * I/O boundary - inserts edges into DB
  *
  * Space-aware classification + per-memory edge cap live in the pure core
- * (computeEdgeCandidates); this shell only persists the results (FR-061).
+ * (computeEdgeCandidatesForBatch); this shell only persists the results (FR-061).
  *
  * @param db - Database instance
  * @param newMemories - Newly inserted memories
@@ -1000,10 +1045,14 @@ export function computeSimilarityAndCreateEdges(
   newMemories: readonly Memory[],
   existingMemories: readonly Memory[]
 ): number {
+  if (newMemories.length === 0 || existingMemories.length === 0) return 0;
+
+  const candidatesByNew = computeEdgeCandidatesForBatch(newMemories, existingMemories);
   let edgeCount = 0;
 
-  for (const newMem of newMemories) {
-    for (const candidate of computeEdgeCandidates(newMem, existingMemories)) {
+  for (let i = 0; i < newMemories.length; i++) {
+    const newMem = newMemories[i];
+    for (const candidate of candidatesByNew[i]) {
       try {
         insertEdge(db, {
           source_id: newMem.id,
@@ -1225,21 +1274,13 @@ function processEntityFacts(
 
 /**
  * Build entity profiles from the project DB for injection into extraction prompt.
- * Skips entities with no current facts. Max 20 entities (prompt budget).
+ * Picks the 20 most recently learned-about nameable entities, in one SQL JOIN
+ * instead of alphabetical N+1 reads. The selector owns path and flag exclusion
+ * (see isNameableEntityName), so this stays a one-line projection.
  * I/O: Reads from database.
  */
 function buildKnownEntityProfiles(db: Database): readonly EntityProfile[] {
-  const entities = getAllEntities(db);
-  const profiles: EntityProfile[] = [];
-
-  for (const entity of entities) {
-    const facts = getCurrentFacts(db, entity.id);
-    if (facts.length === 0) continue;
-    profiles.push({ entity, currentFacts: facts, sourceMemories: [] });
-    if (profiles.length >= 20) break;
-  }
-
-  return profiles;
+  return selectSurfaceEntities(getEntityProfilesWithCurrentFacts(db), 20);
 }
 
 /** Whether a filesystem error says the path does not exist. */

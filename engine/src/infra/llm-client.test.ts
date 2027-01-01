@@ -11,6 +11,11 @@ import fc from 'fast-check';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as nodePath from 'node:path';
+import { withBunWhichUnavailable } from './llm-test-helpers.js';
+import {
+  resetConsecutiveDirectFailuresForTests,
+  runLlmPromptDirect,
+} from './claude-llm.js';
 import {
   resolveOpenAiCompatEndpoint,
   chatCompletionText,
@@ -22,8 +27,10 @@ import {
   parseEffortOverride,
   parseServedModelIds,
   reasoningEffortFor,
+  rejectedThinkingOption,
   thinkingCannotBeDisabled,
   THINKING_DISABLED_KWARGS,
+  withoutThinkingOption,
   type LlmEndpoint,
 } from './llm-client.js';
 
@@ -637,6 +644,46 @@ describe('chatCompletionText', () => {
       );
     });
   });
+
+  it('keeps a real HTTP 400 rejection out of endpoint saturation', async () => {
+    resetServedModelCheck();
+    resetConsecutiveDirectFailuresForTests();
+    withEnv({
+      CORTEX_LLM_API_URL: 'http://llm.example/v1',
+      CORTEX_LLM_API_KEY: 'secret',
+      CORTEX_LLM_MODEL: 'm',
+    });
+    const warn = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    try {
+      await withStubbedFetch(async (url) => {
+        if (String(url).endsWith('/models')) {
+          return new Response(JSON.stringify({ data: [{ id: 'm' }] }), { status: 200 });
+        }
+        return new Response(
+          JSON.stringify({ error: { message: 'invalid request' } }),
+          { status: 400 },
+        );
+      }, async () => {
+        await withBunWhichUnavailable(async () => {
+          for (let i = 0; i < 4; i++) {
+            await expect(runLlmPromptDirect('prompt', 1000)).rejects.toThrow(/CLI not found/);
+          }
+        });
+      });
+      expect(warn).not.toHaveBeenCalledWith(
+        expect.stringMatching(/saturated|consecutive direct-endpoint/),
+      );
+    } finally {
+      warn.mockRestore();
+      withEnv({
+        CORTEX_LLM_API_URL: undefined,
+        CORTEX_LLM_API_KEY: undefined,
+        CORTEX_LLM_MODEL: undefined,
+      });
+      resetConsecutiveDirectFailuresForTests();
+      resetServedModelCheck();
+    }
+  });
 });
 
 describe('thinkingCannotBeDisabled', () => {
@@ -1044,5 +1091,122 @@ describe('findServedModelMismatch', () => {
   it('names both sides when the requested model is not served', () => {
     expect(findServedModelMismatch('deepseek-v4-flash', ['qwen3.8-27b']))
       .toMatch(/deepseek-v4-flash.*qwen3\.8-27b/s);
+  });
+});
+
+describe('adaptive chat_template_kwargs negotiation', () => {
+  const endpoint: LlmEndpoint = { baseUrl: 'http://flare.example/v1', apiKey: 'secret', model: 'deepseek-v4.1-flash-1214-trellismx-tp2' };
+
+  beforeEach(() => {
+    resetServedModelCheck();
+  });
+
+  it('detects the rejected option name from an HTTP 400 error body', () => {
+    const flareBody = '{"error":{"type":"invalid_request_error","message":"unsupported DeepSeek prompt option: thinking","param":null,"code":"invalid_request_error"}}';
+    expect(rejectedThinkingOption(400, flareBody, THINKING_DISABLED_KWARGS)).toBe('thinking');
+    expect(rejectedThinkingOption(400, 'unknown option enable_thinking', THINKING_DISABLED_KWARGS)).toBe('enable_thinking');
+    expect(rejectedThinkingOption(500, flareBody, THINKING_DISABLED_KWARGS)).toBeNull();
+    expect(rejectedThinkingOption(400, flareBody, { enable_thinking: false })).toBeNull();
+    expect(withoutThinkingOption(THINKING_DISABLED_KWARGS, 'thinking')).toEqual({ enable_thinking: false });
+  });
+
+  const runWithRejectedKeys = async (
+    rejectedKeys: ReadonlySet<string>,
+    run: () => Promise<void>,
+  ): Promise<Array<Record<string, unknown>>> => {
+    const sentBodies: Array<Record<string, unknown>> = [];
+    const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    try {
+      await stubFetch(async (url, init) => {
+        if (String(url).endsWith('/models')) {
+          return new Response(JSON.stringify({ data: [{ id: endpoint.model }] }), { status: 200 });
+        }
+        const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        sentBodies.push(body);
+        const kwargs = body.chat_template_kwargs as Record<string, unknown> | undefined;
+        for (const key of rejectedKeys) {
+          if (kwargs && key in kwargs) {
+            return new Response(
+              JSON.stringify({ error: { type: 'invalid_request_error', message: `unsupported DeepSeek prompt option: ${key}` } }),
+              { status: 400 },
+            );
+          }
+        }
+        return new Response(JSON.stringify({ choices: [{ message: { content: '{"ok":true}' }, finish_reason: 'stop' }] }), { status: 200 });
+      }, run);
+    } finally {
+      stderr.mockRestore();
+    }
+    return sentBodies;
+  };
+
+  it('drops the rejected kwarg, retries once, and caches the accepted kwargs for later calls', async () => {
+    const sentBodies = await runWithRejectedKeys(new Set(['thinking']), async () => {
+      expect(await chatCompletionText(endpoint, 'first', { jsonMode: true })).toBe('{"ok":true}');
+      expect(await chatCompletionText(endpoint, 'second', { jsonMode: true })).toBe('{"ok":true}');
+    });
+
+    // Call 1 sends both -> 400 -> retries with enable_thinking only -> 200.
+    // Call 2 uses the cached kwargs straight away (only 3 completion requests total).
+    expect(sentBodies.map((b) => b.chat_template_kwargs)).toEqual([
+      { thinking: false, enable_thinking: false },
+      { enable_thinking: false },
+      { enable_thinking: false },
+    ]);
+  });
+
+  it('omits chat_template_kwargs completely if the server rejects every thinking key', async () => {
+    const sentBodies = await runWithRejectedKeys(new Set(['thinking', 'enable_thinking']), async () => {
+      expect(await chatCompletionText(endpoint, 'first')).toBe('{"ok":true}');
+    });
+
+    expect(sentBodies).toHaveLength(3);
+    expect(sentBodies[2]).not.toHaveProperty('chat_template_kwargs');
+  });
+
+  it('re-negotiates when the served model changes at the same baseUrl', async () => {
+    const now = vi.spyOn(Date, 'now');
+    const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    let served = endpoint.model;
+    const sentBodies: Array<Record<string, unknown>> = [];
+    try {
+      await stubFetch(async (url, init) => {
+        if (String(url).endsWith('/models')) {
+          return new Response(JSON.stringify({ data: [{ id: served }] }), { status: 200 });
+        }
+        const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        sentBodies.push(body);
+        const kwargs = body.chat_template_kwargs as Record<string, unknown> | undefined;
+        if (kwargs && 'thinking' in kwargs) {
+          return new Response(
+            JSON.stringify({ error: { message: 'unsupported DeepSeek prompt option: thinking' } }),
+            { status: 400 },
+          );
+        }
+        return new Response(
+          JSON.stringify({ choices: [{ message: { content: '{"ok":true}' }, finish_reason: 'stop' }] }),
+          { status: 200 },
+        );
+      }, async () => {
+        now.mockReturnValue(1_000_000);
+        await chatCompletionText(endpoint, 'first');
+        now.mockReturnValue(1_030_000);
+        await chatCompletionText(endpoint, 'second');
+        served = 'another-served-model';
+        now.mockReturnValue(1_061_000);
+        await chatCompletionText(endpoint, 'third');
+      });
+    } finally {
+      now.mockRestore();
+      stderr.mockRestore();
+    }
+
+    expect(sentBodies.map((body) => body.chat_template_kwargs)).toEqual([
+      { thinking: false, enable_thinking: false },
+      { enable_thinking: false },
+      { enable_thinking: false },
+      { thinking: false, enable_thinking: false },
+      { enable_thinking: false },
+    ]);
   });
 });

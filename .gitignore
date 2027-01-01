@@ -6,3 +6,4 @@ node_modules/
 
 # Loom standalone-review / remediation run evidence
 .claude/reviews/
+.loom/completion-reports/

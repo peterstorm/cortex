@@ -3,10 +3,11 @@
  * (memory extraction, edge classification).
  *
  * Replaces the `pi -p` / `claude -p` subprocess path when an OpenAI-compatible
- * endpoint is configured (e.g. the local vLLM server). Requests always disable
- * model thinking via chat_template_kwargs — structured extraction and
- * classification don't need hidden reasoning, and skipping it is ~30x faster
- * on reasoning models (a 2-pair classification drops from ~15s to ~0.5s).
+ * endpoint is configured (e.g. the local vLLM server). Requests try to disable
+ * model thinking via chat_template_kwargs (adapting when a server rejects a
+ * key) — structured extraction and classification don't need hidden reasoning,
+ * and skipping it is ~30x faster on reasoning models (a 2-pair classification
+ * drops from ~15s to ~0.5s).
  *
  * Two deployment realities shape the thinking-disabling here:
  *
@@ -52,6 +53,7 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { match } from 'ts-pattern';
+import { LlmHttpError } from './llm-failure.js';
 
 export interface LlmEndpoint {
   /** Base URL without trailing slash, no /chat/completions suffix. */
@@ -379,19 +381,64 @@ export function findServedModelMismatch(
 const SERVED_MODEL_CHECK_TIMEOUT_MS = 2000;
 const SERVED_MODELS_TTL_MS = 60_000;
 
+/**
+ * Pure: when a server rejects one of the thinking-disable kwargs with HTTP 400
+ * (for example Flare 0.8.0 DeepSeek returning `unsupported DeepSeek prompt
+ * option: thinking`), return the rejected key name so the caller can drop it
+ * and retry. The caller repeats while the 400 names another sent key. Returns
+ * null for any other error.
+ */
+export function rejectedThinkingOption(
+  status: number,
+  detail: string,
+  sent: Readonly<Record<string, boolean>>,
+): string | null {
+  if (status !== 400) return null;
+  // Check longer keys first so a substring key cannot shadow a longer option name.
+  const keys = Object.keys(sent).sort((a, b) => b.length - a.length);
+  for (const key of keys) {
+    const pattern = new RegExp(
+      `(?:unsupported|unknown|unexpected|unrecognized|invalid)[^\\n]{0,60}\\b${key}\\b` +
+        `|\\b${key}\\b[^\\n]{0,40}(?:not supported|unsupported|unknown|unexpected|unrecognized)`,
+      'i',
+    );
+    if (pattern.test(detail)) return key;
+  }
+  return null;
+}
+
+/** Pure: copy `kwargs` without `rejected`. */
+export function withoutThinkingOption(
+  kwargs: Readonly<Record<string, boolean>>,
+  rejected: string,
+): Readonly<Record<string, boolean>> {
+  return Object.fromEntries(Object.entries(kwargs).filter(([key]) => key !== rejected));
+}
+
 type ServedProbe = Readonly<{ at: number; ids: Promise<readonly string[]> }>;
 const servedProbes = new Map<string, ServedProbe>();
+const acceptedThinkingKwargs = new Map<string, Readonly<Record<string, boolean>>>();
+
+/**
+ * Negotiated kwargs belong to the same (baseUrl, requested model, served model
+ * set) fact they were learned for. When the probe reports a different served
+ * set the key changes and the next call re-negotiates from the full defaults.
+ */
+function thinkingKwargsCacheKey(endpoint: LlmEndpoint, served: readonly string[]): string {
+  return JSON.stringify([endpoint.baseUrl, endpoint.model, [...served].sort()]);
+}
 let servedModelCheckDone = false;
 const warnedEffortOverrides = new Set<string>();
 
 /**
- * Test/reset hook: the one-shot warn guard, the probe cache and the reported
- * overrides are process state; tests that exercise them twice in a row need a
- * way to re-arm them.
+ * Test/reset hook: the one-shot warn guard, the probe cache, adapted kwargs
+ * and the reported overrides are process state; tests that exercise them twice
+ * in a row need a way to re-arm them.
  */
 export function resetServedModelCheck(): void {
   servedModelCheckDone = false;
   servedProbes.clear();
+  acceptedThinkingKwargs.clear();
   warnedEffortOverrides.clear();
 }
 
@@ -471,10 +518,12 @@ export async function backgroundThinking(endpoint: LlmEndpoint): Promise<Backgro
 
 /**
  * Run a single chat completion and return the assistant's text content.
- * Always disables thinking (THINKING_DISABLED_KWARGS, both known conventions)
- * and, when the model answering has no thinking off-switch (GLM), also bounds
- * its reasoning with `reasoning_effort` and `thinking_token_budget` (see
- * reasoningEffortFor and completionBudget). `maxTokens` is the ANSWER's budget.
+ * Sends chat_template_kwargs to disable thinking under both known conventions;
+ * if an HTTP 400 names a sent key, drops that key and retries, omitting
+ * `chat_template_kwargs` entirely when no key remains. When the model answering
+ * has no thinking off-switch (GLM), also bounds its reasoning with
+ * `reasoning_effort` and `thinking_token_budget` (see reasoningEffortFor and
+ * completionBudget). `maxTokens` is the ANSWER's budget.
  *
  * @throws Error on HTTP/network/empty-content failures — callers decide
  *         whether to fall back to the subprocess path.
@@ -528,6 +577,41 @@ export function parseCompletionReply(payload: unknown): CompletionReply {
   };
 }
 
+function buildCompletionBody(
+  model: string,
+  prompt: string,
+  budget: CompletionBudget,
+  effort: ReasoningEffort | undefined,
+  kwargs: Readonly<Record<string, boolean>>,
+  options: Pick<ChatCompletionOptions, 'jsonMode' | 'jsonSchema' | 'temperature'>,
+): Record<string, unknown> {
+  const body: Record<string, unknown> = {
+    model,
+    messages: [{ role: 'user', content: prompt }],
+    max_tokens: budget.maxTokens,
+    temperature: options.temperature ?? 0,
+    stream: false,
+    ...(Object.keys(kwargs).length > 0 ? { chat_template_kwargs: { ...kwargs } } : {}),
+    ...(effort === undefined ? {} : { reasoning_effort: effort }),
+    ...(budget.kind === 'reasoning-bounded' ? { thinking_token_budget: budget.thinkingTokens } : {}),
+  };
+  if (options.jsonSchema) {
+    // Request strict schema-guided decoding where the provider supports it;
+    // callers still parse defensively because provider compliance can vary.
+    body.response_format = {
+      type: 'json_schema',
+      json_schema: {
+        name: 'structured_output',
+        schema: options.jsonSchema,
+        strict: true,
+      },
+    };
+  } else if (options.jsonMode) {
+    body.response_format = { type: 'json_object' };
+  }
+  return body;
+}
+
 /**
  * chatCompletionText's contract, plus the reported model and token usage —
  * what an evaluation records to keep its runs comparable.
@@ -554,31 +638,8 @@ export async function chatCompletion(
   const effort = reasoningEffortFor(answeringModels(endpoint.model, served), readEffortOverride());
   const budget = completionBudget(maxTokens, effort);
 
-  const body: Record<string, unknown> = {
-    model: endpoint.model,
-    messages: [{ role: 'user', content: prompt }],
-    max_tokens: budget.maxTokens,
-    temperature,
-    stream: false,
-    chat_template_kwargs: { ...THINKING_DISABLED_KWARGS },
-    ...(effort === undefined ? {} : { reasoning_effort: effort }),
-    ...(budget.kind === 'reasoning-bounded' ? { thinking_token_budget: budget.thinkingTokens } : {}),
-  };
-  if (options.jsonSchema) {
-    // Request strict schema-guided decoding where the provider supports it;
-    // callers still parse defensively because provider compliance can vary.
-    body.response_format = {
-      type: 'json_schema',
-      json_schema: {
-        name: 'structured_output',
-        schema: options.jsonSchema,
-        strict: true,
-      },
-    };
-  } else if (jsonMode) {
-    body.response_format = { type: 'json_object' };
-  }
-
+  const thinkingKey = thinkingKwargsCacheKey(endpoint, served);
+  let thinkingKwargs = acceptedThinkingKwargs.get(thinkingKey) ?? THINKING_DISABLED_KWARGS;
   const controller = new AbortController();
   const effectiveTimeoutMs = timeoutMs;
   const timer = setTimeout(
@@ -586,19 +647,35 @@ export async function chatCompletion(
     effectiveTimeoutMs,
   );
   try {
-    const response = await fetch(`${endpoint.baseUrl}/chat/completions`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${endpoint.apiKey}`,
-      },
-      body: JSON.stringify(body),
-      signal: controller.signal,
-    });
+    let response: Response;
+    for (;;) {
+      const body = buildCompletionBody(endpoint.model, prompt, budget, effort, thinkingKwargs, {
+        jsonMode,
+        jsonSchema: options.jsonSchema,
+        temperature,
+      });
+      response = await fetch(`${endpoint.baseUrl}/chat/completions`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${endpoint.apiKey}`,
+        },
+        body: JSON.stringify(body),
+        signal: controller.signal,
+      });
 
-    if (!response.ok) {
+      if (response.ok) break;
       const detail = await response.text().catch(() => '');
-      throw new Error(`LLM API ${response.status}: ${detail.slice(0, 300)}`);
+      const rejected = rejectedThinkingOption(response.status, detail, thinkingKwargs);
+      if (rejected === null) {
+        throw new LlmHttpError(response.status, detail);
+      }
+      thinkingKwargs = withoutThinkingOption(thinkingKwargs, rejected);
+      acceptedThinkingKwargs.set(thinkingKey, thinkingKwargs);
+      process.stderr.write(
+        `[cortex:llm] INFO: endpoint ${endpoint.baseUrl} rejected chat_template_kwargs.${rejected}; ` +
+          `retrying with ${JSON.stringify(thinkingKwargs)}\n`,
+      );
     }
 
     const payload: unknown = await response.json();
@@ -613,7 +690,7 @@ export async function chatCompletion(
       if (reasoning !== undefined && reasoning.trim().length > 0) {
         throw new Error(
           'LLM API returned only reasoning_content (content empty): the served model is thinking and ' +
-            `ignored chat_template_kwargs ${JSON.stringify(THINKING_DISABLED_KWARGS)}; check which model ` +
+            `ignored chat_template_kwargs ${JSON.stringify(thinkingKwargs)}; check which model ` +
             'is actually loaded at the endpoint (routing servers serve whatever weights are loaded ' +
             'regardless of the requested name) and how its chat template names the thinking switch; ' +
             'a model with no thinking switch needs CORTEX_LLM_REASONING_EFFORT=low to bound its reasoning'

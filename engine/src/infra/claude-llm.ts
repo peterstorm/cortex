@@ -29,7 +29,13 @@ import { extractJsonSlice } from '../core/json-utils.js';
 import { markedAsExtractionChild } from '../core/extraction-marker.js';
 import { resolveOpenAiCompatEndpoint, chatCompletionText, backgroundThinking, type BackgroundThinking } from './llm-client.js';
 import { AGY_DEFAULT_MODEL, AGY_MAX_PROMPT_BYTES, agyLlmArgs, agyRefusalIn, forgetAgyConversation, parseAgyAnswer, prepareAgyWorkdir } from './agy-llm.js';
-import { LlmEndpointSaturatedError, LlmProviderRefusedError, providerRefusalIn, type ProviderRefusal } from './llm-failure.js';
+import {
+  countsTowardEndpointSaturation,
+  LlmEndpointSaturatedError,
+  LlmProviderRefusedError,
+  providerRefusalIn,
+  type ProviderRefusal,
+} from './llm-failure.js';
 import { readFileSync } from 'node:fs';
 
 const EXTRACTION_TIMEOUT_MS = 90_000;
@@ -82,6 +88,7 @@ export type EdgeClassificationOutcome =
 const PI_EXTRACTION_MODELS: Readonly<Record<string, string>> = {
   anthropic: 'claude-haiku-4-5',
   google: 'gemini-3.1-flash-lite',
+  'google-ai-ultra': 'gemini-3.5-flash-lite',
   'google-vertex': 'gemini-3.1-flash-lite',
   openai: 'gpt-5.4-mini',
   'openai-codex': 'gpt-5.4-mini',
@@ -271,7 +278,14 @@ function callFailure(refusal: ProviderRefusal | null, exitCode: number, reported
 /** One call through `claude -p` or `pi -p`, which print the answer as it is. */
 async function runTextPrompt(args: readonly string[], prompt: string, timeoutMs: number, env: NodeJS.ProcessEnv): Promise<string> {
   const { exitCode, stdout, stderr } = await runHeadless(args, prompt, timeoutMs, env);
-  if (exitCode !== 0) throw callFailure(providerRefusalIn(stderr), exitCode, stderr);
+  if (exitCode !== 0) {
+    // claude -p often prints auth/rate-limit errors to stdout with empty stderr,
+    // and may put a diagnostic on stderr while the refusal lands on stdout.
+    // Join both non-empty streams so the failure is diagnosable and refusals
+    // are detected wherever they were printed.
+    const reported = [stderr.trim(), stdout.trim()].filter((part) => part.length > 0).join('\n');
+    throw callFailure(providerRefusalIn(reported), exitCode, reported);
+  }
   return stdout;
 }
 
@@ -480,29 +494,36 @@ async function runLlmPromptDirectUnbounded(
       consecutiveDirectFailures = 0;
       return { text, direct: true };
     } catch (err) {
-      consecutiveDirectFailures++;
-      const count = consecutiveDirectFailures;
-      const recurrence = count === 1 ? '' : ` (${count} consecutive direct-endpoint failures)`;
       const failureDetail = (err as Error).message ?? err;
-      const threshold = getDirectFailureFallbackThreshold(process.env);
-      if (count >= threshold) {
-        // The direct endpoint keeps failing: the server is saturated or
-        // misconfigured. Spawning `claude -p` / `pi -p` here would start full
-        // agent loops that consume even more of the same saturated capacity,
-        // so fail now and let the caller defer (edges stay unmarked,
-        // checkpoints stay put, the next run retries).
+      if (countsTowardEndpointSaturation(err)) {
+        consecutiveDirectFailures++;
+        const count = consecutiveDirectFailures;
+        const recurrence = count === 1 ? '' : ` (${count} consecutive direct-endpoint failures)`;
+        const threshold = getDirectFailureFallbackThreshold(process.env);
+        if (count >= threshold) {
+          // The direct endpoint keeps failing: the server is saturated or
+          // misconfigured. Spawning `claude -p` / `pi -p` here would start full
+          // agent loops that consume even more of the same saturated capacity,
+          // so fail now and let the caller defer (edges stay unmarked,
+          // checkpoints stay put, the next run retries).
+          process.stderr.write(
+            `[cortex:llm] ERROR: direct LLM call failed (${failureDetail})${recurrence}; ` +
+              `suppressing ${getLlmBinary(process.env)} subprocess fallback after ${threshold} consecutive ` +
+              `failure(s) — deferring work to the next run instead of escalating load ` +
+              `(adjust CORTEX_LLM_MAX_DIRECT_FAILURES to change the threshold)\n`
+          );
+          throw new LlmEndpointSaturatedError(count);
+        }
         process.stderr.write(
-          `[cortex:llm] ERROR: direct LLM call failed (${failureDetail})${recurrence}; ` +
-            `suppressing ${getLlmBinary(process.env)} subprocess fallback after ${threshold} consecutive ` +
-            `failure(s) — deferring work to the next run instead of escalating load ` +
-            `(adjust CORTEX_LLM_MAX_DIRECT_FAILURES to change the threshold)\n`
+          `[cortex:llm] WARNING: direct LLM call failed (${failureDetail})${recurrence}; ` +
+            `falling back to ${getLlmBinary(process.env)} subprocess\n`
         );
-        throw new LlmEndpointSaturatedError(count);
+      } else {
+        process.stderr.write(
+          `[cortex:llm] WARNING: direct LLM call rejected (${failureDetail}); ` +
+            `falling back to ${getLlmBinary(process.env)} subprocess\n`
+        );
       }
-      process.stderr.write(
-        `[cortex:llm] WARNING: direct LLM call failed (${failureDetail})${recurrence}; ` +
-          `falling back to ${getLlmBinary(process.env)} subprocess\n`
-      );
     }
   }
   // The fallback runs a whole agent loop, so it must not hand a model that has

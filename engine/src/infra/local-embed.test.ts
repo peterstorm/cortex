@@ -4,25 +4,273 @@
  * Handles cases where model may/may not be available in test environment.
  */
 
-import { describe, it, expect, beforeEach, afterAll, vi } from 'vitest';
-import { LOCAL_EMBEDDING_DIMENSIONS } from '../config.js';
+import { describe, it, expect, beforeEach, afterEach, afterAll, vi } from 'vitest';
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { LOCAL_EMBEDDING_DIMENSIONS, LOCAL_EMBED_MODEL } from '../config.js';
+import { normalizeL2 } from '../core/static-embed.js';
 import {
   embedLocal,
   isLocalModelAvailable,
   ensureModelLoaded,
   resetLocalEmbedCache,
   disposeLocalModel,
+  getLocalModelLoadCount,
+  getLocalEmbedBackendKind,
 } from './local-embed';
+
+const mockEnsureNativeLibraryPath = vi.fn();
+vi.mock('./native-library-path.js', () => ({
+  ensureNativeLibraryPath: () => mockEnsureNativeLibraryPath(),
+}));
+
+const mockPreTrainedModel = {
+  from_pretrained: vi.fn(async () =>
+    Object.assign(
+      vi.fn(async () => ({
+        embedding: { data: new Float32Array(LOCAL_EMBEDDING_DIMENSIONS).fill(1) },
+      })),
+      { dispose: vi.fn(async () => {}) },
+    )),
+};
+const mockAutoTokenizer = {
+  from_pretrained: vi.fn(async () => vi.fn(async () => ({ input_ids: [1, 2] }))),
+};
+vi.mock('@huggingface/transformers', () => ({
+  PreTrainedModel: mockPreTrainedModel,
+  AutoTokenizer: mockAutoTokenizer,
+  Tensor: class { constructor(..._args: unknown[]) {} },
+}));
+
+const originalTransformersCache = Bun.env.TRANSFORMERS_CACHE;
+const fixtureCaches: string[] = [];
+
+function makeCacheRoot(): string {
+  const root = mkdtempSync(join(tmpdir(), 'cortex-static-cache-'));
+  fixtureCaches.push(root);
+  return root;
+}
+
+/** Invoke the pre-dispatch preparation through the module namespace so a base
+ * revision without it fails this test by assertion, not by module loading. */
+async function prepareRuntime(): Promise<void> {
+  const module = await import('./local-embed');
+  expect(typeof module.prepareLocalEmbeddingRuntime).toBe('function');
+  module.prepareLocalEmbeddingRuntime();
+}
+
+/** Protobuf varint for a non-negative integer. */
+function varint(n: number): number[] {
+  const out: number[] = [];
+  let value = n;
+  while (value >= 0x80) {
+    out.push((value & 0x7f) | 0x80);
+    value = Math.floor(value / 128);
+  }
+  out.push(value);
+  return out;
+}
+
+/**
+ * Write a tiny static model2vec cache under `cacheRoot` with a 5-token vocab
+ * and a 512-column Float32 matrix. Row 2 is alpha [2, 0, ...], row 3 is beta
+ * [0, 1, ...], row 4 is gamma [0, 0, 3, ...], and row 1 (UNK) is [0, 0, 0, 1, ...].
+ */
+function writeStaticFixture(
+  cacheRoot: string,
+  options: Readonly<{ tokenizerInvalid?: boolean; matrixInvalid?: boolean }> = {},
+): string {
+  const dir = join(cacheRoot, LOCAL_EMBED_MODEL);
+  mkdirSync(join(dir, 'onnx'), { recursive: true });
+  writeFileSync(join(dir, 'config.json'), JSON.stringify({
+    model_type: 'model2vec',
+    architectures: ['StaticModel'],
+    hidden_dim: LOCAL_EMBEDDING_DIMENSIONS,
+    normalize: true,
+  }));
+  writeFileSync(
+    join(dir, 'tokenizer.json'),
+    options.tokenizerInvalid
+      ? JSON.stringify({ model: {} })
+      : JSON.stringify({
+          normalizer: {
+            type: 'BertNormalizer',
+            clean_text: true,
+            handle_chinese_chars: true,
+            strip_accents: null,
+            lowercase: true,
+          },
+          pre_tokenizer: { type: 'BertPreTokenizer' },
+          added_tokens: [
+            { id: 0, content: '[PAD]', special: true },
+            { id: 1, content: '[UNK]', special: true },
+          ],
+          model: {
+            type: 'WordPiece',
+            unk_token: '[UNK]',
+            continuing_subword_prefix: '##',
+            max_input_chars_per_word: 20,
+            vocab: { '[PAD]': 0, '[UNK]': 1, alpha: 2, beta: 3, gamma: 4 },
+          },
+        }),
+  );
+
+  const rows = 5;
+  const cols = LOCAL_EMBEDDING_DIMENSIONS;
+  const weights = new Float32Array(rows * cols);
+  weights[1 * cols + 3] = 1; // [UNK]
+  weights[2 * cols + 0] = 2; // alpha
+  weights[3 * cols + 1] = 1; // beta
+  weights[4 * cols + 2] = 3; // gamma
+
+  const matrixBytes = rows * cols * 4;
+  const nameBytes = Array.from(new TextEncoder().encode('embedding_bag.weight'));
+  const dataType = options.matrixInvalid ? 10 : 1;
+  const tensorPrefix = [
+    0x08, ...varint(rows),
+    0x08, ...varint(cols),
+    0x10, ...varint(dataType),
+    0x42, ...varint(nameBytes.length), ...nameBytes,
+    0x4a, ...varint(matrixBytes),
+  ];
+  const tensorTotalLen = tensorPrefix.length + matrixBytes;
+  const graphPrefix = [0x2a, ...varint(tensorTotalLen), ...tensorPrefix];
+  const graphTotalLen = graphPrefix.length + matrixBytes;
+  const header = Buffer.from([
+    0x08, 0x0a,
+    0x3a, ...varint(graphTotalLen),
+    ...graphPrefix,
+  ]);
+  writeFileSync(
+    join(dir, 'onnx', 'model.onnx'),
+    Buffer.concat([header, Buffer.from(weights.buffer, weights.byteOffset, weights.byteLength)]),
+  );
+  return dir;
+}
 
 describe('local-embed', () => {
   beforeEach(async () => {
     // Reset cache before each test for isolation
     await resetLocalEmbedCache();
+    mockEnsureNativeLibraryPath.mockReset();
+  });
+
+  afterEach(async () => {
+    await resetLocalEmbedCache();
+    if (originalTransformersCache === undefined) delete Bun.env.TRANSFORMERS_CACHE;
+    else Bun.env.TRANSFORMERS_CACHE = originalTransformersCache;
+    for (const root of fixtureCaches.splice(0)) {
+      rmSync(root, { recursive: true, force: true });
+    }
+    mockEnsureNativeLibraryPath.mockReset();
   });
 
   afterAll(async () => {
     // Dispose ONNX pipeline to prevent Bun C++ teardown crash
     await disposeLocalModel();
+  });
+
+  describe('static backend fast path', () => {
+    it('loads a cached static fixture and returns the pooled, L2-normalized vector', async () => {
+      const cacheRoot = makeCacheRoot();
+      writeStaticFixture(cacheRoot);
+      Bun.env.TRANSFORMERS_CACHE = cacheRoot;
+
+      expect(await ensureModelLoaded()).toBe(true);
+      expect(getLocalEmbedBackendKind()).toBe('static');
+      expect(mockEnsureNativeLibraryPath).not.toHaveBeenCalled();
+
+      const actual = await embedLocal('alpha beta');
+      expect(actual).toBeInstanceOf(Float32Array);
+      expect(actual.length).toBe(LOCAL_EMBEDDING_DIMENSIONS);
+      expect(actual[0]).toBeCloseTo(2 / Math.sqrt(5), 6);
+      expect(actual[1]).toBeCloseTo(1 / Math.sqrt(5), 6);
+      expect(actual[2]).toBeCloseTo(0, 6);
+      const expectedTail = normalizeL2(new Float32Array([2, 1]))!;
+      expect(actual[0]).toBeCloseTo(expectedTail[0], 6);
+      expect(actual[1]).toBeCloseTo(expectedTail[1], 6);
+
+      let normSq = 0;
+      for (const v of actual) normSq += v * v;
+      expect(Math.sqrt(normSq)).toBeCloseTo(1, 6);
+    });
+
+    it('prepares a usable static cache without resolving the native library', async () => {
+      const cacheRoot = makeCacheRoot();
+      writeStaticFixture(cacheRoot);
+      Bun.env.TRANSFORMERS_CACHE = cacheRoot;
+
+      await prepareRuntime();
+
+      expect(getLocalEmbedBackendKind()).toBe('static');
+      expect(mockEnsureNativeLibraryPath).not.toHaveBeenCalled();
+      expect(await ensureModelLoaded()).toBe(true);
+      expect(getLocalModelLoadCount()).toBe(1);
+    });
+
+    it.each([
+      ['an invalid tokenizer', { tokenizerInvalid: true }],
+      ['an unlocatable ONNX matrix', { matrixInvalid: true }],
+    ] as const)('resolves the native library before dispatch when the static cache is unusable (%s)', async (_label, options) => {
+      const cacheRoot = makeCacheRoot();
+      writeStaticFixture(cacheRoot, options);
+      Bun.env.TRANSFORMERS_CACHE = cacheRoot;
+
+      await prepareRuntime();
+
+      expect(mockEnsureNativeLibraryPath).toHaveBeenCalledTimes(1);
+      expect(getLocalEmbedBackendKind()).toBeNull();
+    });
+
+    it('leaves an already loaded ONNX backend alone', async () => {
+      const cacheRoot = makeCacheRoot();
+      writeStaticFixture(cacheRoot, { tokenizerInvalid: true });
+      Bun.env.TRANSFORMERS_CACHE = cacheRoot;
+      expect(await ensureModelLoaded()).toBe(true);
+      expect(getLocalEmbedBackendKind()).toBe('onnx');
+      expect(mockEnsureNativeLibraryPath).toHaveBeenCalledTimes(1);
+
+      await prepareRuntime();
+
+      expect(mockEnsureNativeLibraryPath).toHaveBeenCalledTimes(1);
+      expect(getLocalModelLoadCount()).toBe(1);
+    });
+
+    it.each([
+      ['an invalid tokenizer', { tokenizerInvalid: true }],
+      ['an unlocatable ONNX matrix', { matrixInvalid: true }],
+    ] as const)('resolves the native library before falling back on %s', async (_label, options) => {
+      const cacheRoot = makeCacheRoot();
+      writeStaticFixture(cacheRoot, options);
+      Bun.env.TRANSFORMERS_CACHE = cacheRoot;
+      mockEnsureNativeLibraryPath.mockImplementation(() => {
+        throw new Error('native-path-probe');
+      });
+
+      await expect(embedLocal('alpha')).rejects.toThrow(/native-path-probe/);
+      expect(mockEnsureNativeLibraryPath).toHaveBeenCalledTimes(1);
+      expect(getLocalEmbedBackendKind()).toBeNull();
+    });
+
+    it('loads and reports the ONNX fallback backend when no static cache is usable', async () => {
+      const cacheRoot = makeCacheRoot();
+      writeStaticFixture(cacheRoot, { tokenizerInvalid: true });
+      Bun.env.TRANSFORMERS_CACHE = cacheRoot;
+
+      expect(await ensureModelLoaded()).toBe(true);
+      expect(isLocalModelAvailable()).toBe(true);
+      expect(getLocalEmbedBackendKind()).toBe('onnx');
+      expect(mockEnsureNativeLibraryPath).toHaveBeenCalledTimes(1);
+      expect(mockPreTrainedModel.from_pretrained).toHaveBeenCalledWith(
+        LOCAL_EMBED_MODEL,
+        { dtype: 'fp32', session_options: { logSeverityLevel: 3 } },
+      );
+
+      const embedding = await embedLocal('alpha beta');
+      expect(embedding).toHaveLength(LOCAL_EMBEDDING_DIMENSIONS);
+      expect(embedding[0]).toBeCloseTo(1 / Math.sqrt(LOCAL_EMBEDDING_DIMENSIONS), 6);
+    });
   });
 
   describe('isLocalModelAvailable', () => {
@@ -200,24 +448,15 @@ describe('local-embed', () => {
 
   describe('caching behavior', () => {
     it('reuses loaded model for multiple embeddings', async () => {
-      // Count model loads directly. A wall-clock comparison of two embeddings
-      // proved nothing (the model was already loaded before either timing) and
-      // flaked on millisecond granularity.
-      const { PreTrainedModel } = await import('@huggingface/transformers');
-      const loads = vi.spyOn(PreTrainedModel, 'from_pretrained');
-      try {
-        const available = await ensureModelLoaded();
-        if (!available) {
-          return;
-        }
-
-        await embedLocal('first text');
-        await embedLocal('second text');
-
-        expect(loads).toHaveBeenCalledTimes(1);
-      } finally {
-        loads.mockRestore();
+      const available = await ensureModelLoaded();
+      if (!available) {
+        return;
       }
+
+      await embedLocal('first text');
+      await embedLocal('second text');
+
+      expect(getLocalModelLoadCount()).toBe(1);
     });
   });
 });

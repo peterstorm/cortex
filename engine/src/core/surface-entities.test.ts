@@ -5,7 +5,7 @@
 
 import { describe, expect, it } from 'vitest';
 import * as fc from 'fast-check';
-import { isPathLikeEntityName, renderEntitySection, selectSurfaceEntities } from './surface.js';
+import { isNameableEntityName, isPathLikeEntityName, renderEntitySection, selectSurfaceEntities } from './surface.js';
 import type { EntityProfile, Fact } from './entities.js';
 
 const fact = (entityId: string, createdAt: string, n = 0): Fact => ({
@@ -72,6 +72,20 @@ describe('isPathLikeEntityName', () => {
   });
 });
 
+describe('isNameableEntityName', () => {
+  it.each(['--gpus', '-v', '-x', '--refresh-surface', '  --flag  '])('rejects flag-like %j', (name) => {
+    expect(isNameableEntityName(name)).toBe(false);
+  });
+
+  it.each(['.claude/plans/x.md', '/home/u/repo/src/cli.ts', 'src/cli.ts'])('rejects path-like %j', (name) => {
+    expect(isNameableEntityName(name)).toBe(false);
+  });
+
+  it.each(['PostgreSQL', 'CI/CD', '.NET', 'Bun', 'potion-retrieval-32M'])('accepts named %j', (name) => {
+    expect(isNameableEntityName(name)).toBe(true);
+  });
+});
+
 describe('selectSurfaceEntities', () => {
   it('puts the most recently learned-about entity first, whatever order they arrive in', () => {
     const selected = selectSurfaceEntities(
@@ -109,6 +123,18 @@ describe('selectSurfaceEntities', () => {
     expect(names(selected)).toEqual(['Bun']);
   });
 
+  it('CLI flags never take a slot, however new they are', () => {
+    const selected = selectSurfaceEntities(
+      [
+        profile('--gpus', '2026-11-01T00:00:00.000Z'),
+        profile('-v', '2026-11-01T00:00:00.000Z'),
+        profile('Bun', '2026-02-01T00:00:00.000Z'),
+      ],
+      2,
+    );
+    expect(names(selected)).toEqual(['Bun']);
+  });
+
   it('an entity with no current fact is not shown', () => {
     expect(selectSurfaceEntities([profile('Silent')], 5)).toEqual([]);
   });
@@ -125,7 +151,7 @@ describe('selectSurfaceEntities', () => {
     fc.record({
       name: fc.oneof(
         fc.string({ minLength: 1, maxLength: 12 }),
-        fc.constantFrom('.claude/x.md', '/a/b/c', 'CI/CD', 'src/cli.ts', '.NET', '~/x'),
+        fc.constantFrom('.claude/x.md', '/a/b/c', 'CI/CD', 'src/cli.ts', '.NET', '~/x', '--gpus', '-v'),
       ),
       times: fc.array(isoDate, { maxLength: 4 }),
     }),
@@ -142,7 +168,7 @@ describe('selectSurfaceEntities', () => {
         for (const chosen of selected) {
           expect(input).toContain(chosen);
           expect(chosen.currentFacts.length).toBeGreaterThan(0);
-          expect(isPathLikeEntityName(chosen.entity.name)).toBe(false);
+          expect(isNameableEntityName(chosen.entity.name)).toBe(true);
         }
       }),
     );
@@ -156,7 +182,7 @@ describe('selectSurfaceEntities', () => {
         const newest = (p: EntityProfile) => p.currentFacts.map((f) => f.created_at).sort().at(-1) ?? '';
         const oldestSelected = selected.map(newest).sort()[0];
         const leftOut = input.filter(
-          (p) => !selected.includes(p) && p.currentFacts.length > 0 && !isPathLikeEntityName(p.entity.name),
+          (p) => !selected.includes(p) && p.currentFacts.length > 0 && isNameableEntityName(p.entity.name),
         );
         for (const other of leftOut) expect(newest(other) <= oldestSelected).toBe(true);
       }),

@@ -101,7 +101,10 @@ async function handleObserve(command: Extract<EvalTurnsCommand, { kind: 'observe
   const transcripts = command.scope.kind === 'all' ? allTranscripts(roots) : projectTranscripts(command.scope.cwd, roots, log);
   const scope = command.scope.kind === 'all' ? 'every project' : command.scope.cwd;
   if (transcripts.length === 0) return { kind: 'failed', error: `no Claude Code, Pi or Antigravity CLI transcripts for ${scope}` };
-  const sessions = selectSessions(readSessions(transcripts, log), command.selection);
+  const sessions = selectSessions(
+    readSessions(transcripts, log, { since: command.selection.since }),
+    command.selection,
+  );
   const report = renderObserved(sessions, `${scope}, ${transcripts.length} transcript(s)`);
   if (command.scope.kind === 'all' || !command.scope.replay) return { kind: 'succeeded', output: report };
 

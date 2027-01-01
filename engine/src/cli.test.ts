@@ -224,6 +224,56 @@ describe('cli - parseRecallArgs', () => {
 });
 
 
+describe('cli - subcommandUsesEmbeddings', () => {
+  /** Read the predicate through the namespace so a base revision without it
+   * fails by assertion, not by module loading. */
+  async function subcommandUsesEmbeddings(subcommand: string | undefined): Promise<boolean> {
+    const module = await import('./cli');
+    expect(typeof module.subcommandUsesEmbeddings).toBe('function');
+    return module.subcommandUsesEmbeddings(subcommand);
+  }
+
+  it('marks every embedding subcommand', async () => {
+    for (const subcommand of [
+      'extract',
+      'ingest-session',
+      'recall',
+      'remember',
+      'index-code',
+      'backfill',
+      'prompt-recall',
+      'eval',
+      'eval-recall',
+      'eval-turns',
+    ]) {
+      expect(await subcommandUsesEmbeddings(subcommand)).toBe(true);
+    }
+  });
+
+  it('marks non-embedding subcommands, unknown names and absence false', async () => {
+    for (const subcommand of [
+      'generate',
+      'forget',
+      'consolidate',
+      'dedupe',
+      'lifecycle',
+      'ai-prune',
+      'maintenance',
+      'traverse',
+      'inspect',
+      'semantic-edges',
+      'load-surface',
+      'entity-query',
+      'agy-install',
+      'agy-uninstall',
+    ]) {
+      expect(await subcommandUsesEmbeddings(subcommand)).toBe(false);
+    }
+    expect(await subcommandUsesEmbeddings(undefined)).toBe(false);
+    expect(await subcommandUsesEmbeddings('unknown-cmd')).toBe(false);
+  });
+});
+
 describe('cli - database initialization', () => {
   let db: Database;
 
@@ -674,3 +724,4 @@ describe('cli - summarizeBackfillResults', () => {
     expect(summary.warnings).toEqual([]);
   });
 });
+

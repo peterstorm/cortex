@@ -20,10 +20,8 @@ Creates an explicit memory with type, priority, scope, and tags. Bypasses extrac
 ## CLI Command
 
 ```bash
-# Store memory, backfill embeddings, regenerate surface (all in one)
-bun --cwd=/ ${CLAUDE_PLUGIN_ROOT}/engine/src/cli.ts remember <cwd> <content> [options] && \
-bun --cwd=/ ${CLAUDE_PLUGIN_ROOT}/engine/src/cli.ts backfill <cwd> && \
-bun --cwd=/ ${CLAUDE_PLUGIN_ROOT}/engine/src/cli.ts generate <cwd>
+# Store memory, flush embeddings, and regenerate push surface (all in one process)
+bun --cwd=/ ${CLAUDE_PLUGIN_ROOT}/engine/src/cli.ts remember <cwd> <content> --refresh-surface [options]
 ```
 
 ## Arguments
@@ -38,6 +36,7 @@ bun --cwd=/ ${CLAUDE_PLUGIN_ROOT}/engine/src/cli.ts generate <cwd>
 - `--scope=SCOPE` - 'project' or 'global' (default: project)
 - `--pinned` - Pin memory (prevents decay/archival)
 - `--tags=tag1,tag2` - Comma-separated tags
+- `--refresh-surface` - Regenerate the push surface in-process after storing; omit it to leave the on-disk surface untouched
 - `--replaces=TAG` - This memory is the new version of whatever is stored under `TAG`. Every other active memory carrying `TAG` in the same database (project or global, following `--scope`) is marked superseded — pinned ones too — with a `supersedes` edge from the new memory. `TAG` is added to this memory's tags, so the next version finds it. If any replaced version was pinned this one is pinned too, at the highest priority among them. The near-duplicate check is skipped (the old version is a near-duplicate by design). `TAG` must be non-empty with no commas or whitespace
 
 A memory that restates a stored one is refused as a near-duplicate. A memory the *other* database already holds is refused too (`already stored in the global database`, or `project` for a `--scope=global` memory), but only when it is a true copy, at the skip floor: nothing is ever merged across the two databases. So a project-specific restatement of a global fact that is close enough to be a copy is not stored in the project: the global copy is what every project sees. To update a fact on purpose, use `--replaces` rather than rewording until it gets through.
@@ -95,7 +94,7 @@ The first memory stored with `--replaces=deploy-procedure` supersedes nothing an
 
 ## Output
 
-Returns memory ID and confirmation that it's stored; with `--replaces`, also `(superseded N: ids)`. Immediately triggers backfill (embeds memory) and regenerates push surface, making memory visible instantly without waiting for session end.
+Returns memory ID and confirmation that it's stored; with `--replaces`, also `(superseded N: ids)`. Immediately flushes queued embeddings. With `--refresh-surface`, also regenerates the push surface in-process, making the memory visible on disk without waiting for session end.
 
 ## Integration with Other Skills
 

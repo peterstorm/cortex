@@ -39,7 +39,9 @@ still_running='"fullyIdle"[[:space:]]*:[[:space:]]*false'
 [[ "$event" == "pre-invocation" && "$input" =~ $later_call ]] && nothing
 [[ "$event" == "stop" && "$input" =~ $still_running ]] && nothing
 
-export_native_library_path
+# Only pre-invocation may run prompt-recall embeddings synchronously; stop only
+# appends to the queue and spawns the detached worker.
+[[ "$event" == "pre-invocation" ]] && export_native_library_path
 
 # stdout is the hook's answer and goes to agy untouched (fd 3).
 exec 3>&1

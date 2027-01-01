@@ -23,10 +23,11 @@
  * folding and the replay's events are core/turn-observe.ts.
  */
 
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { admitAll } from '../core/admission.js';
+import type { IsoDate } from '../core/eval-set.js';
 import type { RetrievalSettings } from '../core/recall-eval-run.js';
 import {
   injectedAnything,
@@ -99,14 +100,36 @@ export const allTranscripts = (roots: TranscriptRoots): readonly TranscriptFile[
 ];
 
 /**
+ * Maximum UTC+ offset (UTC+14): a timestamp like `YYYY-MM-DDT00:00:00+14:00`
+ * starts 14h before `YYYY-MM-DDT00:00:00Z`, so subtracting 14h makes the mtime
+ * pre-filter sound across every timezone.
+ */
+const MAX_TZ_OFFSET_MS = 14 * 60 * 60 * 1000;
+
+/**
  * Every session in `transcripts` that cortex injected something into. A
  * transcript that cannot be read is named through `warn` and skipped.
+ *
+ * When `options.since` is provided, files whose `mtimeMs` predates
+ * `since` (minus MAX_TZ_OFFSET_MS for timezone safety) are skipped before
+ * reading: a transcript last written before then cannot have started on or
+ * after `since`. `since` is a branded `IsoDate`; null, undefined or an
+ * invalid runtime value disables the pre-filter.
  */
-export function readSessions(transcripts: readonly TranscriptFile[], warn: (line: string) => void): readonly ObservedSession[] {
+export function readSessions(
+  transcripts: readonly TranscriptFile[],
+  warn: (line: string) => void,
+  options: { readonly since?: IsoDate | null } = {},
+): readonly ObservedSession[] {
+  const minMtimeMs =
+    options.since != null
+      ? Date.parse(`${options.since}T00:00:00Z`) - MAX_TZ_OFFSET_MS
+      : Number.NEGATIVE_INFINITY;
   const sessions: ObservedSession[] = [];
   for (const { harness, session: id, path: file } of transcripts) {
     let text: string;
     try {
+      if (statSync(file).mtimeMs < minMtimeMs) continue;
       text = readFileSync(file, 'utf8');
     } catch (err) {
       warn(`skipped ${file}: ${err instanceof Error ? err.message : String(err)}`);

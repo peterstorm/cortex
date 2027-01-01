@@ -1,0 +1,43 @@
+{
+  "schemaVersion": 2,
+  "kind": "loom-verification-manifest",
+  "checks": [
+    {
+      "id": "project:tests",
+      "scope": "wave",
+      "executable": "bun",
+      "args": [
+        "src/with-native-library-path.ts",
+        "bun",
+        "test",
+        "--isolate",
+        "--reporter=junit",
+        "--reporter-outfile=../.loom/completion-reports/suite.junit.xml"
+      ],
+      "cwd": "engine",
+      "timeoutMs": 600000,
+      "report": {
+        "kind": "required-file",
+        "path": ".loom/completion-reports/suite.junit.xml"
+      }
+    }
+  ],
+  "affectedRunner": {
+    "executable": "bun",
+    "args": [
+      "src/with-native-library-path.ts",
+      "bun",
+      "test",
+      "--isolate",
+      "--reporter=junit",
+      "--reporter-outfile=../.loom/completion-reports/affected.junit.xml",
+      "{files}"
+    ],
+    "cwd": "engine",
+    "timeoutMs": 240000,
+    "report": {
+      "kind": "required-file",
+      "path": ".loom/completion-reports/affected.junit.xml"
+    }
+  }
+}

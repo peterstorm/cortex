@@ -324,8 +324,6 @@ export function createMemory(input: {
     throw new Error(`status ${status} must not have archived_at set (only archived memories anchor an archive timestamp)`);
   }
 
-
-
   const now = new Date().toISOString();
 
   return {
@@ -485,8 +483,6 @@ export function createEdge(input: {
     throw new Error(`invalid edge status: ${status}`);
   }
 
-  const now = new Date().toISOString();
-
   return {
     id: trimmedId,
     source_id: trimmedSourceId,
@@ -495,7 +491,7 @@ export function createEdge(input: {
     strength: input.strength,
     bidirectional: input.bidirectional ?? false,
     status,
-    created_at: input.created_at ?? now,
+    created_at: input.created_at ?? new Date().toISOString(),
     classified_at: input.classified_at ?? null,
     classify_hash: input.classify_hash ?? null,
     last_failed_at: input.last_failed_at ?? null,

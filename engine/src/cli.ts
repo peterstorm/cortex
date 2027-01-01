@@ -125,8 +125,7 @@ import { installAgyPlugin, parseAgyInstallArgs, uninstallAgyPlugin } from './com
 import { describeEvalSet, type EvalCase, type EvalSettings } from './core/eval-set.js';
 import { renderReport } from './core/eval-rubric.js';
 import { getCurrentBranch } from './infra/git-context.js';
-import { disposeLocalModel, embedLocal } from './infra/local-embed.js';
-import { ensureNativeLibraryPath } from './infra/native-library-path.js';
+import { disposeLocalModel, embedLocal, prepareLocalEmbeddingRuntime } from './infra/local-embed.js';
 import { appendPromptRecallLog } from './infra/prompt-recall-log.js';
 
 // ============================================================================
@@ -396,6 +395,30 @@ async function handleRecall(args: string[]): Promise<CommandResult> {
   });
 }
 
+function flushRememberEmbedding(db: Database, projectName: string): Promise<void> {
+  return backfill(db, projectName).then((r) => {
+    if (!r.ok) {
+      throw new Error(r.error);
+    }
+    if (r.failed > 0) {
+      process.stderr.write(
+        `[cortex:remember] WARN: embedding flush incomplete (${r.failed} failed); memory stays queued for next backfill\n`
+      );
+    }
+  });
+}
+
+function refreshSurfaceBestEffort(session: ProjectSession): void {
+  try {
+    generateSessionSurface(session);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    process.stderr.write(
+      `[cortex:remember] WARN: surface refresh failed (memory is saved; run generate to retry): ${message}\n`
+    );
+  }
+}
+
 /**
  * Handle 'remember' subcommand
  * Create explicit memory
@@ -405,14 +428,19 @@ async function handleRemember(args: string[]): Promise<CommandResult> {
   if (args.length < 2) {
     return {
       kind: 'failed',
-      error: 'Usage: remember <cwd> <content> [--type=TYPE] [--priority=N] [--scope=SCOPE] [--pinned] [--tags=tag1,tag2] [--replaces=TAG]',
+      error: 'Usage: remember <cwd> <content> [--type=TYPE] [--priority=N] [--scope=SCOPE] [--pinned] [--tags=tag1,tag2] [--replaces=TAG] [--refresh-surface]',
     };
   }
 
-  // Pass args without cwd to runRemember (it expects content first)
-  const rememberArgs = args.slice(1);
+  // args[1] is the memory content, never an option: only later args can be
+  // options, so a memory whose text is literally "--refresh-surface" survives.
+  const rawOptions = args.slice(2);
+  const optionArgs = rawOptions.filter((arg) => arg !== '--refresh-surface');
+  const refreshSurface = optionArgs.length !== rawOptions.length;
+  const rememberArgs = [args[1], ...optionArgs];
 
-  return withProjectSession(args[0], 'Remember', async ({ project, projectDb, globalDb }) => {
+  return withProjectSession(args[0], 'Remember', async (session) => {
+    const { project, projectDb, globalDb } = session;
     const result = await executeRemember(
       rememberArgs,
       'manual-session', // Session ID for manual memories
@@ -425,25 +453,17 @@ async function handleRemember(args: string[]): Promise<CommandResult> {
         embedFn: ACTIVE_COSINE_CALIBRATION !== null ? embedLocal : null,
         projectName: project.name,
         projectRoot: project.root,
-        // Drain the embedding queue NOW instead of at the next session start
-        // (FR-046): an explicit remember should be semantically searchable
-        // immediately. backfill is idempotent and also clears any older queued
-        // vectors. Incomplete flushes are non-fatal — the queue catches up.
-        flushEmbedding: (db, _memory) =>
-          backfill(db, project.name).then((r) => {
-            if (!r.ok) {
-              throw new Error(r.error);
-            }
-            if (r.failed > 0) {
-              process.stderr.write(
-                `[cortex:remember] WARN: embedding flush incomplete (${r.failed} failed); memory stays queued for next backfill\n`
-              );
-            }
-          }),
+        // Drain the embedding queue NOW instead of at the next session start (FR-046).
+        flushEmbedding: (db) => flushRememberEmbedding(db, project.name),
       }
     );
 
     if (!result.success) return { kind: 'failed', error: result.error };
+
+    // Opt-in in-process surface refresh so /remember needs one Bun invocation
+    // without surprising callers that expect `remember` to leave the on-disk surface untouched.
+    if (refreshSurface) refreshSurfaceBestEffort(session);
+
     const superseded = result.superseded.length > 0
       ? ` (superseded ${result.superseded.length}: ${result.superseded.join(', ')})`
       : '';
@@ -1477,6 +1497,43 @@ type Subcommand = keyof typeof SUBCOMMANDS;
 
 const isSubcommand = (name: string): name is Subcommand => Object.hasOwn(SUBCOMMANDS, name);
 
+/**
+ * Every subcommand that can load the local embedder, and through its ONNX
+ * fallback onnxruntime-node. Non-embedding subcommands skip the pre-dispatch
+ * static check and native-library probe.
+ */
+const SUBCOMMAND_USES_EMBEDDINGS: Readonly<Record<Subcommand, boolean>> = {
+  extract: true,
+  'ingest-session': true,
+  generate: false,
+  recall: true,
+  remember: true,
+  'index-code': true,
+  forget: false,
+  consolidate: false,
+  dedupe: false,
+  lifecycle: false,
+  'ai-prune': false,
+  maintenance: false,
+  traverse: false,
+  inspect: false,
+  backfill: true,
+  'semantic-edges': false,
+  'load-surface': false,
+  'prompt-recall': true,
+  'entity-query': false,
+  eval: true,
+  'eval-recall': true,
+  'eval-turns': true,
+  'agy-install': false,
+  'agy-uninstall': false,
+};
+
+/** Whether a subcommand can load the local embedding runtime. */
+export function subcommandUsesEmbeddings(subcommand: string | undefined): boolean {
+  return subcommand !== undefined && isSubcommand(subcommand) && SUBCOMMAND_USES_EMBEDDINGS[subcommand];
+}
+
 /** Process exit status for the CLI. */
 export type ExitCode = 0 | 1;
 
@@ -1502,19 +1559,21 @@ export function exitCodeFor(result: CommandResult): ExitCode {
  * engine pins 1.24.3 through package.json `overrides`, and the regression
  * test in cli-exit.test.ts covers both.
  */
-async function main(): Promise<ExitCode> {
-  // Before any subcommand runs, because the loader reads LD_LIBRARY_PATH once
-  // at process start: where onnxruntime's libstdc++ is off the default path,
-  // this re-runs the process with it and never returns. A no-op everywhere
-  // else, including the hook scripts that already set the path themselves.
-  ensureNativeLibraryPath();
-
+export async function main(): Promise<ExitCode> {
   const [subcommand, ...subcommandArgs] = process.argv.slice(2);
 
   if (subcommand === undefined) {
     logError('Usage: cli.ts <subcommand> [args...]');
     logError(`Subcommands: ${Object.keys(SUBCOMMANDS).join(', ')}`);
     return 1;
+  }
+
+  // Resolve the local embedding runtime before any handler reads stdin or takes
+  // a lock: ensureNativeLibraryPath() re-execs on NixOS, and a re-exec after
+  // stdin was drained would leave the child at EOF. A usable static cache is
+  // loaded here and skips the re-exec.
+  if (subcommandUsesEmbeddings(subcommand)) {
+    prepareLocalEmbeddingRuntime();
   }
 
   let result: CommandResult;

@@ -1,8 +1,10 @@
 /**
  * Make onnxruntime's native library loadable before anything tries to load it.
  *
- * Local embedding is cortex's ONLY embedding provider, and it reaches
- * onnxruntime-node through transformers.js. That native module links against
+ * Local embedding is cortex's ONLY embedding provider. Cached model2vec models
+ * load through the pure-TS static fast path with no native dependency; only
+ * when that cache cannot be loaded does `local-embed.ts` fall back to
+ * transformers.js and onnxruntime-node. That native module links against
  * libstdc++, which on a normal distribution sits on the default loader path and
  * on NixOS does not: it lives in a `/nix/store/...-gcc-<version>-lib/lib`
  * output that nothing puts on `LD_LIBRARY_PATH` for a process the user did not
@@ -10,6 +12,10 @@
  * cannot open shared object file`, and because callers degrade to Jaccard-only
  * similarity when the model will not load, it costs vectors rather than
  * crashing — the quiet kind of broken.
+ *
+ * The loader calls `ensureNativeLibraryPath()` immediately before importing
+ * transformers.js on that fallback path; hooks resolve the same path in bash
+ * before starting the engine so their embedding path stays one process.
  *
  * The two hook scripts already probed the store in bash. That covered the hook
  * path and nothing else: every documented direct invocation — `/remember`,
@@ -44,6 +50,14 @@ const DEFAULT_LIBRARY_DIRECTORIES = [
   '/usr/lib/x86_64-linux-gnu',
 ] as const;
 
+/**
+ * Fast O(1) NixOS nix-ld fallback directories appended after
+ * `NIX_LD_LIBRARY_PATH`; probed when none of those directories holds a 64-bit
+ * `libstdc++.so.6`. Checked before scanning all `/nix/store` entries (~37k
+ * directories).
+ */
+const NIX_LD_FALLBACK_DIRECTORIES = ['/run/current-system/sw/share/nix-ld/lib'] as const;
+
 const SONAME = 'libstdc++.so.6';
 const NIX_STORE = '/nix/store';
 const GCC_LIB_OUTPUT = /^.+-gcc-(\d+)\.(\d+)\.(\d+)-lib$/;
@@ -71,20 +85,24 @@ function isElf64(path: string): boolean {
     return header[0] === 0x7f && header[1] === 0x45 && header[2] === 0x4c &&
       header[3] === 0x46 && header[4] === 2;
   } catch {
+    // unread-failure: missing or unreadable candidate simply fails the ELF64 probe
     return false;
   } finally {
     if (descriptor !== null) {
-      try { closeSync(descriptor); } catch { /* the descriptor is already gone */ }
+      try { closeSync(descriptor); } catch { /* unread-failure: the descriptor is already gone */ }
     }
   }
+}
+
+function splitColonPaths(raw: string | undefined): readonly string[] {
+  return (raw ?? '').split(':').filter((entry) => entry.length > 0);
 }
 
 function librarySearchDirectories(
   environment: NodeJS.ProcessEnv,
   defaultDirectories: readonly string[],
 ): readonly string[] {
-  const configured = (environment.LD_LIBRARY_PATH ?? '').split(':').filter((entry) => entry.length > 0);
-  return [...configured, ...defaultDirectories];
+  return [...splitColonPaths(environment.LD_LIBRARY_PATH), ...defaultDirectories];
 }
 
 /**
@@ -104,6 +122,22 @@ export function resolvesNatively(
 }
 
 /**
+ * O(1) NixOS nix-ld probe: checks `NIX_LD_LIBRARY_PATH` and nix-ld's system
+ * directory for a 64-bit `libstdc++.so.6` before resorting to scanning the
+ * entire `/nix/store`.
+ */
+export function findNixLdLibraryDirectory(
+  environment: NodeJS.ProcessEnv = process.env,
+  fallbackDirectories: readonly string[] = NIX_LD_FALLBACK_DIRECTORIES,
+): string | null {
+  const candidates = [...splitColonPaths(environment.NIX_LD_LIBRARY_PATH), ...fallbackDirectories];
+  for (const directory of candidates) {
+    if (isElf64(join(directory, SONAME))) return directory;
+  }
+  return null;
+}
+
+/**
  * The newest 64-bit gcc lib output in the store, or null.
  *
  * Newest rather than first-found: libstdc++ is backward compatible, so the
@@ -116,6 +150,7 @@ export function probeStoreLibraryDirectory(storeRoot: string = NIX_STORE): strin
   try {
     entries = readdirSync(storeRoot);
   } catch {
+    // unread-failure: absent or unreadable store directory means no Nix store candidates
     return null;
   }
   const candidates = entries
@@ -148,7 +183,7 @@ export type NativeLibraryPathPlan =
   | Readonly<{ kind: 're-exec'; libraryPath: string }>;
 
 /**
- * The two filesystem questions the plan asks, as a seam.
+ * The filesystem questions the plan asks, as a seam.
  *
  * Without it the plan's answer depends on the machine running the test: a
  * distribution that keeps libstdc++ in `/usr/lib` resolves natively and every
@@ -157,12 +192,14 @@ export type NativeLibraryPathPlan =
  */
 export type NativeLibraryProbes = Readonly<{
   resolves: (environment: NodeJS.ProcessEnv) => boolean;
+  probeNixLd: (environment: NodeJS.ProcessEnv) => string | null;
   probeStore: () => string | null;
   isDirectory: (path: string) => boolean;
 }>;
 
 const FILESYSTEM_PROBES: NativeLibraryProbes = Object.freeze({
   resolves: (environment: NodeJS.ProcessEnv) => resolvesNatively(environment),
+  probeNixLd: (environment: NodeJS.ProcessEnv) => findNixLdLibraryDirectory(environment),
   probeStore: () => probeStoreLibraryDirectory(),
   isDirectory: existsSync,
 });
@@ -178,7 +215,7 @@ export function planNativeLibraryPath(
   const pinned = environment[PINNED_PATH_ENV];
   const directory = pinned !== undefined && pinned.length > 0 && probes.isDirectory(pinned)
     ? pinned
-    : probes.probeStore();
+    : probes.probeNixLd(environment) ?? probes.probeStore();
   if (directory === null) return { kind: 'proceed' };
   const existing = environment.LD_LIBRARY_PATH;
   return {

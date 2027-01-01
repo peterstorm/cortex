@@ -20,7 +20,10 @@ import {
   saveExtractionCheckpoint,
   getAllEntities,
   getCurrentFacts,
+  insertFact,
+  upsertEntity,
 } from '../infra/db.js';
+import { createFact, type EntityType } from '../core/entities.js';
 import { truncateTranscript, buildExtractionPrompt, parseExtractionResponse } from '../core/extraction.js';
 import { tokenize, jaccardSimilarity, classifySimilarity } from '../core/similarity.js';
 import {
@@ -28,6 +31,7 @@ import {
   applyDedupMerges,
   executeExtract as extractForProject,
   computeEdgeCandidates,
+  computeEdgeCandidatesForBatch,
   computeSimilarityAndCreateEdges,
 } from './extract.js';
 import { locateProject } from '../core/project-location.js';
@@ -1219,6 +1223,68 @@ describe('executeExtract (mocked LLM)', () => {
     secondDb.close();
   });
 
+  it('injects only the 20 most recent nameable entities into the Known Entities block', async () => {
+    const transcript = '{"role":"user","content":"entities prompt"}\n';
+    const { cwd, transcriptPath } = makeTestProject(transcript);
+    const db = openDatabase(':memory:');
+    const source = createMemory({
+      id: 'entity-source',
+      content: 'Cortex tracks tools and configuration',
+      summary: 'Cortex tracks entities',
+      memory_type: 'context',
+      scope: 'project',
+      confidence: 0.9,
+      priority: 5,
+      source_type: 'extraction',
+      source_session: 'seed',
+      source_context: '{}',
+    });
+    insertMemory(db, source);
+    const addEntity = (name: string, entityType: EntityType, createdAt: string) => {
+      const entityId = upsertEntity(db, name, entityType);
+      insertFact(db, createFact({
+        id: `fact-${name}`,
+        entity_id: entityId,
+        predicate: 'used_with',
+        object: 'Cortex',
+        source_memory_id: source.id,
+        confidence: 0.8,
+        valid_from: createdAt,
+        created_at: createdAt,
+      }));
+    };
+    for (let i = 0; i < 25; i++) {
+      addEntity(
+        `Named${String(i).padStart(2, '0')}`,
+        'tool',
+        `2026-11-${String(i + 1).padStart(2, '0')}T00:00:00.000Z`,
+      );
+    }
+    addEntity('--gpus', 'tool', '2026-12-30T00:00:00.000Z');
+    addEntity('src/cli.ts', 'tool', '2026-12-29T00:00:00.000Z');
+    mockExtractMemories.mockResolvedValue('{"memories": [], "entities": []}');
+    const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+
+    try {
+      const result = await executeExtract(
+        { session_id: 's-known-entities', transcript_path: transcriptPath, cwd }, db
+      );
+      expect(result.kind).toBe('succeeded');
+      const prompt = String(mockExtractMemories.mock.calls[0][0]);
+      expect(prompt).toContain('Known Entities (already tracked):');
+      const entityLines = prompt.split('\n').filter((line) => line.startsWith('- Named'));
+      expect(entityLines).toHaveLength(20);
+      expect(entityLines.some((line) => line.startsWith('- Named24 ('))).toBe(true);
+      expect(entityLines.some((line) => line.startsWith('- Named05 ('))).toBe(true);
+      expect(prompt).not.toContain('Named04');
+      expect(prompt).not.toContain('--gpus');
+      expect(prompt).not.toContain('src/cli.ts');
+    } finally {
+      stderr.mockRestore();
+      db.close();
+    }
+  });
+
   it('falls back to Jaccard dedup, and still extracts, when the calibrated model fails to load', async () => {
     // The active model (potion) is calibrated for dedup, so extraction asks
     // for the model. A load failure is surfaced and the run carries on with
@@ -2138,5 +2204,18 @@ describe('computeEdgeCandidates', () => {
   it('skips self-comparison', () => {
     const mem = makeEdgeMemory('same', { ...newMemText, local_embedding: localVecAt(1) });
     expect(computeEdgeCandidates(mem, [mem])).toEqual([]);
+  });
+
+  it('computes one list per memory in order, pairing tokens with their memories', () => {
+    const [newMem, existing] = relatedPair();
+    const secondNew = makeEdgeMemory('second', { summary: 'one two', content: 'one two seven eight' });
+
+    expect(computeEdgeCandidatesForBatch([newMem, existing, secondNew], [existing])).toEqual([
+      computeEdgeCandidates(newMem, [existing]),
+      [],
+      computeEdgeCandidates(secondNew, [existing]),
+    ]);
+    expect(computeEdgeCandidatesForBatch([], [existing])).toEqual([]);
+    expect(computeEdgeCandidatesForBatch([newMem], [])).toEqual([[]]);
   });
 });
