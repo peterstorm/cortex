@@ -27,8 +27,18 @@ describe('agyPluginFiles', () => {
     expect(files.get('skills/recall/SKILL.md')).toContain("bun --cwd=/ '/opt/my cortex/engine/src/cli.ts' recall");
   });
 
-  test('the manifest carries the version, and the hooks run this checkout', () => {
-    expect(JSON.parse(files.get('plugin.json')!)).toMatchObject({ name: 'cortex', version: '1.2.3' });
+  test('the manifest carries the version and logo, ships no MCP server, and the hooks run this checkout', () => {
+    const manifest = JSON.parse(files.get('plugin.json')!) as Record<string, unknown>;
+    expect(manifest).toMatchObject({ name: 'cortex', version: '1.2.3', logo: 'assets/logo.svg' });
+    expect('mcpServers' in manifest).toBe(false);
+    const logo = files.get('assets/logo.svg')!;
+    expect(logo).toContain('xmlns="http://www.w3.org/2000/svg"');
+    expect(logo).toContain('viewBox="0 0 64 64"');
+    expect(logo.trimEnd().endsWith('</svg>')).toBe(true);
+    const pathIdx = logo.indexOf('<path ');
+    expect(pathIdx).toBeGreaterThan(-1);
+    expect(pathIdx).toBeLessThan(logo.indexOf('<circle '));
+    expect([...files.keys()].some((filePath) => filePath === 'mcp_config.json' || filePath.endsWith('/mcp_config.json'))).toBe(false);
     const hooks = JSON.parse(files.get('hooks.json')!).cortex;
     expect(Object.keys(hooks)).toEqual(['PreInvocation', 'Stop']);
     expect(inShell(hooks.PreInvocation[0].command)).toEqual(['bash', '/opt/my cortex/hooks/scripts/agy-hook.sh', 'pre-invocation']);
