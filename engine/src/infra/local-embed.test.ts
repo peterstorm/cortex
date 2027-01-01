@@ -52,6 +52,14 @@ function makeCacheRoot(): string {
   return root;
 }
 
+/** Invoke the pre-dispatch preparation through the module namespace so a base
+ * revision without it fails this test by assertion, not by module loading. */
+async function prepareRuntime(): Promise<void> {
+  const module = await import('./local-embed');
+  expect(typeof module.prepareLocalEmbeddingRuntime).toBe('function');
+  module.prepareLocalEmbeddingRuntime();
+}
+
 /** Protobuf varint for a non-negative integer. */
 function varint(n: number): number[] {
   const out: number[] = [];
@@ -186,6 +194,47 @@ describe('local-embed', () => {
       let normSq = 0;
       for (const v of actual) normSq += v * v;
       expect(Math.sqrt(normSq)).toBeCloseTo(1, 6);
+    });
+
+    it('prepares a usable static cache without resolving the native library', async () => {
+      const cacheRoot = makeCacheRoot();
+      writeStaticFixture(cacheRoot);
+      Bun.env.TRANSFORMERS_CACHE = cacheRoot;
+
+      await prepareRuntime();
+
+      expect(getLocalEmbedBackendKind()).toBe('static');
+      expect(mockEnsureNativeLibraryPath).not.toHaveBeenCalled();
+      expect(await ensureModelLoaded()).toBe(true);
+      expect(getLocalModelLoadCount()).toBe(1);
+    });
+
+    it.each([
+      ['an invalid tokenizer', { tokenizerInvalid: true }],
+      ['an unlocatable ONNX matrix', { matrixInvalid: true }],
+    ] as const)('resolves the native library before dispatch when the static cache is unusable (%s)', async (_label, options) => {
+      const cacheRoot = makeCacheRoot();
+      writeStaticFixture(cacheRoot, options);
+      Bun.env.TRANSFORMERS_CACHE = cacheRoot;
+
+      await prepareRuntime();
+
+      expect(mockEnsureNativeLibraryPath).toHaveBeenCalledTimes(1);
+      expect(getLocalEmbedBackendKind()).toBeNull();
+    });
+
+    it('leaves an already loaded ONNX backend alone', async () => {
+      const cacheRoot = makeCacheRoot();
+      writeStaticFixture(cacheRoot, { tokenizerInvalid: true });
+      Bun.env.TRANSFORMERS_CACHE = cacheRoot;
+      expect(await ensureModelLoaded()).toBe(true);
+      expect(getLocalEmbedBackendKind()).toBe('onnx');
+      expect(mockEnsureNativeLibraryPath).toHaveBeenCalledTimes(1);
+
+      await prepareRuntime();
+
+      expect(mockEnsureNativeLibraryPath).toHaveBeenCalledTimes(1);
+      expect(getLocalModelLoadCount()).toBe(1);
     });
 
     it.each([

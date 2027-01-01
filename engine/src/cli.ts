@@ -125,7 +125,7 @@ import { installAgyPlugin, parseAgyInstallArgs, uninstallAgyPlugin } from './com
 import { describeEvalSet, type EvalCase, type EvalSettings } from './core/eval-set.js';
 import { renderReport } from './core/eval-rubric.js';
 import { getCurrentBranch } from './infra/git-context.js';
-import { disposeLocalModel, embedLocal } from './infra/local-embed.js';
+import { disposeLocalModel, embedLocal, prepareLocalEmbeddingRuntime } from './infra/local-embed.js';
 import { appendPromptRecallLog } from './infra/prompt-recall-log.js';
 
 // ============================================================================
@@ -1497,6 +1497,43 @@ type Subcommand = keyof typeof SUBCOMMANDS;
 
 const isSubcommand = (name: string): name is Subcommand => Object.hasOwn(SUBCOMMANDS, name);
 
+/**
+ * Every subcommand that can load the local embedder, and through its ONNX
+ * fallback onnxruntime-node. Non-embedding subcommands skip the pre-dispatch
+ * static check and native-library probe.
+ */
+const SUBCOMMAND_USES_EMBEDDINGS: Readonly<Record<Subcommand, boolean>> = {
+  extract: true,
+  'ingest-session': true,
+  generate: false,
+  recall: true,
+  remember: true,
+  'index-code': true,
+  forget: false,
+  consolidate: false,
+  dedupe: false,
+  lifecycle: false,
+  'ai-prune': false,
+  maintenance: false,
+  traverse: false,
+  inspect: false,
+  backfill: true,
+  'semantic-edges': false,
+  'load-surface': false,
+  'prompt-recall': true,
+  'entity-query': false,
+  eval: true,
+  'eval-recall': true,
+  'eval-turns': true,
+  'agy-install': false,
+  'agy-uninstall': false,
+};
+
+/** Whether a subcommand can load the local embedding runtime. */
+export function subcommandUsesEmbeddings(subcommand: string | undefined): boolean {
+  return subcommand !== undefined && isSubcommand(subcommand) && SUBCOMMAND_USES_EMBEDDINGS[subcommand];
+}
+
 /** Process exit status for the CLI. */
 export type ExitCode = 0 | 1;
 
@@ -1522,13 +1559,21 @@ export function exitCodeFor(result: CommandResult): ExitCode {
  * engine pins 1.24.3 through package.json `overrides`, and the regression
  * test in cli-exit.test.ts covers both.
  */
-async function main(): Promise<ExitCode> {
+export async function main(): Promise<ExitCode> {
   const [subcommand, ...subcommandArgs] = process.argv.slice(2);
 
   if (subcommand === undefined) {
     logError('Usage: cli.ts <subcommand> [args...]');
     logError(`Subcommands: ${Object.keys(SUBCOMMANDS).join(', ')}`);
     return 1;
+  }
+
+  // Resolve the local embedding runtime before any handler reads stdin or takes
+  // a lock: ensureNativeLibraryPath() re-execs on NixOS, and a re-exec after
+  // stdin was drained would leave the child at EOF. A usable static cache is
+  // loaded here and skips the re-exec.
+  if (subcommandUsesEmbeddings(subcommand)) {
+    prepareLocalEmbeddingRuntime();
   }
 
   let result: CommandResult;

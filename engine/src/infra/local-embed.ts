@@ -221,6 +221,30 @@ function tryLoadStaticEmbedder(): Extract<LoadedEmbedder, { kind: 'static' }> | 
   }
 }
 
+function activateStaticEmbedderIfCached(): Extract<LoadedEmbedder, { kind: 'static' }> | null {
+  if (activeEmbedder?.kind === 'static') return activeEmbedder;
+  const staticEmbedder = tryLoadStaticEmbedder();
+  if (staticEmbedder === null) return null;
+  activeEmbedder = staticEmbedder;
+  modelLoadCount++;
+  return staticEmbedder;
+}
+
+/**
+ * Prepare the local embedding runtime before a CLI handler consumes stdin or
+ * takes a lock. `ensureNativeLibraryPath()` re-execs on NixOS; after stdin has
+ * been drained the replacement child would see EOF, and after extraction has
+ * taken its lock it would defer on its still-live parent. A usable static
+ * cache is loaded here and skips the re-exec; any cache the static loader
+ * rejects still needs libstdc++ for the ONNX fallback.
+ */
+export function prepareLocalEmbeddingRuntime(): void {
+  if (activeEmbedder !== null) return;
+  if (activateStaticEmbedderIfCached() === null) {
+    ensureNativeLibraryPath();
+  }
+}
+
 /**
  * Load the local embedding model (lazy initialization).
  * Prefers the pure-TS static fast path when the model is already cached;
@@ -231,10 +255,8 @@ async function loadModel(): Promise<ModelLoadResult> {
     return { ok: true, embedder: activeEmbedder };
   }
 
-  const staticEmbedder = tryLoadStaticEmbedder();
+  const staticEmbedder = activateStaticEmbedderIfCached();
   if (staticEmbedder !== null) {
-    activeEmbedder = staticEmbedder;
-    modelLoadCount++;
     return { ok: true, embedder: staticEmbedder };
   }
 
