@@ -166,13 +166,16 @@ describe('installing', () => {
   });
 });
 
-test('through the CLI, --global goes to the home directory and says what it costs', () => {
+test('through the CLI, --global goes to the home directory and confirms Loom coexistence', () => {
   const env = { HOME: ws };
   const installed = runCli(['agy-install', '--global'], { env });
   expect(installed.status).toBe(0);
+  expect(installed.stdout).toContain('no MCP server');
   expect(installed.stdout).toContain('Loom');
   const plugin = path.join(ws, '.gemini', 'config', 'plugins', 'cortex');
   expect(existsSync(path.join(plugin, 'hooks.json'))).toBe(true);
+  expect(existsSync(path.join(plugin, 'assets', 'logo.svg'))).toBe(true);
+  expect(existsSync(path.join(plugin, 'mcp_config.json'))).toBe(false);
   expect(runCli(['agy-uninstall', '--global'], { env }).status).toBe(0);
   expect(existsSync(plugin)).toBe(false);
   expect(runCli(['agy-install', '--nope'], { env }).status).toBe(1);

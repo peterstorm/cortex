@@ -54,6 +54,15 @@ function hooksFile(pluginRoot: string): string {
   });
 }
 
+const CORTEX_LOGO_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <rect width="64" height="64" rx="14" fill="#0F172A"/>
+  <path d="M22 24h20M22 24l10 18M42 24L32 42" stroke="#E2E8F0" stroke-width="3" stroke-linecap="round"/>
+  <circle cx="22" cy="24" r="5" fill="#38BDF8"/>
+  <circle cx="42" cy="24" r="5" fill="#38BDF8"/>
+  <circle cx="32" cy="42" r="5" fill="#A78BFA"/>
+</svg>
+`;
+
 /** Every file of the plugin for the checkout at `pluginRoot`. */
 export function agyPluginFiles(pluginRoot: string, version: string, commands: readonly CommandSource[]): readonly PluginFile[] {
   return [
@@ -65,6 +74,7 @@ export function agyPluginFiles(pluginRoot: string, version: string, commands: re
         version,
         description: 'Persistent memory: learns from your sessions, brings relevant knowledge into new ones, and searches it on demand.',
         author: 'peterstorm',
+        logo: 'assets/logo.svg',
         suggestedPrompts: [
           'Recall what we decided about this project',
           'Remember a decision we just made',
@@ -72,6 +82,7 @@ export function agyPluginFiles(pluginRoot: string, version: string, commands: re
         ],
       }),
     },
+    { path: 'assets/logo.svg', content: CORTEX_LOGO_SVG },
     { path: 'hooks.json', content: hooksFile(pluginRoot) },
     // The plugin holds paths of this machine: a repository it is installed into must not commit it.
     { path: '.gitignore', content: '*\n' },

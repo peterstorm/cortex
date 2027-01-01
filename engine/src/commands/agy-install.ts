@@ -76,7 +76,7 @@ const foreign = (target: string): CommandResult => ({
 });
 
 const GLOBAL_NOTE =
-  'Every agy session now has cortex. Loom does not use agy as a backend while ~/.gemini/config/plugins holds a plugin: if you need that, use --workspace instead.';
+  "Every agy session now has cortex. Because cortex ships no MCP server, it coexists cleanly with Loom's agy subagent isolation (Loom ADR-0232; older Loom releases require --workspace).";
 
 /** Whether `target` holds these files and no others. */
 function holdsExactly(target: string, files: readonly PluginFile[]): boolean {
